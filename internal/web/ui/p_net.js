@@ -15,7 +15,7 @@ ZM.page('hosts', {
         <div id="hed"></div>
         <p class="hint">Если антивирус блокирует запись hosts, добавьте исключение для папки Zapret Manager.</p>`)}
       ${card('GeoHide DNS', `<p class="hint">Полностью заменит hosts списком GeoHide (сотни сервисов через их прокси-адреса). Ваши записи и блоки выше пропадут.</p>
-        <div class="grid-btns">${btn('geo', 'Россия', '', { r: 'ru' })}${btn('geo', 'Европа', '', { r: 'eu' })}${btn('geo', 'США', '', { r: 'us' })}</div>`)}
+        <div class="grid-btns">${btn('geo', 'Европа', '', { r: 'eu' })}${btn('geo', 'США', '', { r: 'us' })}</div>`)}
       </div>
     </div>`;
   },

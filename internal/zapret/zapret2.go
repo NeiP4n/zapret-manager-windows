@@ -16,7 +16,7 @@ import (
 
 const (
 	Proc2Name   = "winws2"
-	Default2Tag = "v1.0.5.2"
+	Default2Tag = "v1.0.8"
 )
 
 var default2Opt = []string{

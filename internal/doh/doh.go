@@ -34,7 +34,6 @@ var Providers = []Provider{
 	{"dnsai", "DNS-AI", "https://dns.dns-ai.ru/dns-query", ""},
 	{"yandex_family", "Яндекс Семейный", "https://family.dot.dns.yandex.net/dns-query", "77.88.8.7,77.88.8.3"},
 	{"yandex_safe", "Яндекс Безопасный", "https://safe.dot.dns.yandex.net/dns-query", "77.88.8.88,77.88.8.2"},
-	{"geohide_ru", "GeoHide DNS (RU)", "https://geohide.ru/dns-query", ""},
 	{"geohide_eu", "GeoHide DNS (EU)", "https://eu.geohide.ru/dns-query", ""},
 	{"geohide_us", "GeoHide DNS (US)", "https://us.geohide.ru/dns-query", ""},
 }
@@ -75,6 +74,13 @@ func load() Config {
 	kv.Load(&c)
 	if c.Mode == "" {
 		c.Mode = "proxy"
+	}
+	// Provider gone from the catalog (e.g. geohide_ru): fall back to the default,
+	// otherwise Apply fails and an enabled DoH stays dead.
+	if c.Provider != "custom" {
+		if _, ok := providerByID(c.Provider); !ok {
+			c.Provider = "cloudflare"
+		}
 	}
 	return c
 }

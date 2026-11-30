@@ -232,7 +232,6 @@ func trimTail(ls []string) []string {
 }
 
 var geoURLs = map[string]string{
-	"ru": "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/hosts",
 	"eu": "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/eu/hosts",
 	"us": "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/us/hosts",
 }
