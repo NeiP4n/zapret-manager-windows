@@ -18,6 +18,7 @@ type Settings struct {
 	YvOff         bool   `json:"yv_off"`
 	DvOff         bool   `json:"dv_off"`
 	RknOn         bool   `json:"rkn_on"`
+	DohOn         bool   `json:"doh_on"` // #DoH block in the strategy (router: zapret_opt_set doh:on)
 	Expert        bool   `json:"expert"`
 	ZapretVersion string `json:"zapret_version"`
 	// Game Xtreme restore data (router: /opt/zapret/tmp/GvXtreme)

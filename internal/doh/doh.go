@@ -104,6 +104,41 @@ func (c Config) url() string {
 	return p.URL
 }
 
+// dohDefaultDomains mirrors the router's ZO_DOH_DEF fallback set.
+const dohDefaultDomains = "cloudflare-dns.com,dns.google,dns.comss.one,dns.quad9.net"
+
+// StrategyDomains returns the resolver hostnames for the #DoH block in the zapret strategy
+// (router: _zo_doh_doms — hosts of the configured DoH resolvers). The port keeps one active
+// provider, so this is its URL host; anything unusable falls back to the router default set.
+func StrategyDomains() string {
+	h := ""
+	if u, err := url.Parse(load().url()); err == nil {
+		h = strings.ToLower(u.Hostname())
+	}
+	if !validDohHost(h) {
+		return dohDefaultDomains
+	}
+	return h
+}
+
+// validDohHost mirrors the router's host check: [a-z0-9.-] with at least one letter.
+func validDohHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	letter := false
+	for _, r := range h {
+		switch {
+		case r >= 'a' && r <= 'z':
+			letter = true
+		case r >= '0' && r <= '9' || r == '.' || r == '-':
+		default:
+			return false
+		}
+	}
+	return letter
+}
+
 func (c Config) bootstrap() []string {
 	src := c.Bootstrap
 	if src == "" {

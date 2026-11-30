@@ -9,7 +9,7 @@
 
 ```
 cmd/zapret-manager
-  └── core ─┬─ zapret ── app ── (stdlib)
+  └── core ─┬─ zapret ── app, doh ── (stdlib)
             ├─ doh            osx
             ├─ routing ── awg
             ├─ tg ── sysinfo ── zapret

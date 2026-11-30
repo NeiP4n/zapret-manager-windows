@@ -73,13 +73,20 @@ func strategyTCPCommon() []string {
 		"--dpi-desync-split-seqovl-pattern=" + FK + "stun.bin"}
 }
 
-func strategyGv(n int) []string {
+func strategyGv(n int) []string { return strategyGvFake(n, "") }
+
+// strategyGvFake builds the game profile with the given fake file (router: strategy_Gv
+// with the saved fake from _game_fake; empty = the stun.bin default).
+func strategyGvFake(n int, fake string) []string {
+	if fake == "" {
+		fake = "stun.bin"
+	}
 	if n == 1 {
 		return []string{"#Gv1", "--new", "--filter-udp=" + PortsGameUDP, "--dpi-desync=fake", "--dpi-desync-cutoff=d2",
-			"--dpi-desync-any-protocol=1", "--dpi-desync-fake-unknown-udp=" + FK + "stun.bin"}
+			"--dpi-desync-any-protocol=1", "--dpi-desync-fake-unknown-udp=" + FK + fake}
 	}
 	return []string{fmt.Sprintf("#Gv%d", n), "--new", "--filter-udp=" + PortsGameUDP, "--dpi-desync=fake", "--dpi-desync-repeats=10",
-		"--dpi-desync-any-protocol=1", "--dpi-desync-fake-unknown-udp=" + FK + "stun.bin", fmt.Sprintf("--dpi-desync-cutoff=n%d", n)}
+		"--dpi-desync-any-protocol=1", "--dpi-desync-fake-unknown-udp=" + FK + fake, fmt.Sprintf("--dpi-desync-cutoff=n%d", n)}
 }
 
 func yvDefault() []string {

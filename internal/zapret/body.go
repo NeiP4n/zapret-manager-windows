@@ -21,7 +21,7 @@ const (
 )
 
 var (
-	nfqMarkRx    = regexp.MustCompile(`^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$)`)
+	nfqMarkRx    = regexp.MustCompile(`^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$)`)
 	udp443MarkRx = regexp.MustCompile(`^[ \t]*#[ \t]*udp443[ \t]*$`)
 	nochangeRx   = regexp.MustCompile(`(?i)#[ \t]*nochange`)
 	neverRx      = regexp.MustCompile(`^#ZM_NEVER_MATCHES$`)

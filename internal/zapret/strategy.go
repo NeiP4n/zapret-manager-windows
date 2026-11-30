@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/doh"
 )
 
 var (
@@ -28,8 +29,32 @@ var (
 
 const wssLine = "--wssize 1:6"
 
-// mutate loads the body, applies fn, saves and restarts winws. fn returns restart=false to skip.
+// mutate loads the body, applies fn, saves and restarts winws. Around fn it performs the
+// same two preservation passes as the router's dispatcher: the user block
+// #CustomStart…#CustomEnd is lifted out before the change and dropped back at the very
+// top after it (_zc_lift/_zc_drop), and the #DoH block is re-synced (zapret_restart's
+// _zo_doh_sync) so it stays first under the custom block.
 func mutate(fn func(body []string) ([]string, error)) error {
+	if !Installed() {
+		return ErrNotInstalled
+	}
+	custom, body := extractCustom(LoadBody())
+	body, err := fn(body)
+	if err != nil {
+		return err
+	}
+	body = insertCustom(dohSync(body), custom)
+	if err := SaveBody(body); err != nil {
+		return err
+	}
+	return Restart()
+}
+
+// mutateRaw replaces the body wholesale (the raw editor). Like the router's
+// nfqws_opt_set it does NOT lift the custom block — the user edits the whole text —
+// but the #DoH toggle follows the saved text: a body with a #DoH block turns the
+// feature on (and the block is re-synced), a body without one turns it off.
+func mutateRaw(fn func(body []string) ([]string, error)) error {
 	if !Installed() {
 		return ErrNotInstalled
 	}
@@ -37,10 +62,141 @@ func mutate(fn func(body []string) ([]string, error)) error {
 	if err != nil {
 		return err
 	}
+	app.Update(func(s *app.Settings) { s.DohOn = dohOn(body) })
+	body = dohSync(body)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
 	return Restart()
+}
+
+// ---------------- user block (#CustomStart…#CustomEnd) ----------------
+
+var (
+	customStartRx = regexp.MustCompile(`(?i)^[ \t]*#[ \t]*customstart[ \t]*$`)
+	customEndRx   = regexp.MustCompile(`(?i)^[ \t]*#[ \t]*customend[ \t]*$`)
+)
+
+// extractCustom lifts the user block out of the body (router: save_custom_block/_zc_lift).
+// The block runs from the #CustomStart line to the #CustomEnd line inclusive; "--new"
+// lines glued to the markers inside the block are trimmed, as on the router.
+func extractCustom(body []string) (custom, rest []string) {
+	start := -1
+	for i, l := range body {
+		if customStartRx.MatchString(l) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil, body
+	}
+	end := -1
+	for i := start + 1; i < len(body); i++ {
+		if customEndRx.MatchString(body[i]) {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil, body
+	}
+	custom = append([]string{}, body[start:end+1]...)
+	if len(custom) > 2 && custom[1] == "--new" {
+		custom = append(custom[:1], custom[2:]...)
+	}
+	if len(custom) > 2 && custom[len(custom)-2] == "--new" {
+		custom = append(custom[:len(custom)-2], custom[len(custom)-1])
+	}
+	rest = append(append([]string{}, body[:start]...), body[end+1:]...)
+	return custom, rest
+}
+
+// insertCustom drops the lifted block back at the very top of the body, followed by
+// "--new" (router: _zc_drop). If the body already carries a custom block, the lifted
+// one is discarded, as on the router.
+func insertCustom(body, custom []string) []string {
+	if len(custom) == 0 {
+		return body
+	}
+	if c, _ := extractCustom(body); len(c) > 0 {
+		return body
+	}
+	out := append([]string{}, custom...)
+	out = append(out, "--new")
+	return append(out, body...)
+}
+
+// ---------------- #DoH block ----------------
+
+var dohMarkRx = regexp.MustCompile(`^[ \t]*#[ \t]*DoH[ \t]*$`)
+
+// dohTemplate is the router's current #DoH profile (ZO_DOH_NEW): hostfakesplit masked
+// as common.dot.dns.yandex.net. The --hostlist-domains line is inserted before the
+// first line that does not start with --filter- (router: _zo_doh_put).
+var dohTemplate = []string{
+	"--filter-tcp=443",
+	"--dpi-desync=hostfakesplit",
+	"--dpi-desync-hostfakesplit-mod=host=common.dot.dns.yandex.net",
+	"--dpi-desync-hostfakesplit-midhost=host-2",
+	"--dpi-desync-split-seqovl=726",
+	"--dpi-desync-fooling=badsum,badseq",
+	"--dpi-desync-badseq-increment=0",
+}
+
+func dohBlock() []string {
+	doms := doh.StrategyDomains()
+	out := []string{"#DoH"}
+	put := false
+	for _, l := range dohTemplate {
+		if !put && !strings.HasPrefix(l, "--filter-") {
+			out = append(out, "--hostlist-domains="+doms)
+			put = true
+		}
+		out = append(out, l)
+	}
+	if !put {
+		out = append(out, "--hostlist-domains="+doms)
+	}
+	return out
+}
+
+func dohOn(body []string) bool { return anyMatch(body, dohMarkRx) }
+
+// dohCut removes the #DoH profile: the marker line through its terminating "--new"
+// (router: _zo_doh_cut).
+func dohCut(body []string) []string {
+	start := -1
+	for i, l := range body {
+		if dohMarkRx.MatchString(l) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return body
+	}
+	end := len(body)
+	for i := start + 1; i < len(body); i++ {
+		if body[i] == "--new" {
+			end = i + 1
+			break
+		}
+	}
+	out := append(append([]string{}, body[:start]...), body[end:]...)
+	return out
+}
+
+// dohSync re-puts a fresh #DoH block at the very top of the body when the feature is
+// on (router: _zo_doh_sync on every zapret_restart, domains from the DoH config).
+// When the feature is off the body is left untouched, as on the router.
+func dohSync(body []string) []string {
+	if !app.S().DohOn {
+		return body
+	}
+	out := dohCut(body)
+	res := append(dohBlock(), "--new")
+	return append(res, out...)
 }
 
 // ---------------- QUIC for YouTube (#udp443) ----------------
@@ -139,10 +295,14 @@ type keepState struct {
 	hasGv  bool
 	body   []string
 	ytFile string
+	custom []string // lifted #CustomStart…#CustomEnd block, dropped back at the top
+	gfake  string   // game fake of the old body (router: _game_fake)
 }
 
 func captureKeep(body []string) keepState {
-	k := keepState{body: body, quic: hasLine(body, "--filter-udp=443"), wss: hasLine(body, wssLine)}
+	custom, rest := extractCustom(body)
+	body = rest
+	k := keepState{body: body, custom: custom, gfake: gameFakeOf(body), quic: hasLine(body, "--filter-udp=443"), wss: hasLine(body, wssLine)}
 	if m := firstMatch(body, yvMarkRx); m != nil {
 		k.yv, k.hasYv = m[1], true
 	}
@@ -190,7 +350,7 @@ func SetV(n int) error {
 		body = applyDv(body, k.dv)
 	}
 	if k.hasGv {
-		body = applyGame(body, k.gv)
+		body = applyGameFake(body, k.gv, k.gfake)
 		if k.xt {
 			body, _ = toggleXtreme(body)
 		}
@@ -200,6 +360,7 @@ func SetV(n int) error {
 	}
 	body = reapplyOpts(body, k.wss)
 	body = Normalize(body)
+	body = insertCustom(dohSync(body), k.custom)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -289,6 +450,7 @@ func SetFlowseal(name string) error {
 		body = udp443Add(body)
 	}
 	body = reapplyOpts(body, k.wss)
+	body = insertCustom(dohSync(body), k.custom)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -536,9 +698,39 @@ func GameStatus() GameInfo {
 	return g
 }
 
-func applyGame(body []string, n int) []string {
+// gameFakeOf returns the fake file of the current game profile (router: _gv_fake_of —
+// the --dpi-desync-fake-unknown-udp of the #Gv profile), "" when there is none.
+func gameFakeOf(body []string) string {
+	in := false
+	for _, l := range body {
+		if gvMarkRx.MatchString(l) {
+			in = true
+			continue
+		}
+		if in && strings.HasPrefix(l, "#") {
+			return ""
+		}
+		if in && strings.HasPrefix(l, "--dpi-desync-fake-unknown-udp=") {
+			return l[strings.LastIndex(l, "/")+1:]
+		}
+	}
+	return ""
+}
+
+func applyGame(body []string, n int) []string { return applyGameFake(body, n, "") }
+
+// applyGameFake rebuilds the game profile keeping the chosen fake (router: game_set
+// with gf=_game_fake). An explicit fake wins; otherwise the fake of the profile being
+// replaced is kept; an unknown fake falls back to the stun.bin default.
+func applyGameFake(body []string, n int, fake string) []string {
+	if fake == "" {
+		fake = gameFakeOf(body)
+	}
+	if !validFake(fake) {
+		fake = ""
+	}
 	out, _ := DropProfiles(body, gameRx, nil)
-	out = append(out, strategyGv(n)...)
+	out = append(out, strategyGvFake(n, fake)...)
 	out = append(out, strategyTCPCommon()...)
 	AddPorts(PortsGameTCP, PortsGameUDP)
 	return out
@@ -556,10 +748,11 @@ func SetGame(choice string) error {
 		if !anyMatch(body, gameRx) {
 			return nil
 		}
-		xtremeUndo(body)
-		out, _ := DropProfiles(body, gameRx, nil)
+		custom, rest := extractCustom(body)
+		xtremeUndo(rest)
+		out, _ := DropProfiles(rest, gameRx, nil)
 		RemovePorts(PortsGameTCP, PortsGameUDP)
-		if err := SaveBody(out); err != nil {
+		if err := SaveBody(insertCustom(dohSync(out), custom)); err != nil {
 			return err
 		}
 		return Restart()
@@ -739,12 +932,25 @@ func wssAdd(body []string) []string {
 	return append(body, "--new", "--filter-tcp=443", wssLine)
 }
 
-// SetOpt toggles extras: rkn:on|off, wssize:on|off (zapret_opt_set).
+// SetOpt toggles extras: rkn:on|off, wssize:on|off, doh:on|off (zapret_opt_set).
 func SetOpt(what, val string, ctx context.Context) error {
 	if !Installed() {
 		return ErrNotInstalled
 	}
 	switch what {
+	case "doh":
+		if err := Guard(); err != nil {
+			return err
+		}
+		switch val {
+		case "on":
+			app.Update(func(s *app.Settings) { s.DohOn = true })
+			return mutate(func(b []string) ([]string, error) { return b, nil })
+		case "off":
+			app.Update(func(s *app.Settings) { s.DohOn = false })
+			return mutate(func(b []string) ([]string, error) { return dohCut(b), nil })
+		}
+		return fmt.Errorf("неизвестное значение")
 	case "rkn":
 		if err := Guard(); err != nil {
 			return err
@@ -818,7 +1024,7 @@ func SetRaw(content string) error {
 		}
 	}
 	app.Update(func(s *app.Settings) { s.FlowsealName = "" })
-	return mutate(func([]string) ([]string, error) { return Lines(content), nil })
+	return mutateRaw(func([]string) ([]string, error) { return Lines(content), nil })
 }
 
 func SetNochange(on bool) error {
