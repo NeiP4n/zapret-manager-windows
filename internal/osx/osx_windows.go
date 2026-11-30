@@ -3,6 +3,7 @@
 package osx
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -189,7 +190,10 @@ func ServiceStart() error {
 		return err
 	}
 	defer s.Close()
-	return s.Start()
+	if err := s.Start(); err != nil {
+		return startErr(err)
+	}
+	return nil
 }
 
 func ServiceStop() error {
@@ -299,4 +303,22 @@ func KillPID(pid int) { killTree(pid) }
 func Detach(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true,
 		CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | 0x01000000 /* CREATE_BREAKAWAY_FROM_JOB */}
+}
+
+// startErr переводит сырую ошибку старта службы на человеческий язык для самого
+// частого случая — блокировки неподписанного exe Защитником Windows (ошибка 225,
+// ERROR_VIRUS_INFECTED: «file contains a virus or potentially unwanted software»).
+func startErr(err error) error {
+	var en windows.Errno
+	low := strings.ToLower(err.Error())
+	if (errors.As(err, &en) && en == 225) || strings.Contains(low, "virus") || strings.Contains(low, "potentially unwanted") {
+		return fmt.Errorf("служба не запустилась: Защитник Windows заблокировал ZapretManager.exe\n" +
+			"(ошибка 225 — файл принят за вирус или нежелательное ПО).\n\n" +
+			"Что делать:\n" +
+			"1. Безопасность Windows → Защита от вирусов и угроз → Журнал защиты → разрешить ZapretManager.exe.\n" +
+			"2. Добавить папку %%ProgramData%%\\ZapretManager в исключения Защитника.\n" +
+			"3. Запустить установку ещё раз от имени администратора.\n\n" +
+			"Подробнее — в README, раздел «Если Windows Defender блокирует установку»")
+	}
+	return err
 }
