@@ -26,11 +26,12 @@ var (
 )
 
 // fsAlias maps Flowseal payload names to the files the router (and this port) actually ship.
+// Only the ACTIVE_* placeholders are renamed — the router's current conversion keeps every
+// other payload name as-is (tls_clienthello_4pda_to.bin stays tls_clienthello_4pda_to.bin).
 var fsAlias = map[string]string{
-	"tls_clienthello_4pda_to.bin": "4pda.bin",
-	"ACTIVE_DISCORD_UDP.bin":      "quic_initial_steamcommunity_com.bin",
-	"ACTIVE_GAME_UDP.bin":         "quic_initial_4pda_to.bin",
-	"tls_clienthello_max_ru.bin":  "tls_clienthello_www_onetrust_com.bin",
+	"ACTIVE_DISCORD_UDP.bin":     "quic_initial_steamcommunity_com.bin",
+	"ACTIVE_GAME_UDP.bin":        "quic_initial_4pda_to.bin",
+	"tls_clienthello_max_ru.bin": "tls_clienthello_www_onetrust_com.bin",
 }
 
 // ParseFlowsealBat converts one general*.bat into a strategy block — a line-for-line port of the
