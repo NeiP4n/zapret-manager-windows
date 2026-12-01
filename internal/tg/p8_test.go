@@ -246,6 +246,19 @@ func TestAutoSocksPortSkipsSocks(t *testing.T) {
 func TestCheckExtErrors(t *testing.T) {
 	needBase(t)
 	save(state{"go": {Port: 1080}, "rs": {Port: 1443, Installed: true}})
+	// On Windows installed() needs the real binary file (app.Dev is false
+	// there and the Installed flag alone does not count); drop a dummy exe
+	// so CheckExt gets past the gate to the address validation under test.
+	v, err := variant("rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath(v), []byte("test dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := CheckExt(context.Background(), "rs", "bad_host"); err == nil || !strings.Contains(err.Error(), "не похож на домен") {
 		t.Errorf("invalid format must keep the format message: got %v", err)
 	}

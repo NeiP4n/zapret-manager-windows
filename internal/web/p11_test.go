@@ -56,7 +56,9 @@ func TestSchedDue(t *testing.T) {
 
 func waitJob(t *testing.T, srv *httptest.Server, tok, name string) map[string]any {
 	t.Helper()
-	for i := 0; i < 100; i++ {
+	// 90 s, not 10: on Windows the jobs do real component stop/restart
+	// (PowerShell/sc.exe budgets run to 15–30 s each).
+	for i := 0; i < 900; i++ {
 		_, out := post(t, srv, tok, "job_status", `{"job":"`+name+`"}`, true)
 		if running, _ := out["running"].(bool); !running {
 			if failed, _ := out["failed"].(bool); failed {
@@ -66,7 +68,7 @@ func waitJob(t *testing.T, srv *httptest.Server, tok, name string) map[string]an
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("job %s не завершился за 10 с", name)
+	t.Fatalf("job %s не завершился за 90 с", name)
 	return nil
 }
 
