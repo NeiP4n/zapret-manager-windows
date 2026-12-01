@@ -627,6 +627,29 @@ func register() {
 		}
 		return nil, routing.SetGlobals(ctx, g)
 	})
+	reg("rt_catalogs", func(ctx context.Context, a Args) (any, error) { return routing.CatalogsInfoGet(), nil })
+	reg("rt_catalog_set", func(ctx context.Context, a Args) (any, error) {
+		var cats []routing.Catalog
+		if err := a.Into("catalogs", &cats); err != nil {
+			return nil, err
+		}
+		return job("routing", "Каталоги списков", func(j *app.Job) error {
+			return routing.SetCatalogs(j.Ctx(), cats, j.Say)
+		})
+	})
+	reg("rt_lists_rebuild", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Пересборка списков", func(j *app.Job) error {
+			return routing.RebuildLists(j.Ctx(), j.Say)
+		})
+	})
+	reg("rt_checkall", func(ctx context.Context, a Args) (any, error) { return routing.CheckAll(), nil })
+	reg("rt_subinfo", func(ctx context.Context, a Args) (any, error) {
+		infos, err := routing.SubInfos()
+		if err != nil {
+			return M{"error": err.Error()}, nil
+		}
+		return M{"infos": infos}, nil
+	})
 	reg("rt_steer", func(ctx context.Context, a Args) (any, error) {
 		var s routing.Steer
 		if err := a.Into("steer", &s); err != nil {

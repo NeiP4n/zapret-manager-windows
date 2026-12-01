@@ -37,7 +37,7 @@ evade ── ничего из internal (независимый модуль д�
 | `tg` | TG WS Proxy (Go/Rust сборки; параметры запуска, SOCKS5 у Rust, «Из интернета») | `Install`, `Action`, `Status`, `Configure`, `CheckExt` | — |
 | `awg` | AmneziaWG/WARP, I1-обфускация (для SIP — пара I1/I2 и RandomTrailers/DisableCookies), автопочинка WARP по интервалу (состояние — `state\awgfix.*`) | `InstallClient`, `Start/Stop`, `Warp*`, `FixSetMode`, `FixSetSkip`, `FixTick` | — |
 | `byetube` | ByeDPI + PAC через `AutoConfigURL` | `Boot`, `Shutdown`, `PAC` | пресеты, PAC |
-| `routing` | один mihomo (TUN) для Steer/Forkozz/Mixomo | `Install`, `Boot`, `Stop`, `Tick` | генерация конфига, правила |
+| `routing` | один mihomo (TUN) для Steer/Forkozz/Mixomo; каталоги списков lists.json («Мои списки», слот Tachyon), цепочки выходов (dialer-proxy), «Убрать из Авто», инфо подписок, «Проверить всё», ночное обновление списков | `Install`, `Boot`, `Stop`, `Tick`, `SetCatalogs`, `RebuildLists`, `CheckAll`, `SubInfos` | генерация конфига, правила, каталоги, цепочки |
 | `sysinfo` | системная страница: сеть, QUIC, IPv6, темы | `Get`, `SetTheme`, `LanIP` | — |
 | `web` | панель 127.0.0.1:17580, авторизация, JSON API, SPA | `Serve`, `Handler`, `Token`, `Port` | эндпоинты, UI |
 | `cli` | консольное меню — клиент API службы | `Menu`, `Status`, `Uninstall` | — |

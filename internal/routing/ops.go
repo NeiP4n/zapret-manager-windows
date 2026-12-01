@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -30,7 +32,7 @@ type StatusInfo struct {
 func Status() StatusInfo {
 	c := Load()
 	st := StatusInfo{Installed: Installed(), UI: UIInstalled(), Mode: c.mode(), Proc: osx.ProcStatus(procName),
-		Config: c, Services: Services, Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt}
+		Config: c, Services: allServices(), Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt}
 	st.Running = st.Proc.Running
 	st.Config.Secret = ""
 	if st.UI {
@@ -69,6 +71,9 @@ func SaveSection(ctx context.Context, s Section) (Section, error) {
 		s.ID = newSectionID(c)
 	}
 	if err := s.Validate(); err != nil {
+		return s, err
+	}
+	if err := validateChain(c, s); err != nil {
 		return s, err
 	}
 	found := false
@@ -140,10 +145,50 @@ func SetGlobals(ctx context.Context, g Globals) error {
 		c.DNSMode = g.DNSMode
 	}
 	switch g.ListsIv {
-	case "1h", "3h", "12h", "1d", "3d", "off":
+	case "1h", "3h", "12h", "1d", "3d", "night", "off":
 		c.ListsIv = g.ListsIv
 	}
 	return apply(ctx, c, nil)
+}
+
+// validateChain checks an exit chain against the section list: the target
+// must exist, must not be the section itself, and chains must not loop.
+func validateChain(c Config, s Section) error {
+	t := strings.TrimSpace(s.Chain)
+	if t == "" {
+		return nil
+	}
+	if s.Mode == "warp" {
+		return fmt.Errorf("«%s»: секция WARP сама является выходом, цепочка ей не нужна", s.Name)
+	}
+	if t == "warp" {
+		return nil
+	}
+	if t == s.ID {
+		return fmt.Errorf("«%s»: секция не может выходить через саму себя", s.Name)
+	}
+	byID := map[string]Section{}
+	for _, x := range c.Sections {
+		byID[x.ID] = x
+	}
+	if _, ok := byID[t]; !ok {
+		return fmt.Errorf("«%s»: секция для выхода «%s» не найдена", s.Name, t)
+	}
+	seen := map[string]bool{s.ID: true}
+	for cur := t; ; {
+		if seen[cur] {
+			return fmt.Errorf("«%s»: цепочки выходов закольцевались", s.Name)
+		}
+		seen[cur] = true
+		nt := strings.TrimSpace(byID[cur].Chain)
+		if nt == "" || nt == "warp" {
+			return nil
+		}
+		cur = nt
+		if _, ok := byID[cur]; !ok {
+			return nil // a dangling link further down is that section's problem
+		}
+	}
 }
 
 // ---------------- Steer ----------------
@@ -392,7 +437,202 @@ func ExplainRoute(target string) Explain {
 	return r
 }
 
+// ---------------- subscription info & check-all ----------------
+
+// SubInfo is the traffic/expiry a subscription provider reports about
+// itself (mihomo reads the subscription-userinfo response header).
+type SubInfo struct {
+	Provider string `json:"provider"`
+	Section  string `json:"section"` // section ID, "mixomo" or ""
+	Upload   int64  `json:"upload"`
+	Download int64  `json:"download"`
+	Total    int64  `json:"total"`
+	Expire   int64  `json:"expire"` // unix, 0 = unknown
+}
+
+// providerSection maps a mihomo provider name back to its owner:
+// "<sectionID>-sub<i>" / "<sectionID>-links" belong to a section, the
+// Mixomo template's provider is called "sub".
+func providerSection(name string) string {
+	if name == "sub" {
+		return "mixomo"
+	}
+	if i := strings.LastIndex(name, "-sub"); i > 0 {
+		rest := name[i+4:]
+		digits := rest != ""
+		for _, r := range rest {
+			if r < '0' || r > '9' {
+				digits = false
+			}
+		}
+		if digits {
+			return name[:i]
+		}
+	}
+	if strings.HasSuffix(name, "-links") {
+		return strings.TrimSuffix(name, "-links")
+	}
+	return ""
+}
+
+type providerDump struct {
+	VehicleType string `json:"vehicleType"`
+	UpdatedAt   string `json:"updatedAt"`
+	Proxies     []struct {
+		Name string `json:"name"`
+	} `json:"proxies"`
+	SubscriptionInfo *struct {
+		Upload   int64 `json:"Upload"`
+		Download int64 `json:"Download"`
+		Total    int64 `json:"Total"`
+		Expire   int64 `json:"Expire"`
+	} `json:"subscriptionInfo"`
+}
+
+func dumpProviders() (map[string]providerDump, error) {
+	var r struct {
+		Providers map[string]providerDump `json:"providers"`
+	}
+	if err := api("GET", "/providers/proxies", nil, &r); err != nil {
+		return nil, err
+	}
+	return r.Providers, nil
+}
+
+// SubInfos returns traffic/expiry for every subscription that reports it.
+func SubInfos() ([]SubInfo, error) {
+	pd, err := dumpProviders()
+	if err != nil {
+		return nil, err
+	}
+	var out []SubInfo
+	for name, p := range pd {
+		if p.SubscriptionInfo == nil {
+			continue
+		}
+		si := p.SubscriptionInfo
+		if si.Total == 0 && si.Expire == 0 && si.Upload == 0 && si.Download == 0 {
+			continue
+		}
+		out = append(out, SubInfo{Provider: name, Section: providerSection(name),
+			Upload: si.Upload, Download: si.Download, Total: si.Total, Expire: si.Expire})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Provider < out[j].Provider })
+	return out, nil
+}
+
+type CheckGroup struct {
+	Name  string `json:"name"`
+	Now   string `json:"now"`
+	Alive int    `json:"alive"`
+	Total int    `json:"total"`
+	Best  int    `json:"best"` // ms, 0 = nobody answered
+}
+
+type CheckProvider struct {
+	Name    string   `json:"name"`
+	Section string   `json:"section"`
+	Nodes   int      `json:"nodes"`
+	Info    *SubInfo `json:"info,omitempty"`
+}
+
+type CheckReport struct {
+	At        int64           `json:"at"`
+	Running   bool            `json:"running"`
+	Groups    []CheckGroup    `json:"groups"`
+	Providers []CheckProvider `json:"providers"`
+	ListsAt   int64           `json:"lists_at"`
+	Problems  []string        `json:"problems"`
+}
+
+// CheckAll is the panel's «Проверить всё» (router checkall, 5.099): every
+// group is delay-tested, every provider is inspected, and the findings are
+// returned as one grouped summary instead of a log tail.
+func CheckAll() CheckReport {
+	c := Load()
+	rep := CheckReport{At: time.Now().Unix(), ListsAt: c.ListsAt}
+	if !Installed() {
+		rep.Problems = append(rep.Problems, "движок Mihomo не установлен")
+		return rep
+	}
+	groups, err := Groups()
+	if err != nil {
+		rep.Problems = append(rep.Problems, "движок не запущен: "+err.Error())
+		return rep
+	}
+	rep.Running = true
+	var wg sync.WaitGroup
+	var muRep sync.Mutex
+	sem := make(chan struct{}, 6)
+	for _, g := range groups {
+		wg.Add(1)
+		go func(g Group) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			cg := CheckGroup{Name: g.Name, Now: g.Now, Total: len(g.Nodes)}
+			if delays, err := TestDelay(g.Name); err == nil {
+				for _, d := range delays {
+					if d > 0 {
+						cg.Alive++
+						if cg.Best == 0 || d < cg.Best {
+							cg.Best = d
+						}
+					}
+				}
+			}
+			muRep.Lock()
+			rep.Groups = append(rep.Groups, cg)
+			muRep.Unlock()
+		}(g)
+	}
+	wg.Wait()
+	sort.Slice(rep.Groups, func(i, j int) bool { return rep.Groups[i].Name < rep.Groups[j].Name })
+	for _, cg := range rep.Groups {
+		if cg.Total > 0 && cg.Alive == 0 {
+			rep.Problems = append(rep.Problems, fmt.Sprintf("группа «%s»: все серверы недоступны", cg.Name))
+		}
+	}
+	if pd, err := dumpProviders(); err == nil {
+		names := make([]string, 0, len(pd))
+		for name := range pd {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			p := pd[name]
+			if p.VehicleType == "Compatible" {
+				continue // internal group providers, not subscriptions
+			}
+			cp := CheckProvider{Name: name, Section: providerSection(name), Nodes: len(p.Proxies)}
+			if p.SubscriptionInfo != nil {
+				si := p.SubscriptionInfo
+				cp.Info = &SubInfo{Provider: name, Section: cp.Section, Upload: si.Upload, Download: si.Download, Total: si.Total, Expire: si.Expire}
+			}
+			rep.Providers = append(rep.Providers, cp)
+			if p.VehicleType == "HTTP" && cp.Nodes == 0 {
+				rep.Problems = append(rep.Problems, fmt.Sprintf("подписка «%s» не дала ни одного сервера", name))
+			}
+		}
+	}
+	if c.ListsAt > 0 && time.Since(time.Unix(c.ListsAt, 0)) > 72*time.Hour {
+		rep.Problems = append(rep.Problems, "списки сервисов не обновлялись больше трёх дней")
+	}
+	return rep
+}
+
 // ---------------- scheduler hooks ----------------
+
+// nightDue reports whether the nightly list refresh (router: ночные
+// обновления списков, 5.003) should run at `now`: inside the 03:00–05:00
+// window and not yet done tonight.
+func nightDue(c Config, now time.Time) bool {
+	if now.Hour() < 3 || now.Hour() >= 5 {
+		return false
+	}
+	tonight := time.Date(now.Year(), now.Month(), now.Day(), 3, 0, 0, 0, now.Location())
+	return c.ListsAt < tonight.Unix()
+}
 
 // Tick refreshes lists by interval and performs the Mixomo daily restart.
 func Tick(ctx context.Context, now time.Time) {
@@ -401,7 +641,11 @@ func Tick(ctx context.Context, now time.Time) {
 		return
 	}
 	iv := map[string]time.Duration{"1h": time.Hour, "3h": 3 * time.Hour, "12h": 12 * time.Hour, "1d": 24 * time.Hour, "3d": 72 * time.Hour}[c.ListsIv]
-	if iv > 0 && time.Since(time.Unix(c.ListsAt, 0)) > iv && c.mode() == "generated" {
+	due := iv > 0 && time.Since(time.Unix(c.ListsAt, 0)) > iv
+	if c.ListsIv == "night" {
+		due = nightDue(c, now)
+	}
+	if due && c.mode() == "generated" {
 		if UpdateLists(ctx, nil, true) == nil {
 			_ = Restart()
 		}

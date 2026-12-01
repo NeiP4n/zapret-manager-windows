@@ -190,6 +190,12 @@ func convertCIDR(t string) string {
 func UpdateLists(ctx context.Context, say func(string, ...any), force bool) error {
 	c := Load()
 	_ = os.MkdirAll(rulesDir(), 0o755)
+	if force {
+		if err := FetchCatalogs(ctx, say); err != nil && say != nil {
+			say("!! %v", err)
+		}
+		c = Load()
+	}
 	var failed []string
 	fetch := func(u, dst string, conv func(string) string) {
 		if !force && app.Exists(dst) {
@@ -206,6 +212,24 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 		s, _ := serviceByID(id)
 		if say != nil {
 			say("   · %s", s.Title)
+		}
+		if s.Source != "" && s.Source != "itdoginfo" && s.Subnets == "" {
+			// catalog entry with a single URL: the file may carry domains,
+			// subnets or both — sniff the content like section list URLs do
+			if force || !app.Exists(listFile(id)) {
+				t, err := app.FetchText(ctx, s.Domains, 40*time.Second)
+				if err != nil {
+					failed = append(failed, filepath.Base(listFile(id)))
+				} else {
+					if d := convertDomains(t); strings.TrimSpace(d) != "" {
+						_ = app.WriteText(listFile(id), d)
+					}
+					if n := convertCIDR(t); strings.TrimSpace(n) != "" {
+						_ = app.WriteText(subnetFile(id), n)
+					}
+				}
+			}
+			continue
 		}
 		fetch(s.Domains, listFile(id), convertDomains)
 		if s.Subnets != "" {
@@ -385,7 +409,7 @@ func Generate(c Config) (M, error) {
 				}
 				rules = append(rules, "RULE-SET,"+id+","+target)
 			}
-			if s, _ := serviceByID(id); s.Subnets != "" && (app.Exists(subnetFile(id)) || app.Dev) {
+			if s, _ := serviceByID(id); app.Exists(subnetFile(id)) || (app.Dev && s.Subnets != "") {
 				addRP(id+"_ip", "ipcidr", subnetFile(id))
 				rules = append(rules, "RULE-SET,"+id+"_ip,"+target+",no-resolve")
 			}
@@ -419,7 +443,7 @@ func Generate(c Config) (M, error) {
 
 	needWarp := c.Steer.Enabled
 	for _, s := range c.Sections {
-		if s.Enabled && s.Mode == "warp" {
+		if s.Enabled && (s.Mode == "warp" || s.Chain == "warp") {
 			needWarp = true
 		}
 	}
@@ -438,19 +462,69 @@ func Generate(c Config) (M, error) {
 		used["WARP"] = true
 	}
 
+	// Group names are fixed up front: exit chains refer to them by section ID.
+	names := map[string]string{}
+	for _, s := range c.Sections {
+		if s.Enabled {
+			names[s.ID] = groupName(s, used)
+		}
+	}
+	// chainTarget resolves a section's exit chain to a group name. mihomo has
+	// no group-level chaining (relay groups are removed, dialer-proxy on a
+	// group is rejected), so the chain is applied per proxy / per provider
+	// via dialer-proxy — see DECISIONS, П10 capability check.
+	chainTarget := func(s Section) (string, bool) {
+		t := strings.TrimSpace(s.Chain)
+		if t == "" || s.Mode == "warp" {
+			return "", false
+		}
+		seen := map[string]bool{s.ID: true}
+		for cur := t; ; {
+			if seen[cur] {
+				return "", false // chain cycle — drop the chain, keep the config valid
+			}
+			seen[cur] = true
+			var cs *Section
+			for i := range c.Sections {
+				if c.Sections[i].ID == cur {
+					cs = &c.Sections[i]
+					break
+				}
+			}
+			if cs == nil {
+				break
+			}
+			nt := strings.TrimSpace(cs.Chain)
+			if nt == "" || nt == "warp" {
+				break
+			}
+			cur = nt
+		}
+		if t == "warp" {
+			return "WARP", needWarp
+		}
+		name, ok := names[t]
+		return name, ok
+	}
+
 	for _, s := range c.Sections {
 		if !s.Enabled {
 			continue
 		}
-		g := groupName(s, used)
+		g := names[s.ID]
+		chain, hasChain := chainTarget(s)
 		var use []string
 		switch s.Mode {
 		case "links":
 			p := filepath.Join(provDir(), s.ID+"-links.txt")
 			_ = os.MkdirAll(provDir(), 0o755)
 			_ = app.WriteText(p, strings.Join(splitLines(s.Links), "\n")+"\n")
-			providers[s.ID+"-links"] = M{"type": "file", "path": p,
+			pv := M{"type": "file", "path": p,
 				"health-check": M{"enable": true, "url": "https://www.gstatic.com/generate_204", "interval": 300}}
+			if hasChain {
+				pv["override"] = M{"dialer-proxy": chain}
+			}
+			providers[s.ID+"-links"] = pv
 			use = append(use, s.ID+"-links")
 		case "subscription":
 			iv := map[string]int{"30m": 1800, "1h": 3600, "3h": 10800, "6h": 21600, "12h": 43200, "1d": 86400}[s.SubIv]
@@ -467,21 +541,34 @@ func Generate(c Config) (M, error) {
 				if f := strings.TrimSpace(s.ExFilter); f != "" {
 					pv["exclude-filter"] = kwRegex(f)
 				}
+				if hasChain {
+					pv["override"] = M{"dialer-proxy": chain}
+				}
 				providers[fmt.Sprintf("%s-sub%d", s.ID, i)] = pv
 				use = append(use, fmt.Sprintf("%s-sub%d", s.ID, i))
 			}
 		case "interface":
 			name := s.ID + " → " + s.Iface
-			proxies = append(proxies, M{"name": name, "type": "direct", "interface-name": s.Iface, "udp": true})
+			px := M{"name": name, "type": "direct", "interface-name": s.Iface, "udp": true}
+			if hasChain {
+				px["dialer-proxy"] = chain
+			}
+			proxies = append(proxies, px)
 			groups = append(groups, M{"name": g, "type": "select", "proxies": []string{name}})
 		case "warp":
 			groups = append(groups, M{"name": g, "type": "select", "proxies": []string{"WARP"}})
 		}
 		if len(use) > 0 {
 			auto := g + " · авто"
+			autoG := M{"name": auto, "type": "url-test", "use": use, "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50}
+			if f := strings.TrimSpace(s.AutoExclude); f != "" {
+				// «Убрать из Авто»: the names stay in the section (selectable
+				// by hand) but the auto group never picks them.
+				autoG["exclude-filter"] = kwRegex(f)
+			}
 			groups = append(groups,
 				M{"name": g, "type": "select", "proxies": []string{auto}, "use": use},
-				M{"name": auto, "type": "url-test", "use": use, "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50})
+				autoG)
 		}
 		svcRules(s.Services, g)
 		custom(s.Domains, s.Subnets, g)

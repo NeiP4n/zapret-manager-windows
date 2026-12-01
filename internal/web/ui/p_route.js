@@ -15,7 +15,7 @@ function engineCard(s, page) {
     ${row('Режим', esc(modeT))}${row('Процесс', procInfo(s.proc) || '—')}${row('Списки обновлены', when(s.lists_at))}
     ${!s.running && s.mode !== 'off' && s.log && s.log.length ? `<pre class="log" style="max-height:120px">${s.log.slice(-4).map(fmtLog).join('\n')}</pre>` : ''}
     <div class="zm-actions">${s.mode !== 'off' ? (s.running ? btn('rtStop', 'Остановить') : btn('rtStart', 'Запустить', 'pri')) + btn('rtRestart', 'Перезапустить') : ''}
-      ${btn('rtLists', 'Обновить списки')}${btn('rtLog', 'Журнал')}
+      ${btn('rtLists', 'Обновить списки')}${btn('rtCheck', 'Проверить всё')}${btn('rtLog', 'Журнал')}
       ${s.ui ? `<a class="btn" href="${esc(s.ui_url)}" target="_blank">Веб-интерфейс ↗</a>` : btn('rtUI', 'Поставить веб-интерфейс')}
       <span class="right"></span>${btn('rtRemove', 'Удалить', 'dng')}</div>`,
     s.mode === 'off' ? badge('off', 'выключено') : stBadge(true, s.running));
@@ -29,6 +29,17 @@ const rtActs = {
   rtStop() { ZM.call('rt_action', { action: 'stop' }, { ok: 'Остановлено' }); },
   rtRestart() { ZM.call('rt_action', { action: 'restart' }, { ok: 'Перезапущено' }); },
   rtLists() { ZM.call('rt_action', { action: 'lists' }, { title: 'Обновление списков' }); },
+  async rtCheck() {
+    const r = await ZM.api('rt_checkall').catch(e => ({ problems: ['ошибка: ' + e.message] }));
+    const gb = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' ГБ' : Math.round(b / 1048576) + ' МБ';
+    const info = i => i ? ` · использовано ${gb(i.upload + i.download)}${i.total ? ' из ' + gb(i.total) : ''}${i.expire ? ' · до ' + new Date(i.expire * 1000).toLocaleDateString('ru-RU') : ''}` : '';
+    ZM.modal(`<h3>Проверка маршрутизации</h3>
+      ${(r.problems && r.problems.length) ? notice('warn', r.problems.map(esc).join('<br>')) : notice('ok', 'Проблем не найдено')}
+      ${(r.groups || []).map(g => row(esc(g.name), `${g.alive}/${g.total} отвечают${g.best ? ' · лучший ' + g.best + ' мс' : ''} · выбран: ${esc(g.now || '—')}`)).join('')}
+      ${(r.providers || []).map(p => row('Подписка ' + esc(p.name), `${p.nodes} серверов${info(p.info)}`)).join('')}
+      ${row('Списки обновлены', when(r.lists_at))}
+      <div class="zm-actions"><button class="btn pri" onclick="ZM.closeModal()">Закрыть</button></div>`);
+  },
   rtLog() { logViewer('mihomo'); },
   async explain() {
     const t = val('exT'); if (!t) return;
@@ -48,6 +59,26 @@ const rtActs = {
   async pick(b) { try { await ZM.api('rt_select', { group: b.dataset.g, node: b.dataset.n }); ZM.toast('Выбран ' + b.dataset.n, 'ok'); rtActs.groups(); } catch (e) { ZM.toast(e.message, 'err'); } },
 };
 
+function catRow(cat) {
+  return `<div class="zm-row catrow" data-id="${esc(cat.id || '')}">
+    <label class="chk"><input type="checkbox" class="catOn" ${cat.enabled ? 'checked' : ''}></label>
+    <input type="text" class="catTitle" value="${esc(cat.title || '')}" placeholder="Название" style="flex:0 1 180px">
+    <input type="text" class="catUrl mono" value="${esc(cat.url || '')}" placeholder="https://…/lists.json" style="flex:1;min-width:200px">
+    <span class="muted">списков: ${cat.loaded || 0}</span>
+    ${cat.id === 'tachyon' ? '<span class="muted">Tachyon</span>' : btn('catdel', '✕', 'sm dng')}
+  </div>`;
+}
+
+async function catalogsCard() {
+  const info = await ZM.api('rt_catalogs').catch(() => ({ catalogs: [], total: 0 }));
+  const rows = (info.catalogs || []).map(cat => cat.id === 'itdoginfo'
+    ? row('itdoginfo (встроенный)', `списков: ${cat.loaded} · обновляется кнопкой «Обновить списки»`)
+    : catRow(cat)).join('');
+  return card('Списки сервисов', `<p class="hint">Источники готовых списков сайтов — всего доступно: ${info.total || 0}. Tachyon Lists — как в оригинале, по умолчанию выключен: включите и укажите адрес его каталога. «Мои списки» — свои каталоги в формате lists.json: записи с названием и ссылкой на текстовый файл доменов (подсети подхватятся из того же файла).</p>
+    <div id="catRows">${rows}</div>
+    <div class="zm-actions">${btn('catadd', '+ Каталог')}${btn('catsave', 'Сохранить каталоги', 'pri')}${btn('rebuild', 'Пересобрать списки')}</div>`);
+}
+
 function explainCard() {
   return card('Куда пойдёт сайт', `<p class="hint">Введите сайт или IP — панель покажет, пойдёт он через VPN/WARP или напрямую.</p>
     <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-row"></div>`);
@@ -59,7 +90,13 @@ function serversCard() {
 
 function svcChecks(services, chosen, prefix) {
   const set = new Set(chosen || []);
-  return `<div class="checks">${services.map(s => `<label class="chk"><input type="checkbox" class="${prefix}" value="${s.id}" ${set.has(s.id) ? 'checked' : ''}> ${esc(s.title)}</label>`).join('')}</div>`;
+  return `<div class="checks">${services.map(s => `<label class="chk"><input type="checkbox" class="${prefix}" value="${s.id}" ${set.has(s.id) ? 'checked' : ''}> ${esc(s.title)}${s.source && s.source !== 'itdoginfo' ? ` <span class="muted">· ${esc(s.source)}</span>` : ''}</label>`).join('')}</div>`;
+}
+
+function fmtSubInfo(i) {
+  if (!i) return '';
+  const gb = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' ГБ' : Math.round(b / 1048576) + ' МБ';
+  return `подписка: использовано ${gb(i.upload + i.download)}${i.total ? ' из ' + gb(i.total) : ''}${i.expire ? ' · действует до ' + new Date(i.expire * 1000).toLocaleDateString('ru-RU') : ''}`;
 }
 function checked(cls) { return Array.from(document.querySelectorAll('input.' + cls + ':checked')).map(x => x.value); }
 
@@ -97,11 +134,14 @@ ZM.page('forkozz', {
     const s = this.s = await rtStatus(), c = s.config;
     let h = engineCard(s, 'forkozz');
     if (!s.installed) return h;
+    const subs = s.running ? await ZM.api('rt_subinfo').catch(() => ({ infos: [] })) : { infos: [] };
+    const subBySec = {}; (subs.infos || []).forEach(i => { subBySec[i.section] = i; });
     const modeT = { links: 'ссылки', subscription: 'подписка', warp: 'WARP', interface: 'интерфейс' };
+    const chainName = x => !x.chain ? '' : x.chain === 'warp' ? ' · выход через WARP' : ' · выход через «' + esc(((c.sections || []).find(v => v.id === x.chain) || {}).name || x.chain) + '»';
     const secs = (c.sections || []).map((x, i) => `<div class="tile" style="cursor:default">
-      <span class="tt"><span class="dot ${x.enabled ? 'ok' : 'off'}"></span>${esc(x.name)} <span class="muted" style="font-weight:400">· ${modeT[x.mode]}${x.pinned ? ' · ' + esc(x.pinned) : ''}</span>
+      <span class="tt"><span class="dot ${x.enabled ? 'ok' : 'off'}"></span>${esc(x.name)} <span class="muted" style="font-weight:400">· ${modeT[x.mode]}${x.pinned ? ' · ' + esc(x.pinned) : ''}${chainName(x)}</span>
         <span class="right">${btn('move', '↑', 'sm', { id: x.id, d: -1 })}${btn('move', '↓', 'sm', { id: x.id, d: 1 })}${btn('edit', 'Изменить', 'sm', { i: i })}${btn('del', '✕', 'sm dng', { id: x.id })}</span></span>
-      <span class="ts">${(x.services || []).map(id => (s.services.find(v => v.id === id) || {}).title || id).join(', ') || 'без готовых списков'}${x.domains ? ' · свои домены' : ''}${x.subnets ? ' · подсети' : ''}</span></div>`).join('');
+      <span class="ts">${(x.services || []).map(id => (s.services.find(v => v.id === id) || {}).title || id).join(', ') || 'без готовых списков'}${x.domains ? ' · свои домены' : ''}${x.subnets ? ' · подсети' : ''}${x.mode === 'subscription' && subBySec[x.id] ? '<br>' + esc(fmtSubInfo(subBySec[x.id])) : ''}</span></div>`).join('');
     return h + `
       ${card('Секции', `<p class="hint">Каждая секция — способ подключения (VPN-ссылки, подписка, WARP или сетевой интерфейс, например туннель AmneziaWG) и что через него пускать. Правила проверяются сверху вниз.</p>
         <div style="display:flex;flex-direction:column;gap:8px">${secs || '<p class="empty">Секций нет</p>'}</div>`, btn('edit', '+ Секция', 'sm pri', { i: -1 }))}
@@ -109,13 +149,20 @@ ZM.page('forkozz', {
       ${card('Общие настройки', `
         ${field('Исключения — всегда напрямую (домены, IP, подсети)', `<textarea class="mono" id="gEx" style="min-height:90px" placeholder="sberbank.ru&#10;203.0.113.0/24">${esc(c.exclude)}</textarea>`)}
         <div class="row2">${field('DNS', sel('gDns', [['fake-ip', 'fake-ip (быстрее)'], ['redir-host', 'redir-host (реальные IP)']], c.dns_mode))}
-        ${field('Обновлять списки', sel('gIv', [['1h', 'каждый час'], ['3h', 'каждые 3 ч'], ['12h', 'каждые 12 ч'], ['1d', 'раз в день'], ['3d', 'раз в 3 дня'], ['off', 'не обновлять']], c.lists_interval))}</div>
+        ${field('Обновлять списки', sel('gIv', [['1h', 'каждый час'], ['3h', 'каждые 3 ч'], ['12h', 'каждые 12 ч'], ['1d', 'раз в день'], ['3d', 'раз в 3 дня'], ['night', 'ночью (3–5 ч)'], ['off', 'не обновлять']], c.lists_interval))}</div>
         <label class="chk"><input type="checkbox" id="gQ" ${c.block_quic ? 'checked' : ''}> Блокировать QUIC для сайтов из секций (быстрый переход на TCP)</label>
         <div class="zm-actions">${btn('globals', 'Сохранить', 'pri')}</div>`)}
       ${explainCard()}
-      </div>${serversCard()}`;
+      </div>${await catalogsCard()}${serversCard()}`;
   },
   act: Object.assign({}, rtActs, {
+    catadd() { document.getElementById('catRows').insertAdjacentHTML('beforeend', catRow({})); },
+    catdel(b) { b.closest('.catrow').remove(); },
+    catsave() {
+      const cats = Array.from(document.querySelectorAll('.catrow')).map(r => ({ id: r.dataset.id, title: r.querySelector('.catTitle').value, url: r.querySelector('.catUrl').value, enabled: r.querySelector('.catOn').checked }));
+      ZM.call('rt_catalog_set', { catalogs: cats }, { title: 'Каталоги списков' });
+    },
+    rebuild() { ZM.call('rt_lists_rebuild', {}, { title: 'Пересборка списков' }); },
     async move(b) { await ZM.call('rt_section_move', { id: b.dataset.id, dir: +b.dataset.d }, { ok: 'Порядок изменён' }); },
     async del(b) { if (await ZM.confirm('Удалить секцию?', '', 'Удалить', true)) ZM.call('rt_section_delete', { id: b.dataset.id }, { ok: 'Секция удалена' }); },
     globals() { ZM.call('rt_globals', { globals: { exclude: val('gEx'), dns_mode: val('gDns'), lists_interval: val('gIv'), block_quic: val('gQ') } }, { ok: 'Сохранено' }); },
@@ -133,6 +180,9 @@ ZM.page('forkozz', {
           ${field('Скрыть серверы со словами', `<input type="text" id="sXF" value="${esc(x.exclude_filter || '')}" placeholder="RU, Russia">`)}</div>
         <div id="mIf">${field('Интерфейс Windows', `<input type="text" id="sIf" list="ifl" value="${esc(x.iface || '')}" placeholder="например, имя туннеля AmneziaWG"><datalist id="ifl">${(aw.tunnels || []).map(t => `<option value="${esc(t.name)}">`).join('')}</datalist>`)}</div>
         <div id="mPin">${field('Сервер', `<input type="text" id="sPin" value="${esc(x.pinned || '')}" placeholder="пусто — автовыбор самого быстрого">`)}</div>
+        <div id="mChain"><div class="row2">${field('Выходить через', sel('sChain', [['', 'напрямую'], ['warp', 'WARP (туннели Steer)'], ...(s.config.sections || []).filter(v => v.id && v.id !== x.id).map(v => [v.id, 'секцию «' + v.name + '»'])], x.chain || ''))}
+        ${field('Убрать из Авто — серверы со словами', `<input type="text" id="sAX" value="${esc(x.auto_exclude || '')}" placeholder="Premium, Trial">`)}</div>
+        <p class="hint" style="margin:0">Цепочка выходов: серверы этой секции подключаются через выбранный выход. «Убрать из Авто» — серверы остаются в списке для ручного выбора, но автовыбор их не берёт.</p></div>
         <b>Что пускать через секцию</b>${svcChecks(s.services, x.services, 'ssvc')}
         <div class="row2">${field('Свои домены', `<textarea class="mono" id="sDom" style="min-height:80px">${esc(x.domains || '')}</textarea>`)}
         ${field('Свои IP и подсети', `<textarea class="mono" id="sNet" style="min-height:80px">${esc(x.subnets || '')}</textarea>`)}</div>
@@ -145,6 +195,7 @@ ZM.page('forkozz', {
         d.querySelector('#mSub').hidden = m !== 'subscription';
         d.querySelector('#mIf').hidden = m !== 'interface';
         d.querySelector('#mPin').hidden = m !== 'links' && m !== 'subscription';
+        d.querySelector('#mChain').hidden = m === 'warp';
       };
       showMode();
       d.querySelector('#sMode').addEventListener('change', showMode);
@@ -152,7 +203,8 @@ ZM.page('forkozz', {
         const a = e.target.dataset.x; if (!a) return;
         if (a === 'no') return ZM.closeModal();
         const sec = { id: x.id, name: val('sName'), enabled: val('sOn'), mode: val('sMode'), links: val('sLinks'), sub_urls: val('sSub'), sub_interval: val('sIv'),
-          filter: val('sF'), exclude_filter: val('sXF'), iface: val('sIf'), pinned: val('sPin'), services: checked('ssvc'), domains: val('sDom'), subnets: val('sNet'), list_urls: val('sLU') };
+          filter: val('sF'), exclude_filter: val('sXF'), iface: val('sIf'), pinned: val('sPin'), services: checked('ssvc'), domains: val('sDom'), subnets: val('sNet'), list_urls: val('sLU'),
+          chain: val('sChain'), auto_exclude: val('sAX') };
         ZM.closeModal();
         await ZM.call('rt_section_save', { section: sec }, { title: 'Применение секции' });
       });
@@ -169,7 +221,7 @@ ZM.page('mixomo', {
     let h = engineCard(s, 'mixomo');
     if (!s.installed) return h;
     const conf = await ZM.api('rt_mixomo_get');
-    const presets = s.services.slice(0, 9);
+    const presets = s.services;
     const chosen = (m.list_preset || 'russia_inside').split(',');
     return h + `<div class="zm-cards c2">
       ${card('Mixomo по подписке', `<p class="hint">Mihomo со своей VPN-подпиской: через VPN идут сайты из выбранных списков, остальное — напрямую. Конфигурация создаётся автоматически, её можно поправить ниже.</p>

@@ -17,49 +17,70 @@ import (
 
 const itdRaw = "https://raw.githubusercontent.com/itdoginfo/allow-domains/main"
 
-// Service is one itdoginfo category (router SERVICES_BASE).
+// Service is one service list: an itdoginfo category or an entry of an
+// external lists.json catalog (Tachyon slot / «Мои списки»).
 type Service struct {
 	ID      string `json:"id"`
 	Title   string `json:"title"`
 	Domains string `json:"-"`
 	Subnets string `json:"-"`
+	Source  string `json:"source,omitempty"` // "itdoginfo" or the catalog title
 }
 
 var Services = []Service{
-	{"russia_inside", "Россия: заблокированные внутри", itdRaw + "/Russia/inside-raw.lst", ""},
-	{"russia_outside", "Россия: недоступные снаружи", itdRaw + "/Russia/outside-raw.lst", ""},
-	{"ukraine_inside", "Украина: заблокированные", itdRaw + "/Ukraine/inside-raw.lst", ""},
-	{"geoblock", "Геоблок (сервисы, закрывшие РФ)", itdRaw + "/Categories/geoblock.lst", ""},
-	{"block", "Заблокированные (РКН)", itdRaw + "/Categories/block.lst", ""},
-	{"porn", "18+", itdRaw + "/Categories/porn.lst", ""},
-	{"news", "Новости", itdRaw + "/Categories/news.lst", ""},
-	{"anime", "Аниме", itdRaw + "/Categories/anime.lst", ""},
-	{"hodca", "HODCA", itdRaw + "/Categories/hodca.lst", ""},
-	{"youtube", "YouTube", itdRaw + "/Services/youtube.lst", ""},
-	{"hdrezka", "HDrezka", itdRaw + "/Services/hdrezka.lst", ""},
-	{"tiktok", "TikTok", itdRaw + "/Services/tiktok.lst", ""},
-	{"google_ai", "Google AI (Gemini)", itdRaw + "/Services/google_ai.lst", ""},
-	{"google_play", "Google Play", itdRaw + "/Services/google_play.lst", ""},
-	{"google_meet", "Google Meet", itdRaw + "/Services/google_meet.lst", itdRaw + "/Subnets/IPv4/google_meet.lst"},
-	{"discord", "Discord", itdRaw + "/Services/discord.lst", itdRaw + "/Subnets/IPv4/discord.lst"},
-	{"meta", "Meta (Instagram, Facebook, WhatsApp)", itdRaw + "/Services/meta.lst", itdRaw + "/Subnets/IPv4/meta.lst"},
-	{"twitter", "X / Twitter", itdRaw + "/Services/twitter.lst", itdRaw + "/Subnets/IPv4/twitter.lst"},
-	{"telegram", "Telegram", itdRaw + "/Services/telegram.lst", itdRaw + "/Subnets/IPv4/telegram.lst"},
-	{"roblox", "Roblox", itdRaw + "/Services/roblox.lst", itdRaw + "/Subnets/IPv4/roblox.lst"},
-	{"cloudflare", "Cloudflare", itdRaw + "/Services/cloudflare.lst", itdRaw + "/Subnets/IPv4/cloudflare.lst"},
-	{"cloudfront", "CloudFront", itdRaw + "/Services/cloudfront.lst", itdRaw + "/Subnets/IPv4/cloudfront.lst"},
-	{"digitalocean", "DigitalOcean", itdRaw + "/Services/digitalocean.lst", itdRaw + "/Subnets/IPv4/digitalocean.lst"},
-	{"hetzner", "Hetzner", itdRaw + "/Services/hetzner.lst", itdRaw + "/Subnets/IPv4/hetzner.lst"},
-	{"ovh", "OVH", itdRaw + "/Services/ovh.lst", itdRaw + "/Subnets/IPv4/ovh.lst"},
+	{"russia_inside", "Россия: заблокированные внутри", itdRaw + "/Russia/inside-raw.lst", "", "itdoginfo"},
+	{"russia_outside", "Россия: недоступные снаружи", itdRaw + "/Russia/outside-raw.lst", "", "itdoginfo"},
+	{"ukraine_inside", "Украина: заблокированные", itdRaw + "/Ukraine/inside-raw.lst", "", "itdoginfo"},
+	{"geoblock", "Геоблок (сервисы, закрывшие РФ)", itdRaw + "/Categories/geoblock.lst", "", "itdoginfo"},
+	{"block", "Заблокированные (РКН)", itdRaw + "/Categories/block.lst", "", "itdoginfo"},
+	{"porn", "18+", itdRaw + "/Categories/porn.lst", "", "itdoginfo"},
+	{"news", "Новости", itdRaw + "/Categories/news.lst", "", "itdoginfo"},
+	{"anime", "Аниме", itdRaw + "/Categories/anime.lst", "", "itdoginfo"},
+	{"hodca", "HODCA", itdRaw + "/Categories/hodca.lst", "", "itdoginfo"},
+	{"youtube", "YouTube", itdRaw + "/Services/youtube.lst", "", "itdoginfo"},
+	{"hdrezka", "HDrezka", itdRaw + "/Services/hdrezka.lst", "", "itdoginfo"},
+	{"tiktok", "TikTok", itdRaw + "/Services/tiktok.lst", "", "itdoginfo"},
+	{"google_ai", "Google AI (Gemini)", itdRaw + "/Services/google_ai.lst", "", "itdoginfo"},
+	{"google_play", "Google Play", itdRaw + "/Services/google_play.lst", "", "itdoginfo"},
+	{"google_meet", "Google Meet", itdRaw + "/Services/google_meet.lst", itdRaw + "/Subnets/IPv4/google_meet.lst", "itdoginfo"},
+	{"discord", "Discord", itdRaw + "/Services/discord.lst", itdRaw + "/Subnets/IPv4/discord.lst", "itdoginfo"},
+	{"meta", "Meta (Instagram, Facebook, WhatsApp)", itdRaw + "/Services/meta.lst", itdRaw + "/Subnets/IPv4/meta.lst", "itdoginfo"},
+	{"twitter", "X / Twitter", itdRaw + "/Services/twitter.lst", itdRaw + "/Subnets/IPv4/twitter.lst", "itdoginfo"},
+	{"telegram", "Telegram", itdRaw + "/Services/telegram.lst", itdRaw + "/Subnets/IPv4/telegram.lst", "itdoginfo"},
+	{"roblox", "Roblox", itdRaw + "/Services/roblox.lst", itdRaw + "/Subnets/IPv4/roblox.lst", "itdoginfo"},
+	{"cloudflare", "Cloudflare", itdRaw + "/Services/cloudflare.lst", itdRaw + "/Subnets/IPv4/cloudflare.lst", "itdoginfo"},
+	{"cloudfront", "CloudFront", itdRaw + "/Services/cloudfront.lst", itdRaw + "/Subnets/IPv4/cloudfront.lst", "itdoginfo"},
+	{"digitalocean", "DigitalOcean", itdRaw + "/Services/digitalocean.lst", itdRaw + "/Subnets/IPv4/digitalocean.lst", "itdoginfo"},
+	{"hetzner", "Hetzner", itdRaw + "/Services/hetzner.lst", itdRaw + "/Subnets/IPv4/hetzner.lst", "itdoginfo"},
+	{"ovh", "OVH", itdRaw + "/Services/ovh.lst", itdRaw + "/Subnets/IPv4/ovh.lst", "itdoginfo"},
 }
 
 func serviceByID(id string) (Service, bool) {
 	for _, s := range Services {
 		if s.ID == id {
+			s.Source = "itdoginfo"
 			return s, true
 		}
 	}
+	for _, it := range loadCatalogItems() {
+		if it.ID == id {
+			return Service{ID: it.ID, Title: it.Title, Source: catalogTitle(it.Source), Domains: it.Domains, Subnets: it.Subnets}, true
+		}
+	}
 	return Service{}, false
+}
+
+// allServices is the built-in itdoginfo catalog plus every cached catalog entry.
+func allServices() []Service {
+	out := make([]Service, 0, len(Services)+16)
+	for _, s := range Services {
+		s.Source = "itdoginfo"
+		out = append(out, s)
+	}
+	for _, it := range loadCatalogItems() {
+		out = append(out, Service{ID: it.ID, Title: it.Title, Source: catalogTitle(it.Source), Domains: it.Domains, Subnets: it.Subnets})
+	}
+	return out
 }
 
 // Section is a Forkozz routing section: what goes where.
@@ -79,6 +100,31 @@ type Section struct {
 	Domains  string   `json:"domains"`
 	Subnets  string   `json:"subnets"`
 	ListURLs string   `json:"list_urls"`
+	// Chain is the exit chain (router: «Через что выходить»): "" — direct,
+	// "warp" — through the WARP group, otherwise the ID of another section
+	// whose group this section's proxies dial through (mihomo dialer-proxy).
+	Chain string `json:"chain"`
+	// AutoExclude lists node names kept out of the auto (url-test) group
+	// (router/Happ: «Убрать из Авто»); they stay selectable by hand.
+	AutoExclude string `json:"auto_exclude"`
+}
+
+// Catalog is one external lists.json source of service lists: the built-in
+// Tachyon slot or a user catalog («Мои списки»).
+type Catalog struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+}
+
+// ListItem is one parsed entry of a lists.json catalog, cached on disk.
+type ListItem struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Domains string `json:"domains"`
+	Subnets string `json:"subnets,omitempty"`
+	Source  string `json:"source"` // catalog ID
 }
 
 // Steer: automatic free WARP tunnels for chosen services.
@@ -107,6 +153,7 @@ type Config struct {
 	Sections  []Section `json:"sections"`
 	Steer     Steer     `json:"steer"`
 	Mixomo    Mixomo    `json:"mixomo"`
+	Catalogs  []Catalog `json:"catalogs"`
 	Exclude   string    `json:"exclude"`
 	DNSMode   string    `json:"dns_mode"` // fake-ip | redir-host
 	ListsIv   string    `json:"lists_interval"`
@@ -122,6 +169,12 @@ var (
 	mu sync.Mutex
 )
 
+// TachyonCatalogID is the built-in Tachyon Lists source slot. The original
+// ships Tachyon off by default; the catalog URL is filled in the panel
+// (the Steer core that carries the upstream address is not part of the
+// manager repo — see DECISIONS, П10).
+const TachyonCatalogID = "tachyon"
+
 func Load() Config {
 	c := Config{DNSMode: "fake-ip", ListsIv: "1d", CtrlPort: 9097, Steer: Steer{Tunnels: 2, I1: "quic"}}
 	kv.Load(&c)
@@ -130,6 +183,15 @@ func Load() Config {
 	}
 	if c.Steer.Tunnels == 0 {
 		c.Steer.Tunnels = 2
+	}
+	found := false
+	for _, cat := range c.Catalogs {
+		if cat.ID == TachyonCatalogID {
+			found = true
+		}
+	}
+	if !found {
+		c.Catalogs = append([]Catalog{{ID: TachyonCatalogID, Title: "Tachyon Lists", Enabled: false}}, c.Catalogs...)
 	}
 	return c
 }
