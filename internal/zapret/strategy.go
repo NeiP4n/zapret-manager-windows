@@ -30,9 +30,10 @@ var (
 const wssLine = "--wssize 1:6"
 
 // syncBlocks re-applies the standing optional blocks after a rebuild, in the same
-// order zapret_restart runs them on the router: the #gvideoN block first
-// (_zo_gv_sync), then the #DoH block (_zo_doh_sync).
-func syncBlocks(body []string) []string { return dohSync(gvideoSync(body)) }
+// order zapret_restart runs them on the router: the ipid masking first
+// (_yv_ipid_sync), then the #gvideoN block (_zo_gv_sync), then the #DoH block
+// (_zo_doh_sync).
+func syncBlocks(body []string) []string { return dohSync(gvideoSync(ipidSync(body))) }
 
 // mutate loads the body, applies fn, saves and restarts winws. Around fn it performs the
 // same two preservation passes as the router's dispatcher: the user block
@@ -954,6 +955,19 @@ func SetOpt(what, val string, ctx context.Context) error {
 		return ErrNotInstalled
 	}
 	switch what {
+	case "ipid":
+		// router: zapret_opt_set ipid:on|off writes the flag file and applies
+		// the masking to the YouTube profile right away; every later rebuild
+		// re-syncs it (ipidSync in syncBlocks). Settings.Ipid == "" mirrors
+		// "no flag file": the body is never touched.
+		if err := Guard(); err != nil {
+			return err
+		}
+		if val != "on" && val != "off" {
+			return fmt.Errorf("неизвестное значение")
+		}
+		app.Update(func(s *app.Settings) { s.Ipid = val })
+		return mutate(func(b []string) ([]string, error) { return b, nil })
 	case "gv":
 		if err := Guard(); err != nil {
 			return err

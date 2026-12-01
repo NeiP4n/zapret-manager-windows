@@ -242,6 +242,8 @@ type Status struct {
 	Gv        string        `json:"gv"`       // googlevideo block in the body: "7" or ""
 	GvWant    string        `json:"gv_want"`  // selected gVideo number (Settings), "" = off
 	GvList    string        `json:"gv_list"`  // available gVideo numbers, space-separated
+	Ipid      bool          `json:"ipid"`      // YouTube profile in the body carries --ip-id=zero
+	IpidWant  string        `json:"ipid_want"` // standing ipid selection (Settings): "", "on" or "off"
 	Nochange  bool          `json:"nochange"`
 	PortsTCP  string        `json:"ports_tcp"`
 	PortsUDP  string        `json:"ports_udp"`
@@ -275,6 +277,8 @@ func GetStatus() Status {
 		ids = append(ids, strconv.Itoa(n))
 	}
 	st.GvList = strings.Join(ids, " ")
+	st.Ipid = ipidOn(body)
+	st.IpidWant = s.Ipid
 	st.Running = st.Proc.Running
 	st.RknFits = st.RknOn || hasLine(body, exclHL)
 	st.RknCount = countLines(ListPath(RknList))

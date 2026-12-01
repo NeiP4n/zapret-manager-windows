@@ -26,6 +26,7 @@ func TestRouterParity(t *testing.T) {
 		{"strategy_set_v v7", "_zo_wss_add", "strategy_set_v v2", "_zo_wss_del", "strategy_set_youtube Yv05", "discord_set_dv 17", "discord_set_dv 3", "strategy_set_flowseal 'general (FAKE TLS AUTO)'", "discord_set_dv 9"},
 		{"strategy_set_v v7", "zapret_opt_set gv:7", "strategy_set_v v3", "zapret_opt_set gv:12", "strategy_set_youtube Yv05", "zapret_opt_set gv:off", "strategy_set_v v2", "zapret_opt_set gv:1"},
 		{"zapret_opt_set gv:2", "strategy_set_v v5", "discord_set_dv 5", "game_set 2", "zapret_opt_set gv:3", "youtube_quic_set on", "strategy_set_flowseal 'general (ALT11)'", "zapret_opt_set gv:off", "zapret_opt_set gv:10"},
+		{"strategy_set_v v7", "strategy_set_youtube Yv03", "zapret_opt_set ipid:on", "strategy_set_v v3", "zapret_opt_set ipid:off", "zapret_opt_set ipid:on", "strategy_set_youtube off"},
 	}
 	for si, sc := range scenarios {
 		w := t.TempDir()
