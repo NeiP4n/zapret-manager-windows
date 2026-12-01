@@ -29,6 +29,11 @@ var (
 
 const wssLine = "--wssize 1:6"
 
+// syncBlocks re-applies the standing optional blocks after a rebuild, in the same
+// order zapret_restart runs them on the router: the #gvideoN block first
+// (_zo_gv_sync), then the #DoH block (_zo_doh_sync).
+func syncBlocks(body []string) []string { return dohSync(gvideoSync(body)) }
+
 // mutate loads the body, applies fn, saves and restarts winws. Around fn it performs the
 // same two preservation passes as the router's dispatcher: the user block
 // #CustomStart…#CustomEnd is lifted out before the change and dropped back at the very
@@ -43,7 +48,7 @@ func mutate(fn func(body []string) ([]string, error)) error {
 	if err != nil {
 		return err
 	}
-	body = insertCustom(dohSync(body), custom)
+	body = insertCustom(syncBlocks(body), custom)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -63,7 +68,7 @@ func mutateRaw(fn func(body []string) ([]string, error)) error {
 		return err
 	}
 	app.Update(func(s *app.Settings) { s.DohOn = dohOn(body) })
-	body = dohSync(body)
+	body = syncBlocks(body)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -360,7 +365,7 @@ func SetV(n int) error {
 	}
 	body = reapplyOpts(body, k.wss)
 	body = Normalize(body)
-	body = insertCustom(dohSync(body), k.custom)
+	body = insertCustom(syncBlocks(body), k.custom)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -450,7 +455,7 @@ func SetFlowseal(name string) error {
 		body = udp443Add(body)
 	}
 	body = reapplyOpts(body, k.wss)
-	body = insertCustom(dohSync(body), k.custom)
+	body = insertCustom(syncBlocks(body), k.custom)
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -752,7 +757,7 @@ func SetGame(choice string) error {
 		xtremeUndo(rest)
 		out, _ := DropProfiles(rest, gameRx, nil)
 		RemovePorts(PortsGameTCP, PortsGameUDP)
-		if err := SaveBody(insertCustom(dohSync(out), custom)); err != nil {
+		if err := SaveBody(insertCustom(syncBlocks(out), custom)); err != nil {
 			return err
 		}
 		return Restart()
@@ -932,12 +937,37 @@ func wssAdd(body []string) []string {
 	return append(body, "--new", "--filter-tcp=443", wssLine)
 }
 
-// SetOpt toggles extras: rkn:on|off, wssize:on|off, doh:on|off (zapret_opt_set).
+// SetOpt toggles extras: rkn:on|off, wssize:on|off, doh:on|off, gv:N|off (zapret_opt_set).
 func SetOpt(what, val string, ctx context.Context) error {
 	if !Installed() {
 		return ErrNotInstalled
 	}
 	switch what {
+	case "gv":
+		if err := Guard(); err != nil {
+			return err
+		}
+		if val == "off" {
+			app.Update(func(s *app.Settings) { s.GVideo = 0 })
+			return mutate(func(b []string) ([]string, error) { return b, nil })
+		}
+		if !isNumber(val) {
+			return fmt.Errorf("неизвестное значение")
+		}
+		if !app.Exists(gvideoFile()) {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			_ = DownloadGVideo(ctx, nil) // the router's _str_path fetches the list on demand
+		}
+		if !app.Exists(gvideoFile()) {
+			return fmt.Errorf("список стратегий gVideo не загружен — проверьте интернет и нажмите «Обновить список» на вкладке YouTube")
+		}
+		if len(findBlock(app.ReadText(gvideoFile()), "gVideo"+val)) == 0 {
+			return fmt.Errorf("варианта gVideo%s нет в списке", val)
+		}
+		app.Update(func(s *app.Settings) { s.GVideo = atoi(val) })
+		return mutate(func(b []string) ([]string, error) { return b, nil })
 	case "doh":
 		if err := Guard(); err != nil {
 			return err

@@ -25,6 +25,7 @@ const (
 	FlowsealRaw   = "https://github.com/Flowseal/zapret-discord-youtube/raw/refs/heads/main/bin"
 	ExcludeURL    = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/zapret-hosts-user-exclude.txt"
 	YoutubeStrURL = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrYoutube"
+	GVideoStrURL  = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrGVideo"
 	RknURL        = "https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
 )
 
@@ -42,6 +43,7 @@ func Installed() bool      { return app.Exists(WinwsExe()) || (app.Dev && app.Ex
 func bodyPath() string     { return app.P("state", "strategy.txt") }
 func flowsealFile() string { return app.P("state", "flowseal_strategies.txt") }
 func youtubeFile() string  { return app.P("state", "youtube_strategies.txt") }
+func gvideoFile() string   { return app.P("state", "gvideo_strategies.txt") }
 func ListPath(rel string) string {
 	return filepath.Join(app.Base, filepath.FromSlash(rel))
 }
@@ -228,6 +230,9 @@ type Status struct {
 	RknFits   bool          `json:"rkn_fits"`
 	RknCount  int           `json:"rkn_count"`
 	Wssize    bool          `json:"wssize"`
+	Gv        string        `json:"gv"`       // googlevideo block in the body: "7" or ""
+	GvWant    string        `json:"gv_want"`  // selected gVideo number (Settings), "" = off
+	GvList    string        `json:"gv_list"`  // available gVideo numbers, space-separated
 	Nochange  bool          `json:"nochange"`
 	PortsTCP  string        `json:"ports_tcp"`
 	PortsUDP  string        `json:"ports_udp"`
@@ -250,6 +255,17 @@ func GetStatus() Status {
 		PortsTCP: s.PortsTCP, PortsUDP: s.PortsUDP, IPv6: !s.DisableIPv6,
 		TsWarning: strings.Contains(text, "=ts"), Proc: osx.ProcStatus(ProcName),
 	}
+	if n := gvideoCur(body); n > 0 {
+		st.Gv = strconv.Itoa(n)
+	}
+	if s.GVideo > 0 {
+		st.GvWant = strconv.Itoa(s.GVideo)
+	}
+	var ids []string
+	for _, n := range GVideoIDs() {
+		ids = append(ids, strconv.Itoa(n))
+	}
+	st.GvList = strings.Join(ids, " ")
 	st.Running = st.Proc.Running
 	st.RknFits = st.RknOn || hasLine(body, exclHL)
 	st.RknCount = countLines(ListPath(RknList))

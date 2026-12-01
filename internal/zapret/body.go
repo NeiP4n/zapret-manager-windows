@@ -21,7 +21,7 @@ const (
 )
 
 var (
-	nfqMarkRx    = regexp.MustCompile(`^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$)`)
+	nfqMarkRx    = regexp.MustCompile(`^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$|gvideo[0-9]+[ \t]*$)`)
 	udp443MarkRx = regexp.MustCompile(`^[ \t]*#[ \t]*udp443[ \t]*$`)
 	nochangeRx   = regexp.MustCompile(`(?i)#[ \t]*nochange`)
 	neverRx      = regexp.MustCompile(`^#ZM_NEVER_MATCHES$`)
@@ -225,7 +225,15 @@ func RouterPaths(text string) string {
 func Name(body []string) string {
 	var parts []string
 	custom := false
+	gv := ""
 	for _, l := range body {
+		// the #gvideoN marker is not a name: the router label appends "gVideoN" at the end
+		if m := gvideoMarkRx.FindStringSubmatch(l); m != nil {
+			if gv == "" {
+				gv = "gVideo" + m[1]
+			}
+			continue
+		}
 		t := strings.TrimSpace(l)
 		if !strings.HasPrefix(t, "#") {
 			continue
@@ -244,6 +252,9 @@ func Name(body []string) string {
 	}
 	if hasLine(body, "--filter-udp=443") {
 		parts = append(parts, "QUIC")
+	}
+	if gv != "" {
+		parts = append(parts, gv)
 	}
 	return strings.Join(parts, " ")
 }

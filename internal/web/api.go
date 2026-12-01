@@ -161,6 +161,14 @@ func register() {
 				return job("youtube_download", "Загрузка стратегий YouTube", func(j *app.Job) error { return zapret.DownloadYoutube(j.Ctx(), j) })
 			}
 			return M{"items": zapret.YoutubeList()}, nil
+		case "gvideo":
+			if a.B("peek") {
+				return M{"items": zapret.GVideoList()}, nil
+			}
+			if a.B("refresh") || len(zapret.GVideoList()) == 0 {
+				return job("gvideo_download", "Загрузка стратегий googlevideo", func(j *app.Job) error { return zapret.DownloadGVideo(j.Ctx(), j) })
+			}
+			return M{"items": zapret.GVideoList()}, nil
 		}
 		return nil, fmt.Errorf("неизвестный список")
 	})
