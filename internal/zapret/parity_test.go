@@ -47,6 +47,12 @@ func TestRouterParity(t *testing.T) {
 		if gv := os.Getenv("ZM_GV"); gv != "" {
 			_ = app.WriteText(gvideoFile(), NormalizePaths(readFile(t, gv)))
 		}
+		if v := os.Getenv("ZM_V"); v != "" {
+			seedStrList(t, v, vFile())
+		}
+		if dv := os.Getenv("ZM_DV"); dv != "" {
+			seedStrList(t, dv, dvFile())
+		}
 		_ = SaveBody([]string{"--filter-tcp=443"})
 		for i, op := range sc {
 			runOp(t, op)
@@ -117,6 +123,19 @@ func parseDump(s string) []string {
 		steps = append(steps, strings.TrimRight(part[i+1:], "\n"))
 	}
 	return steps
+}
+
+// seedStrList stores a raw router list file the way DownloadV/DownloadDv do:
+// the _str_fetch normalization first, then portable paths.
+func seedStrList(t *testing.T, src, dst string) {
+	t.Helper()
+	norm, err := normalizeStrList(readFile(t, src))
+	if err != nil {
+		t.Fatalf("seed %s: %v", src, err)
+	}
+	if err := app.WriteText(dst, NormalizePaths(norm)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func copyF(t *testing.T, a, b string) {
