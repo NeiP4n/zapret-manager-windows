@@ -494,6 +494,9 @@ func register() {
 		return nil, tg.Configure(a.S("id"), c)
 	})
 	reg("tg_restart_all", func(ctx context.Context, a Args) (any, error) { tg.RestartAll(); return nil, nil })
+	reg("tg_ext_check", func(ctx context.Context, a Args) (any, error) {
+		return tg.CheckExt(ctx, a.S("id"), a.S("host"))
+	})
 
 	// ---------- AmneziaWG ----------
 	reg("awg_status", func(ctx context.Context, a Args) (any, error) { return awg.Status(), nil })

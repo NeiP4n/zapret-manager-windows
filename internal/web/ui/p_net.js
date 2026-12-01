@@ -196,13 +196,29 @@ ZM.page('tgproxy', {
   },
   item(t, lan) {
     const c = t.config;
-    if (!c.installed) return card(esc(t.title), `<p class="hint">${t.id === 'go' ? 'Go-версия: SOCKS5 (по умолчанию порт 1080) или MTProto.' : 'Rust-версия: MTProto с маскировкой FakeTLS (порт 1443).'}</p>
+    if (!c.installed) return card(esc(t.title), `<p class="hint">${t.id === 'go' ? 'Go-версия: SOCKS5 (по умолчанию порт 1080) или MTProto.' : 'Rust-версия: MTProto с маскировкой FakeTLS (порт 1443), с версии 2.6.0 — ещё и SOCKS5.'}</p>
       <div class="zm-actions">${btn('install', 'Установить', 'pri', { id: t.id })}</div>`, badge('off', 'не установлен'));
+    const linkRow = (label, link) => link ? `${row(label, `<a href="${esc(link)}" class="mono" style="font-size:12px">${esc(link.replace(/secret=([0-9a-f]{6})[0-9a-f]+/i, 'secret=$1…'))}</a>`)}
+      <div class="zm-actions">${btn('copy', 'Копировать', 'sm', { l: link })}<a class="btn sm" href="${esc(link)}">Открыть в Telegram</a></div>` : '';
+    const socks = t.id === 'rs' ? `
+      <hr class="zm-sep">
+      <label class="chk"><input type="checkbox" id="sc_${t.id}" ${c.socks_on ? 'checked' : ''} ${t.socks_ok ? '' : 'disabled'}> SOCKS5 в этом прокси</label>
+      ${t.socks_ok ? `<div class="row2">
+        ${field('Порт SOCKS5', `<input type="number" id="sp_${t.id}" value="${c.socks_port || 1080}">`)}
+        <label class="chk" style="align-self:end"><input type="checkbox" id="sl_${t.id}" ${c.socks_lan ? 'checked' : ''}> Для устройств дома (адрес ${esc(lan)})</label>
+      </div>
+      ${linkRow('Ссылка SOCKS5', t.socks_link)}` : '<p class="hint">SOCKS5 есть в Rust с версии 2.6.0 — обновите прокси, чтобы включить.</p>'}` : '';
+    const ext = (t.id === 'rs' || c.mode === 'mtproto') ? `
+      <hr class="zm-sep">
+      <label class="chk"><input type="checkbox" id="xo_${t.id}" ${c.ext_open ? 'checked' : ''}> Доступ из интернета</label>
+      ${field('Домен или внешний IP', `<input type="text" id="xh_${t.id}" value="${esc(c.ext_host)}" placeholder="например, myhome.ddns.net">`)}
+      ${linkRow('Ссылка из интернета', t.ext_link)}
+      <div class="zm-actions">${btn('extcheck', 'Проверить доступ', 'sm', { id: t.id })}</div>
+      <div id="xc_${t.id}"></div>` : '';
     return card(esc(t.title) + ` <span class="muted" style="font:400 12px var(--font)">${esc(c.version)}</span>`, `
       ${t.conflict ? notice('warn', esc(t.conflict)) : ''}
       ${t.newer ? notice('info', `Доступна версия ${esc(t.latest)}`) : ''}
-      ${row('Ссылка', `<a href="${esc(t.link)}" class="mono" style="font-size:12px">${esc(t.link.replace(/secret=([0-9a-f]{6})[0-9a-f]+/i, 'secret=$1…'))}</a>`)}
-      <div class="zm-actions">${btn('copy', 'Копировать ссылку', 'sm', { l: t.link })}<a class="btn sm" href="${esc(t.link)}">Открыть в Telegram</a></div>
+      ${linkRow('Ссылка', t.link)}
       ${row('Процесс', procInfo(t.proc) || '—')}
       <hr class="zm-sep">
       <div class="row2">
@@ -211,9 +227,12 @@ ZM.page('tgproxy', {
       </div>
       ${field('Secret', `<div class="zm-row" style="margin:0"><span class="mono secret" style="font-size:12px">${esc(c.secret)}</span>${btn('act', 'Новый', 'sm', { id: t.id, a: 'regen' })}</div>`)}
       ${t.id === 'go' ? `<div class="row2">${field('Логин SOCKS5', `<input type="text" id="u_${t.id}" value="${esc(c.user)}">`)}${field('Пароль', `<input type="password" id="pw_${t.id}" placeholder="без изменений">`)}</div>` : ''}
-      <label class="chk"><input type="checkbox" id="l_${t.id}" ${c.lan ? 'checked' : ''}> Доступ из локальной сети (${esc(lan)})</label><br>
-      <label class="chk"><input type="checkbox" id="c_${t.id}" ${c.cf_default ? 'checked' : ''}> Резерв через Cloudflare</label>
+      <label class="chk"><input type="checkbox" id="l_${t.id}" ${c.lan ? 'checked' : ''}> Доступ из локальной сети (${esc(lan)})</label>
+      ${field('Параметры запуска', `<input type="text" id="e_${t.id}" value="${esc(c.extra)}" placeholder="${esc(t.args_def)}">`)}
+      <p class="hint">Добавляются к запуску после порта и ключа (резерв через Cloudflare и прочее). По умолчанию: ${esc(t.args_def)}</p>
       ${field('Перезапускать каждые (мин, 0 — нет)', `<input type="number" id="a_${t.id}" value="${c.auto_min}" min="0" style="width:120px">`)}
+      ${socks}
+      ${ext}
       <div class="zm-actions">${btn('save', 'Сохранить', 'pri', { id: t.id })}
         ${t.running ? btn('act', 'Остановить', '', { id: t.id, a: 'stop' }) + btn('act', 'Перезапустить', '', { id: t.id, a: 'restart' }) : btn('act', 'Запустить', '', { id: t.id, a: 'start' })}
         ${btn('log', 'Журнал', '', { id: t.id })}${t.newer ? btn('install', 'Обновить', '', { id: t.id }) : ''}<span class="right"></span>${btn('remove', 'Удалить', 'dng', { id: t.id })}</div>`,
@@ -227,7 +246,28 @@ ZM.page('tgproxy', {
     log(b) { logViewer('tg-' + b.dataset.id); },
     save(b) {
       const id = b.dataset.id;
-      ZM.call('tg_config', { id, config: { port: +val('p_' + id), mode: val('m_' + id) || '', faketls: val('f_' + id) || '', user: val('u_' + id) || '', pass: val('pw_' + id) || '', lan: val('l_' + id), cf_default: val('c_' + id), auto_min: +val('a_' + id) || 0 } }, { ok: 'Сохранено, прокси перезапущен' });
+      ZM.call('tg_config', { id, config: { port: +val('p_' + id), mode: val('m_' + id) || '', faketls: val('f_' + id) || '', user: val('u_' + id) || '', pass: val('pw_' + id) || '', lan: val('l_' + id), auto_min: +val('a_' + id) || 0, extra: val('e_' + id) || '', extra_init: true, socks_on: !!val('sc_' + id), socks_lan: !!val('sl_' + id), socks_port: +val('sp_' + id) || 0, ext_open: !!val('xo_' + id), ext_host: val('xh_' + id) || '' } }, { ok: 'Сохранено, прокси перезапущен' });
+    },
+    async extcheck(b) {
+      const id = b.dataset.id, box = document.getElementById('xc_' + id);
+      if (!box) return;
+      box.innerHTML = '<p class="hint">Проверяем…</p>';
+      try {
+        const r = await ZM.api('tg_ext_check', { id, host: val('xh_' + id) || '' });
+        const out = [];
+        if (r.grey) out.push(notice('warn', `Внешний адрес серый (${esc(r.wan)}) — из интернета к нему не подключиться: нужен белый IP от провайдера или проброс порта на модеме выше.`));
+        else if (!r.wan) out.push(notice('warn', 'Не удалось узнать внешний адрес компьютера.'));
+        else if (r.host && r.match) out.push(notice('info', `✓ Адрес указывает на этот компьютер (${esc(r.wan)}).`));
+        else if (r.host && !(r.ips || []).length) out.push(notice('warn', '✕ Домен не найден в DNS.'));
+        else if (r.host) out.push(notice('warn', `✕ Адрес указывает на ${esc((r.ips || []).join(', '))}, а у компьютера сейчас ${esc(r.wan)}.`));
+        if (r.nat && !r.grey) out.push(notice('info', `Компьютер за роутером: для доступа из интернета нужен проброс порта ${r.port} на роутере на этот компьютер.`));
+        if (r.open && r.fw_live) out.push(notice('info', `✓ Порт ${r.port} открыт в межсетевом экране (правило «ZM TG Proxy ${esc(id)}»).`));
+        if (r.open && !r.fw_live) out.push(notice('warn', 'Правило межсетевого экрана не найдено — нажмите «Сохранить», прокси перезапустится и поставит его.'));
+        if (!r.listen) out.push(notice('warn', '⚠ Прокси сейчас не запущен.'));
+        box.innerHTML = out.join('') || notice('info', 'Проверено.');
+      } catch (e) {
+        box.innerHTML = notice('warn', esc(e.message || 'Не удалось проверить'));
+      }
     },
   },
 });

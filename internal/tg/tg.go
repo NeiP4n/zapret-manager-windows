@@ -3,9 +3,11 @@
 package tg
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,9 +47,82 @@ type Config struct {
 	User       string `json:"user"`
 	Pass       string `json:"pass"`
 	FakeTLS    string `json:"faketls"`    // rs: --listen-faketls-domain
-	CFDefault  bool   `json:"cf_default"` // rs: --default-domains / go: --cf-proxy
+	CFDefault  bool   `json:"cf_default"` // legacy: migrated into Extra on load (P8)
 	AutoMin    int    `json:"auto_min"`   // periodic restart, minutes (0 = off)
 	LastAutoAt int64  `json:"last_auto"`
+	// P8: «параметры после порта» — free launch args appended after the managed
+	// ones (original: tg_args_set). ExtraInit marks Extra as deliberately set so
+	// an empty value is not re-derived from the legacy CFDefault switch.
+	Extra     string `json:"extra"`
+	ExtraInit bool   `json:"extra_init"`
+	// P8: SOCKS5 listener inside the Rust proxy (original: tg_socks_set, rs ≥ 2.6.0).
+	SocksOn   bool `json:"socks_on"`
+	SocksLAN  bool `json:"socks_lan"` // host = LAN IP; false = 127.0.0.1 only
+	SocksPort int  `json:"socks_port"`
+	// P8: «Из интернета» — second link with an external host + WAN firewall rule
+	// (original: tg_ext_set; only for MTProto proxies).
+	ExtHost string `json:"ext_host"`
+	ExtOpen bool   `json:"ext_open"`
+}
+
+// Default launch args (original: TG_ARGS_DEF_GO / TG_ARGS_DEF_RS). The rs set
+// gained --cf-disable-tls in the original's 5.089; that flag exists only in
+// tg-ws-proxy-rs 2.4.2+, so the pre-2.4.2 default keeps the old set.
+const (
+	ArgsDefGo = "--cf-proxy --cf-proxy-first --cf-balance"
+	ArgsDefRS = "--default-domains --cf-balance --cf-priority --cf-disable-tls"
+	ArgsOldRS = "--default-domains --cf-balance --cf-priority"
+
+	rsTLSOffMin = "2.4.2" // --cf-disable-tls appeared in tg-ws-proxy-rs 2.4.2
+	rsSocksMin  = "2.6.0" // --socks-enabled appeared in tg-ws-proxy-rs 2.6.0
+)
+
+// verGE reports whether dotted version v >= min (empty v is never >=).
+func verGE(v, min string) bool {
+	parse := func(s string) []int {
+		var out []int
+		for _, p := range strings.Split(strings.TrimPrefix(s, "v"), ".") {
+			n, _ := strconv.Atoi(p)
+			out = append(out, n)
+		}
+		return out
+	}
+	a, b := parse(v), parse(min)
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		x, y := 0, b[i]
+		if i < len(a) {
+			x = a[i]
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return true
+}
+
+// defArgsRS is the rs default arg set for a binary of the given version.
+func defArgsRS(version string) string {
+	if version == "" || verGE(version, rsTLSOffMin) {
+		return ArgsDefRS
+	}
+	return ArgsOldRS
+}
+
+// defArgs is the default «параметры после порта» set for a variant.
+func defArgs(v Variant, c *Config) string {
+	if v.ID == "rs" {
+		return defArgsRS(c.Version)
+	}
+	return ArgsDefGo
+}
+
+// socksCapable: the rs binary can run the SOCKS5 listener (version known-good
+// or unknown — a recorded version below 2.6.0 is the only hard no).
+func socksCapable(c *Config) bool {
+	return c.Version == "" || verGE(c.Version, rsSocksMin)
 }
 
 var (
@@ -67,8 +142,29 @@ func load() state {
 		if s[v.ID].Port == 0 {
 			s[v.ID].Port = v.Default
 		}
+		migrate(s[v.ID], v)
 	}
 	return s
+}
+
+// migrate brings a stored config to the P8 shape (in memory; persisted on the
+// next save). Legacy CFDefault=true becomes the variant's default Extra set —
+// the original keeps those flags inside the launch args. An rs config still
+// holding the OLD default set gains --cf-disable-tls once the binary is new
+// enough (original: tg_args_migrate); on an older binary it stays as is.
+func migrate(c *Config, v Variant) {
+	if !c.ExtraInit {
+		if c.CFDefault {
+			c.Extra = defArgs(v, c)
+		}
+		c.ExtraInit = true
+	}
+	if v.ID == "rs" && c.Extra == ArgsOldRS && (c.Version == "" || verGE(c.Version, rsTLSOffMin)) {
+		c.Extra = ArgsDefRS
+	}
+	if c.SocksPort == 0 {
+		c.SocksPort = 1080
+	}
 }
 
 func save(s state) { _ = kv.Save(s) }
@@ -94,9 +190,22 @@ func newSecret() string {
 	return hex.EncodeToString(b)
 }
 
+// effExternal: the proxy listens on all interfaces and gets a firewall rule —
+// for LAN clients or for the «Из интернета» scenario.
+func effExternal(c *Config) bool { return c.LAN || c.ExtOpen }
+
+func socksHost(c *Config) string {
+	if c.SocksLAN {
+		if ip := sysinfo.LanIP(); ip != "" {
+			return ip
+		}
+	}
+	return "127.0.0.1"
+}
+
 func args(v Variant, c *Config) []string {
 	host := "127.0.0.1"
-	if c.LAN {
+	if effExternal(c) {
 		host = "0.0.0.0"
 	}
 	a := []string{"--host", host, "--port", strconv.Itoa(c.Port)}
@@ -108,31 +217,93 @@ func args(v Variant, c *Config) []string {
 		} else if c.User != "" {
 			a = append(a, "--username", c.User, "--password", c.Pass)
 		}
-		if c.CFDefault {
-			a = append(a, "--cf-proxy")
-		}
 	case "rs":
 		a = append(a, "--secret", c.Secret, "--link-ip", linkIP(c))
 		if c.FakeTLS != "" {
 			a = append(a, "--listen-faketls-domain", c.FakeTLS)
 		}
-		if c.CFDefault {
-			a = append(a, "--default-domains")
+		if c.SocksOn && socksCapable(c) {
+			a = append(a, "--socks-enabled", "--socks-host", socksHost(c), "--socks-port", strconv.Itoa(c.SocksPort))
 		}
 	}
-	return a
+	return append(a, extraArgs(v, c)...)
+}
+
+// extraArgs is the user's «параметры после порта», tokenized. On an rs binary
+// older than 2.4.2 a stored --cf-disable-tls is dropped: that build would not
+// start with an unknown flag (the original warns about the same case).
+func extraArgs(v Variant, c *Config) []string {
+	toks := strings.Fields(c.Extra)
+	if v.ID == "rs" && c.Version != "" && !verGE(c.Version, rsTLSOffMin) {
+		out := toks[:0]
+		for _, t := range toks {
+			if t != "--cf-disable-tls" {
+				out = append(out, t)
+			}
+		}
+		toks = out
+	}
+	return toks
+}
+
+var extraTokRx = regexp.MustCompile(`^[A-Za-z0-9._:/,=@+%-]+$`)
+
+// validateExtra normalizes and checks the free launch args (original:
+// tg_args_set) — managed flags belong to the card's own fields, not here.
+func validateExtra(id, s string) (string, error) {
+	args := strings.Join(strings.Fields(s), " ")
+	if len(args) > 512 {
+		return "", fmt.Errorf("слишком длинно — не больше 512 знаков")
+	}
+	for _, t := range strings.Fields(args) {
+		if !extraTokRx.MatchString(t) {
+			return "", fmt.Errorf("«%s» — можно только буквы, цифры и . _ : / , = @ + %% -", t)
+		}
+		name := t
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		switch name {
+		case "--host", "-host", "--port", "-port", "--secret", "-secret", "--listen-faketls-domain":
+			return "", fmt.Errorf("%s задаётся в «Порт и ключ» — уберите его отсюда", name)
+		case "--socks-enabled", "--socks-host", "--socks-port":
+			if id == "rs" {
+				return "", fmt.Errorf("%s задаётся переключателем «SOCKS5» — уберите его отсюда", name)
+			}
+		}
+	}
+	return args, nil
 }
 
 func linkIP(c *Config) string {
-	if c.LAN {
+	if effExternal(c) {
 		return sysinfo.LanIP()
 	}
 	return "127.0.0.1"
 }
 
 // Link builds the tg:// link that adds the proxy to Telegram in one tap.
-func Link(id string, c *Config) string {
-	ip := linkIP(c)
+func Link(id string, c *Config) string { return linkWith(id, c, linkIP(c)) }
+
+// ExtLink is the second, «Из интернета», link: same key, external host
+// (original: the ext block of the TG page). Empty when no host is set or the
+// proxy has no MTProto face (Go in SOCKS5 mode).
+func ExtLink(id string, c *Config) string {
+	if c.ExtHost == "" || (id == "go" && c.Mode != "mtproto") {
+		return ""
+	}
+	return linkWith(id, c, c.ExtHost)
+}
+
+// SocksLink is the tg://socks link of the Rust proxy's SOCKS5 listener.
+func SocksLink(id string, c *Config) string {
+	if id != "rs" || !c.SocksOn {
+		return ""
+	}
+	return fmt.Sprintf("tg://socks?server=%s&port=%d", socksHost(c), c.SocksPort)
+}
+
+func linkWith(id string, c *Config, ip string) string {
 	if id == "go" && c.Mode != "mtproto" {
 		l := fmt.Sprintf("tg://socks?server=%s&port=%d", ip, c.Port)
 		if c.User != "" {
@@ -155,8 +326,12 @@ func start(v Variant, c *Config) error {
 	if c.Secret == "" {
 		c.Secret = newSecret()
 	}
-	if c.LAN {
-		_ = osx.FirewallAllowInbound(fwName(v), "TCP", strconv.Itoa(c.Port))
+	if effExternal(c) {
+		if c.ExtOpen {
+			_ = osx.FirewallAllowInboundAny(fwName(v), "TCP", strconv.Itoa(c.Port))
+		} else {
+			_ = osx.FirewallAllowInbound(fwName(v), "TCP", strconv.Itoa(c.Port))
+		}
 	} else {
 		osx.FirewallRemove(fwName(v))
 	}
@@ -164,15 +339,19 @@ func start(v Variant, c *Config) error {
 }
 
 type ItemStatus struct {
-	ID       string        `json:"id"`
-	Title    string        `json:"title"`
-	Config   Config        `json:"config"`
-	Running  bool          `json:"running"`
-	Link     string        `json:"link"`
-	Latest   string        `json:"latest,omitempty"`
-	Newer    bool          `json:"newer"`
-	Proc     osx.ProcState `json:"proc"`
-	Conflict string        `json:"conflict,omitempty"`
+	ID        string        `json:"id"`
+	Title     string        `json:"title"`
+	Config    Config        `json:"config"`
+	Running   bool          `json:"running"`
+	Link      string        `json:"link"`
+	Latest    string        `json:"latest,omitempty"`
+	Newer     bool          `json:"newer"`
+	Proc      osx.ProcState `json:"proc"`
+	Conflict  string        `json:"conflict,omitempty"`
+	ArgsDef   string        `json:"args_def"`             // default «параметры после порта» for this binary
+	SocksOK   bool          `json:"socks_ok"`             // rs binary supports the SOCKS5 listener
+	SocksLink string        `json:"socks_link,omitempty"` // rs SOCKS5 link when enabled
+	ExtLink   string        `json:"ext_link,omitempty"`   // «Из интернета» link when a host is set
 }
 
 func Status() []ItemStatus {
@@ -186,8 +365,14 @@ func Status() []ItemStatus {
 		st := ItemStatus{ID: v.ID, Title: v.Title, Config: *c, Proc: osx.ProcStatus(procName(v))}
 		st.Running = st.Proc.Running
 		st.Config.Pass = ""
+		st.ArgsDef = defArgs(v, c)
+		if v.ID == "rs" {
+			st.SocksOK = socksCapable(c)
+		}
 		if c.Installed {
 			st.Link = Link(v.ID, c)
+			st.SocksLink = SocksLink(v.ID, c)
+			st.ExtLink = ExtLink(v.ID, c)
 		}
 		if lt := latestCached(v); lt != "" {
 			st.Latest = lt
@@ -196,6 +381,19 @@ func Status() []ItemStatus {
 		for _, o := range Variants {
 			if o.ID != v.ID && s[o.ID].Enabled && s[o.ID].Port == c.Port && installed(o) {
 				st.Conflict = fmt.Sprintf("порт %d занят прокси «%s» — оба на одном порту не заработают", c.Port, o.Title)
+			}
+			if o.ID != v.ID && s[o.ID].SocksOn && s[o.ID].SocksPort == c.Port && installed(o) {
+				st.Conflict = fmt.Sprintf("порт %d занят SOCKS5 прокси «%s» — оба на одном порту не заработают", c.Port, o.Title)
+			}
+		}
+		if v.ID == "rs" && c.SocksOn {
+			if c.SocksPort == c.Port {
+				st.Conflict = fmt.Sprintf("порт %d SOCKS5 совпадает с портом MTProto этого прокси — нужен другой", c.SocksPort)
+			}
+			for _, o := range Variants {
+				if o.ID != v.ID && s[o.ID].Enabled && s[o.ID].Port == c.SocksPort && installed(o) {
+					st.Conflict = fmt.Sprintf("порт %d SOCKS5 занят прокси «%s» — нужен другой", c.SocksPort, o.Title)
+				}
 			}
 		}
 		out = append(out, st)
@@ -231,6 +429,7 @@ func Install(j *app.Job, id string) error {
 	if err != nil {
 		return err
 	}
+	fresh := !installed(v)
 	j.Say("==> Устанавливаем %s", v.Title)
 	tag := app.LatestTag(j.Ctx(), v.Repo)
 	if tag == "" {
@@ -264,6 +463,14 @@ func Install(j *app.Job, id string) error {
 	c.Installed, c.Enabled, c.Version = true, true, tag
 	if c.Secret == "" {
 		c.Secret = newSecret()
+	}
+	// A fresh install starts with the original's default launch args; an rs
+	// update moves a still-default old set onto the new one (tg_args_migrate).
+	if fresh && !c.ExtraInit {
+		c.Extra, c.ExtraInit = defArgs(v, c), true
+	}
+	if v.ID == "rs" && c.Extra == ArgsOldRS {
+		c.Extra = defArgsRS(tag)
 	}
 	err = start(v, c)
 	save(s)
@@ -341,6 +548,26 @@ func Configure(id string, in Config) error {
 	defer mu.Unlock()
 	s := load()
 	c := s[v.ID]
+	// P8 fields are validated before anything is applied.
+	effMode := c.Mode
+	if in.Mode != "" {
+		effMode = in.Mode
+	}
+	if in.ExtraInit {
+		ex, err := validateExtra(v.ID, in.Extra)
+		if err != nil {
+			return err
+		}
+		c.Extra, c.ExtraInit = ex, true
+	}
+	if v.ID == "rs" {
+		if err := applySocks(s, c, in); err != nil {
+			return err
+		}
+	}
+	if err := applyExt(v, c, in, effMode); err != nil {
+		return err
+	}
 	if in.Port != 0 {
 		c.Port = in.Port
 	}
@@ -362,6 +589,199 @@ func Configure(id string, in Config) error {
 		return start(v, c)
 	}
 	return nil
+}
+
+// applySocks validates and stores the rs SOCKS5 listener settings (original:
+// tg_socks_set — modes off / local / lan, port checked against both proxies).
+func applySocks(s state, c *Config, in Config) error {
+	if !in.SocksOn {
+		c.SocksOn = false
+		return nil
+	}
+	if c.Version != "" && !verGE(c.Version, rsSocksMin) {
+		return fmt.Errorf("SOCKS5 есть в Rust начиная с версии 2.6.0 — обновите прокси")
+	}
+	mainPort := c.Port
+	if in.Port != 0 {
+		mainPort = in.Port
+	}
+	p := in.SocksPort
+	if p == 0 {
+		p = autoSocksPort(s, mainPort)
+	}
+	if p < 1 || p > 65535 {
+		return fmt.Errorf("Порт — число от 1 до 65535")
+	}
+	if p == mainPort {
+		return fmt.Errorf("Порт %d уже у MTProto этого прокси — нужен другой", p)
+	}
+	for _, o := range Variants {
+		if o.ID != "rs" && s[o.ID].Port == p {
+			return fmt.Errorf("Порт %d уже у «%s» — выберите другой", p, o.Title)
+		}
+	}
+	c.SocksOn, c.SocksLAN, c.SocksPort = true, in.SocksLAN, p
+	return nil
+}
+
+// autoSocksPort picks the first free port from 1080 up (original UI behaviour).
+func autoSocksPort(s state, mainPort int) int {
+	used := map[int]bool{mainPort: true}
+	for _, o := range Variants {
+		used[s[o.ID].Port] = true
+	}
+	for p := 1080; p <= 1099; p++ {
+		if !used[p] {
+			return p
+		}
+	}
+	return 1080
+}
+
+// applyExt validates and stores the «Из интернета» settings (original:
+// tg_ext_set — MTProto proxies only, a host is required to open access).
+func applyExt(v Variant, c *Config, in Config, effMode string) error {
+	host := strings.ToLower(strings.TrimSpace(in.ExtHost))
+	if host != "" {
+		ip := net.ParseIP(host)
+		if ip == nil && !hostRx.MatchString(host) {
+			return fmt.Errorf("Адрес для ссылки — домен (например, myhome.ddns.net) или IPv4")
+		}
+		if ip != nil && ip.To4() == nil {
+			return fmt.Errorf("Адрес для ссылки — домен (например, myhome.ddns.net) или IPv4")
+		}
+	}
+	if in.ExtOpen {
+		if host == "" {
+			return fmt.Errorf("Укажите домен или внешний IP — без него ссылку из интернета не собрать")
+		}
+		if v.ID == "go" && effMode != "mtproto" {
+			return fmt.Errorf("у этого прокси нет доступа из интернета")
+		}
+	}
+	c.ExtHost, c.ExtOpen = host, in.ExtOpen
+	return nil
+}
+
+// isGreyIP mirrors the original's _zm_ip_grey: private / CGNAT / link-local
+// ranges that can never be reached from the internet directly.
+func isGreyIP(s string) bool {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	switch {
+	case ip4[0] == 10, ip4[0] == 127:
+		return true
+	case ip4[0] == 169 && ip4[1] == 254:
+		return true
+	case ip4[0] == 192 && ip4[1] == 168:
+		return true
+	case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
+		return true
+	case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127:
+		return true
+	}
+	return false
+}
+
+var (
+	wanMu sync.Mutex
+	wanIP string
+	wanAt time.Time
+)
+
+// publicIP is the address the internet sees (the router's WAN address when
+// the PC sits behind NAT), cached for a few minutes.
+func publicIP(ctx context.Context) string {
+	wanMu.Lock()
+	defer wanMu.Unlock()
+	if time.Since(wanAt) < 5*time.Minute {
+		return wanIP
+	}
+	wanAt = time.Now()
+	t, err := app.FetchText(ctx, "https://api.ipify.org", 6*time.Second)
+	if err == nil {
+		if ip := net.ParseIP(strings.TrimSpace(t)); ip != nil && ip.To4() != nil {
+			wanIP = ip.String()
+		}
+	}
+	return wanIP
+}
+
+type ExtCheck struct {
+	OK     bool     `json:"ok"`
+	Host   string   `json:"host"`
+	IPs    []string `json:"ips"`
+	Match  bool     `json:"match"` // the host resolves to this machine's public address
+	WAN    string   `json:"wan"`   // public address as seen from the internet
+	Grey   bool     `json:"grey"`  // public address is grey (CGNAT) — unreachable
+	NAT    bool     `json:"nat"`   // behind a home router: a port forward is needed
+	Listen bool     `json:"listen"`
+	Open   bool     `json:"open"`
+	FWLive bool     `json:"fw_live"` // the «ZM » firewall rule is in place
+	Port   int      `json:"port"`
+}
+
+// CheckExt runs the «Из интернета» diagnostics (original: tg_ext_check):
+// resolve the host, compare with the public address, grey/NAT verdicts,
+// whether the proxy listens and the firewall rule is in place.
+func CheckExt(ctx context.Context, id, host string) (ExtCheck, error) {
+	v, err := variant(id)
+	if err != nil {
+		return ExtCheck{}, err
+	}
+	if !installed(v) {
+		return ExtCheck{}, fmt.Errorf("прокси не установлен")
+	}
+	mu.Lock()
+	c := *load()[v.ID]
+	mu.Unlock()
+	host = strings.ToLower(strings.TrimSpace(host))
+	out := ExtCheck{OK: true, Host: host, Port: c.Port, Open: c.ExtOpen}
+	if host != "" {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			out.IPs = []string{ip.String()}
+		} else if hostRx.MatchString(host) {
+			rctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			ips, lerr := net.DefaultResolver.LookupIP(rctx, "ip4", host)
+			cancel()
+			if lerr != nil {
+				return ExtCheck{}, fmt.Errorf("Адрес не похож на домен или IPv4")
+			}
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil && len(out.IPs) < 4 {
+					out.IPs = append(out.IPs, ip4.String())
+				}
+			}
+		} else {
+			return ExtCheck{}, fmt.Errorf("Адрес не похож на домен или IPv4")
+		}
+	}
+	out.WAN = publicIP(ctx)
+	out.Grey = out.WAN != "" && isGreyIP(out.WAN)
+	if lan := sysinfo.LanIP(); out.WAN != "" && lan != "" && out.WAN != lan {
+		out.NAT = true
+	}
+	for _, s := range out.IPs {
+		if s == out.WAN {
+			out.Match = true
+		}
+	}
+	st := osx.ProcStatus(procName(v))
+	if st.Running {
+		conn, derr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(c.Port)), 700*time.Millisecond)
+		if derr == nil {
+			conn.Close()
+			out.Listen = true
+		}
+	}
+	out.FWLive = osx.FirewallRuleExists(fwName(v))
+	return out, nil
 }
 
 // Boot starts enabled proxies when the service starts.

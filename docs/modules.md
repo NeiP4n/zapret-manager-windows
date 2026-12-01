@@ -34,7 +34,7 @@ evade ── ничего из internal (независимый модуль д�
 | `evade` | диагностика блокировки, план лечения, модель 26→16→3 | `Evidence`, `Classify`, `Scan`, `Plan`, `Model` | признаки, правила, веса (через `genmodel`) |
 | `doh` | свой DoH-прокси на 127.0.0.1:53, смена/восстановление DNS; каталог провайдеров оригинала (30, группы и варианты фильтрации), «Свои» (до 12), автопереключение: цепочка до 3 запасных, бэкофф плохих серверов, парковка на обычный DNS, фейлсейф при включении/смене, карточка Bootstrap DNS, детект перекоса часов | `Apply`, `Shutdown`, `Watch`, `SetFailover`, `OwnSet`, `BootCheck` | провайдеры, кеш, состояние failover (KV `doh_fo`) |
 | `hosts` | пресеты hosts, GeoHide/MALW, суточное автообновление списков, редактор | `Status`, `Toggle`, `ReplaceGeoHide`, `SetAuto`, `AutoTick` | блоки, парсинг |
-| `tg` | TG WS Proxy (Go/Rust сборки) | `Install`, `Action`, `Status` | — |
+| `tg` | TG WS Proxy (Go/Rust сборки; параметры запуска, SOCKS5 у Rust, «Из интернета») | `Install`, `Action`, `Status`, `Configure`, `CheckExt` | — |
 | `awg` | AmneziaWG/WARP, I1-обфускация | `InstallClient`, `Start/Stop`, `Warp*` | — |
 | `byetube` | ByeDPI + PAC через `AutoConfigURL` | `Boot`, `Shutdown`, `PAC` | пресеты, PAC |
 | `routing` | один mihomo (TUN) для Steer/Forkozz/Mixomo | `Install`, `Boot`, `Stop`, `Tick` | генерация конфига, правила |

@@ -87,6 +87,20 @@ func FirewallAllowInbound(name, proto, port string) error {
 	return err
 }
 
+// FirewallAllowInboundAny is FirewallAllowInbound for ports deliberately
+// opened to the internet (TG proxy «Из интернета»): the rule applies on every
+// network profile, including Public.
+func FirewallAllowInboundAny(name, proto, port string) error {
+	if app.Dev {
+		devFW[name] = true
+		return nil
+	}
+	_, err := PS(nil, 30*time.Second, fmt.Sprintf(
+		"Remove-NetFirewallRule -DisplayName %s -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName %s -Direction Inbound -Protocol %s -LocalPort %s -Action Allow -Profile Any | Out-Null",
+		PSQuote(name), PSQuote(name), proto, port))
+	return err
+}
+
 func FirewallRemove(name string) {
 	if app.Dev {
 		delete(devFW, name)
