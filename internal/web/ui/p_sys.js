@@ -17,8 +17,9 @@ ZM.page('system', {
         ${tog('v6', 'IPv6 в Zapret', 'Включайте, только если провайдер даёт рабочий IPv6', s.ipv6_enabled, 'ipv6')}
         ${tog('ex', 'Expert mode', 'Разрешает одновременно Zapret и Zapret2 и прочие опасные сочетания', s.expert_mode, 'expert')}`)}
       ${card('Оформление', `${field('Стиль интерфейса', sel('skin', skins, s.theme || 'auto', 'skin'))}
-        <p class="hint">ULTRAKILL — кровь, брызги при каждом действии, тряска, шкала стиля D → ULTRAKILL и HUD здоровья.</p>
-        ${s.theme === 'ultrakill' ? await artSlots() : ''}`)}
+        <p class="hint">ULTRAKILL — интерфейс в стиле меню игры: тёмные терминальные карточки, красные заголовки, шкала стиля D → ULTRAKILL и HUD здоровья.</p>
+        ${s.theme === 'ultrakill' ? await artSlots() : ''}
+        ${await stylePresetsHtml()}`)}
       ${card('Зеркало GitHub', `<p class="hint">Если github.com и raw.githubusercontent.com открываются медленно или не открываются, загрузки пойдут через прокси-зеркало.</p>
         ${field('Источник загрузок', sel('mir', s.mirrors.map(m => [m.ID, m.Name]), s.mirror))}
         <div class="zm-actions">${btn('mirror', 'Применить')}</div>`)}
@@ -76,8 +77,8 @@ ZM.page('system', {
         document.getElementById('bkp').innerHTML = await backupsHtml();
     },
     updsave() { ZM.call('upd_set', { check_h: +val('updchk'), night: val('updngt'), time: val('updtime') }, { ok: 'Расписание сохранено' }); },
-    async cdn() { const r = await ZM.call('skin_steam_cdn', {}, { reload: false }); if (r) { ZM.toast(`Скачано артов: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
-    async steam() { const r = await ZM.call('skin_steam_import', {}, { reload: false }); if (r) { ZM.toast(`Артов взято из Steam: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
+    async cdn() { const r = await ZM.call('skin_steam_cdn', { skin: 'ultrakill' }, { reload: false }); if (r) { ZM.toast(`Скачано артов: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
+    async steam() { const r = await ZM.call('skin_steam_import', { skin: 'ultrakill' }, { reload: false }); if (r) { ZM.toast(`Артов взято из Steam: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
     pick(b) { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => {
       const f = i.files[0]; if (!f) return;
       if (f.size > 6 * 1024 * 1024) return ZM.toast('Картинка больше 6 МБ', 'err');
@@ -85,6 +86,16 @@ ZM.page('system', {
       rd.onload = async () => { if (await ZM.call('skin_upload', { skin: 'ultrakill', slot: b.dataset.slot, data: rd.result }, { ok: 'Картинка загружена', reload: false })) { await UK.loadArt(); ZM.refresh(); } };
       rd.readAsDataURL(f); }; i.click(); },
     async unart(b) { if (await ZM.call('skin_remove', { skin: 'ultrakill', slot: b.dataset.slot }, { ok: 'Убрано', reload: false })) { await UK.loadArt(); ZM.refresh(); } },
+    async psave() {
+      const name = (document.getElementById('presetName').value || '').trim();
+      if (!name) return ZM.toast('Укажите имя профиля стиля', 'err');
+      if (await ZM.call('style_preset_save', { name }, { ok: 'Профиль стиля сохранён', reload: false })) ZM.refresh();
+    },
+    async papply(b) { await ZM.call('style_preset_apply', { name: b.dataset.name }, { title: 'Применение профиля стиля' }); },
+    async pdel(b) {
+      if (!await ZM.confirm('Удалить профиль стиля?', 'Профиль «' + b.dataset.name + '» и его копии картинок будут удалены. Текущее оформление не изменится.', 'Удалить', true)) return;
+      if (await ZM.call('style_preset_delete', { name: b.dataset.name }, { ok: 'Профиль стиля удалён', reload: false })) ZM.refresh();
+    },
     async selfchk(b) { b.disabled = true; try { ZM.self = await ZM.api('self_check', { force: true }); ZM.toast(ZM.self.newer ? 'Доступна версия ' + ZM.self.latest : 'У вас последняя версия', 'ok'); ZM.refresh(); ZM.pollDash(); } catch (e) { ZM.toast(e.message, 'err'); } b.disabled = false; },
     async conn() {
       const o = document.getElementById('connRes'); o.innerHTML = '<span class="spin"></span>';
@@ -160,8 +171,28 @@ async function updCardHtml() {
     <pre class="log" style="max-height:180px;overflow:auto">${(u.log || []).map(esc).join('\n') || 'Журнал обновлений пуст'}</pre>`);
 }
 
-const ART_NAMES = { bg: 'Фон', portrait: 'Портрет (боковая панель)', logo: 'Логотип', header: 'Шапка', rank_d: 'Ранг D', rank_c: 'Ранг C', rank_b: 'Ранг B', rank_a: 'Ранг A',
-  rank_s: 'Ранг S', rank_ss: 'Ранг SS', rank_sss: 'Ранг SSS', rank_ultrakill: 'Ранг ULTRAKILL' };
+// ---------- профили стилей (1.2.0) ----------
+// Профиль — снимок оформления: стиль интерфейса и копии всех картинок
+// скина. Хранится внутри приложения (state\style_presets) и входит в
+// резервные копии настроек .zmb.
+const PRESET_THEME_NAMES = { auto: 'Claude · как в системе', light: 'Claude · светлый', dark: 'Claude · тёмный', ultrakill: 'ULTRAKILL' };
+async function stylePresetsHtml() {
+  const r = await ZM.api('style_preset_list').catch(() => ({ items: [] }));
+  const items = r.items || [];
+  const rows = items.length ? `<div class="scroll"><table class="zm"><tr><th>Профиль</th><th>Стиль</th><th></th></tr>${items.map(p => `
+    <tr><td>${esc(p.name)}${p.active ? ' ' + badge('ok', 'текущий') : ''}<br><span class="muted">картинок: ${p.files || 0}</span></td>
+    <td>${esc(PRESET_THEME_NAMES[p.theme] || p.theme)}</td>
+    <td style="white-space:nowrap">${btn('papply', 'Применить', 'sm', { name: p.name })} ${btn('pdel', '✕', 'sm dng', { name: p.name })}</td></tr>`).join('')}</table></div>`
+    : '<p class="hint">Профилей пока нет — настройте оформление и сохраните его под именем.</p>';
+  return `<hr class="zm-sep"><b>Профили стилей</b>
+    <p class="hint">Профиль сохраняет текущий стиль интерфейса и все картинки скина внутри приложения — их можно вернуть в один клик, они входят в резервные копии настроек.</p>
+    ${rows}
+    <div class="zm-actions" style="margin-top:8px"><input type="text" id="presetName" maxlength="40" placeholder="Имя профиля, например «Мой красный»" style="flex:1;min-width:180px">${btn('psave', 'Сохранить текущий стиль', 'pri')}</div>`;
+}
+
+// Карточки слотов строятся из декларации скина: список слотов, их подписи
+// и порядок приходят в ответе skin_list (сервер отдаёт данные skinDecls),
+// локальной таблицы имён здесь нет и быть не должно.
 async function artSlots() {
   const r = await ZM.api('skin_list', { skin: 'ultrakill' }).catch(() => ({ slots: [], have: {} }));
   const v = Date.now();
@@ -170,7 +201,7 @@ async function artSlots() {
     <div class="zm-actions" style="margin-top:6px">${btn('cdn', 'Скачать арты игры из Steam', 'pri')}${btn('steam', 'Взять из установленного Steam')}</div>
     <p class="hint">Без картинок скин использует встроенные оригинальные арты Zapret Manager.</p>
     <div class="tiles" style="margin-top:12px">${r.slots.map(sl => `<div class="tile" style="cursor:default">
-      <span class="tt">${esc(ART_NAMES[sl] || sl)}</span>
-      ${r.have[sl] ? `<div style="height:70px;background:url('/skin/ultrakill/${sl}?v=${v}') center/contain no-repeat"></div>` : '<span class="ts">не задано</span>'}
-      <span>${btn('pick', r.have[sl] ? 'Заменить' : 'Загрузить', 'sm', { slot: sl })}${r.have[sl] ? btn('unart', '✕', 'sm dng', { slot: sl }) : ''}</span></div>`).join('')}</div>`;
+      <span class="tt">${esc(sl.label || sl.id)}</span>
+      ${r.have[sl.id] ? `<div style="height:70px;background:url('/skin/ultrakill/${sl.id}?v=${v}') center/contain no-repeat"></div>` : '<span class="ts">не задано</span>'}
+      <span>${btn('pick', r.have[sl.id] ? 'Заменить' : 'Загрузить', 'sm', { slot: sl.id })}${r.have[sl.id] ? btn('unart', '✕', 'sm dng', { slot: sl.id }) : ''}</span></div>`).join('')}</div>`;
 }

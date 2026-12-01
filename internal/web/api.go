@@ -33,7 +33,7 @@ func job(name, label string, fn func(j *app.Job) error) (any, error) {
 
 var once sync.Once
 
-func registerAll() { once.Do(func() { register(); registerSkin() }) }
+func registerAll() { once.Do(func() { register(); registerSkin(); registerStylePresets() }) }
 
 func register() {
 	// ---------- common ----------
@@ -52,7 +52,11 @@ func register() {
 		}
 		return M{"lines": osx.TailLog(n, 300)}, nil
 	})
-	reg("ui_theme_set", func(ctx context.Context, a Args) (any, error) { sysinfo.SetTheme(a.S("theme")); return nil, nil })
+	reg("ui_theme_set", func(ctx context.Context, a Args) (any, error) {
+		sysinfo.SetTheme(a.S("theme"))
+		clearActiveStylePreset() // a manual style switch no longer matches a saved preset (1.2.0)
+		return nil, nil
+	})
 
 	// ---------- адаптивное ядро (docs/adaptive-core.md) ----------
 	// Диагностика: почему хост недоступен и что с этим делать, вместо перебора пресетов.

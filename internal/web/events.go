@@ -77,6 +77,8 @@ var eventLabels = map[string]string{
 	"mirror_set":             "Зеркало GitHub изменено",
 	"backup_create":          "Создана резервная копия настроек",
 	"backup_delete":          "Резервная копия удалена",
+	"style_preset_save":      "Сохранён профиль стиля",
+	"style_preset_delete":    "Профиль стиля удалён",
 	"upd_set":                "Расписание обновлений изменено",
 }
 

@@ -20,26 +20,23 @@ func osxPS(script string) (string, error) { return osx.PS(nil, 15e9, script) }
 // supplied by the user and stay on this PC in %ProgramData%\ZapretManager\skins\<skin>\.
 
 var (
-	skinRx    = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
-	SkinSlots = map[string][]string{
-		"ultrakill": {"bg", "portrait", "logo", "header", "rank_d", "rank_c", "rank_b", "rank_a", "rank_s", "rank_ss", "rank_sss", "rank_ultrakill"},
-	}
+	skinRx = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 	imgExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
 )
 
 func skinDir(skin string) string { return app.P("skins", skin) }
 
 func slotOK(skin, slot string) bool {
-	for _, s := range SkinSlots[skin] {
-		if s == slot {
-			return true
-		}
-	}
-	return false
+	_, ok := slotDecl(skin, slot)
+	return ok
 }
 
 func slotFile(skin, slot string) string {
-	for _, ext := range []string{".png", ".jpg", ".webp", ".gif"} {
+	d, ok := skinDecl(skin)
+	if !ok {
+		return ""
+	}
+	for _, ext := range d.Formats {
 		p := filepath.Join(skinDir(skin), slot+ext)
 		if app.Exists(p) {
 			return p
@@ -67,11 +64,14 @@ func skinHandler(w http.ResponseWriter, r *http.Request) {
 func registerSkin() {
 	reg("skin_list", func(ctx context.Context, a Args) (any, error) {
 		skin := a.S("skin")
-		out := map[string]bool{}
-		for _, s := range SkinSlots[skin] {
-			out[s] = slotFile(skin, s) != ""
+		d, _ := skinDecl(skin)
+		slots := []M{}
+		have := map[string]bool{}
+		for _, s := range d.Slots {
+			slots = append(slots, M{"id": s.ID, "label": s.Label, "kind": s.Kind})
+			have[s.ID] = slotFile(skin, s.ID) != ""
 		}
-		return M{"slots": SkinSlots[skin], "have": out}, nil
+		return M{"slots": slots, "have": have}, nil
 	})
 	reg("skin_upload", func(ctx context.Context, a Args) (any, error) {
 		skin, slot, data := a.S("skin"), a.S("slot"), a.S("data")
@@ -93,34 +93,52 @@ func registerSkin() {
 		if old := slotFile(skin, slot); old != "" {
 			_ = os.Remove(old)
 		}
-		return nil, app.WriteFileAtomic(filepath.Join(skinDir(skin), slot+ext), b)
+		if err := app.WriteFileAtomic(filepath.Join(skinDir(skin), slot+ext), b); err != nil {
+			return nil, err
+		}
+		clearActiveStylePreset()
+		return nil, nil
 	})
 	reg("skin_steam_import", func(ctx context.Context, a Args) (any, error) {
-		n, err := importSteamArt()
+		d, err := steamSkinDecl(a.S("skin"))
+		if err != nil {
+			return nil, err
+		}
+		n, err := importSteamArt(d)
+		if err == nil && n > 0 {
+			clearActiveStylePreset()
+		}
 		return M{"imported": n}, err
 	})
 	reg("skin_steam_cdn", func(ctx context.Context, a Args) (any, error) {
+		d, err := steamSkinDecl(a.S("skin"))
+		if err != nil {
+			return nil, err
+		}
 		// official store art of the game, fetched on the user's PC only (never shipped in the repo)
-		base := "https://cdn.cloudflare.steamstatic.com/steam/apps/" + ultrakillAppID + "/"
-		files := map[string]string{"bg": "library_hero.jpg", "logo": "logo.png", "portrait": "library_600x900_2x.jpg", "header": "header.jpg"}
+		base := "https://cdn.cloudflare.steamstatic.com/steam/apps/" + d.SteamAppID + "/"
 		n := 0
 		var last error
-		for slot, f := range files {
-			b, err := app.Fetch(ctx, base+f, 40e9)
+		for _, s := range d.Slots {
+			if s.SteamCDN == "" {
+				continue
+			}
+			b, err := app.Fetch(ctx, base+s.SteamCDN, 40e9)
 			if err != nil || len(b) < 1000 {
 				last = err
 				continue
 			}
-			if old := slotFile("ultrakill", slot); old != "" {
+			if old := slotFile(d.ID, s.ID); old != "" {
 				_ = os.Remove(old)
 			}
-			if app.WriteFileAtomic(filepath.Join(skinDir("ultrakill"), slot+filepath.Ext(f)), b) == nil {
+			if app.WriteFileAtomic(filepath.Join(skinDir(d.ID), s.ID+filepath.Ext(s.SteamCDN)), b) == nil {
 				n++
 			}
 		}
 		if n == 0 {
 			return nil, fmt.Errorf("не удалось скачать арты из Steam: %v", last)
 		}
+		clearActiveStylePreset()
 		return M{"imported": n}, nil
 	})
 	reg("skin_remove", func(ctx context.Context, a Args) (any, error) {
@@ -130,12 +148,21 @@ func registerSkin() {
 		if p := slotFile(a.S("skin"), a.S("slot")); p != "" {
 			_ = os.Remove(p)
 		}
+		clearActiveStylePreset()
 		return nil, nil
 	})
 }
 
-// ULTRAKILL's Steam app id: its official library art is cached locally by the user's own Steam.
-const ultrakillAppID = "1229490"
+// steamSkinDecl resolves the skin whose slots are filled from Steam: the
+// skin must be declared and carry a Steam app id (its official library art
+// is cached locally by the user's own Steam).
+func steamSkinDecl(skin string) (SkinDecl, error) {
+	d, ok := skinDecl(skin)
+	if !ok || d.SteamAppID == "" {
+		return SkinDecl{}, fmt.Errorf("у скина «%s» нет артов в Steam", skin)
+	}
+	return d, nil
+}
 
 func steamRoots() []string {
 	var roots []string
@@ -157,34 +184,30 @@ func steamRoots() []string {
 	return roots
 }
 
-// importSteamArt copies ULTRAKILL's library hero / logo / capsule / header from the local Steam
-// cache (both the old flat and the new per-app folder layout) into the skin slots.
-func importSteamArt() (int, error) {
-	want := map[string][]string{
-		"bg":       {"library_hero.jpg", "library_hero.png"},
-		"logo":     {"logo.png"},
-		"portrait": {"library_600x900.jpg", "library_600x900_2x.jpg", "library_capsule.jpg"},
-		"header":   {"header.jpg", "library_header.jpg"},
-	}
+// importSteamArt copies the skin's declared library art from the local
+// Steam cache (both the old flat and the new per-app folder layout) into
+// the skin slots. Which file names belong to which slot is declaration
+// data (SkinSlotDecl.SteamCache), not code.
+func importSteamArt(d SkinDecl) (int, error) {
 	n := 0
 	for _, root := range steamRoots() {
 		cache := filepath.Join(root, "appcache", "librarycache")
 		if !app.Exists(cache) {
 			continue
 		}
-		for slot, names := range want {
-			for _, name := range names {
-				cands := []string{filepath.Join(cache, ultrakillAppID+"_"+name), filepath.Join(cache, ultrakillAppID, name)}
-				if sub, _ := filepath.Glob(filepath.Join(cache, ultrakillAppID, "*", name)); len(sub) > 0 {
+		for _, s := range d.Slots {
+			for _, name := range s.SteamCache {
+				cands := []string{filepath.Join(cache, d.SteamAppID+"_"+name), filepath.Join(cache, d.SteamAppID, name)}
+				if sub, _ := filepath.Glob(filepath.Join(cache, d.SteamAppID, "*", name)); len(sub) > 0 {
 					cands = append(cands, sub...)
 				}
 				found := false
 				for _, c := range cands {
 					if b, err := os.ReadFile(c); err == nil && len(b) > 0 {
-						if old := slotFile("ultrakill", slot); old != "" {
+						if old := slotFile(d.ID, s.ID); old != "" {
 							_ = os.Remove(old)
 						}
-						_ = app.WriteFileAtomic(filepath.Join(skinDir("ultrakill"), slot+filepath.Ext(c)), b)
+						_ = app.WriteFileAtomic(filepath.Join(skinDir(d.ID), s.ID+filepath.Ext(c)), b)
 						n++
 						found = true
 						break
@@ -199,5 +222,5 @@ func importSteamArt() (int, error) {
 			return n, nil
 		}
 	}
-	return 0, fmt.Errorf("арты ULTRAKILL не найдены в кэше Steam — откройте игру в библиотеке Steam (чтобы он скачал обложки) или загрузите картинки вручную")
+	return 0, fmt.Errorf("арты %s не найдены в кэше Steam — откройте игру в библиотеке Steam (чтобы он скачал обложки) или загрузите картинки вручную", d.Name)
 }

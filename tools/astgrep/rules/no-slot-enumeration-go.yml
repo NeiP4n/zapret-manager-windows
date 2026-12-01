@@ -1,0 +1,23 @@
+id: no-slot-enumeration-go
+language: Go
+severity: error
+message: |
+  Перечисление имён слотов скина вне модуля декларации (internal/web/skin_slots.go).
+  Слоты объявляются данными в skinDecls; сервер, пресеты и UI строятся из декларации.
+note: |
+  Ищет составной литерал Go, в тексте которого встречаются два и более строковых
+  литерала с id слотов (bg, portrait, logo, header, rank_*). Одиночные обращения
+  к конкретному слоту правилом не запрещаются — запрещены именно перечисления.
+rule:
+  all:
+    - kind: composite_literal
+    - pattern: $LIT
+constraints:
+  LIT:
+    regex: '"(bg|portrait|logo|header|rank_[a-z_]+)"[\s\S]*"(bg|portrait|logo|header|rank_[a-z_]+)"'
+ignores:
+  # skin_slots.go — сам модуль декларации, единственный, кому перечисление положено.
+  # skin_slots_test.go — контрактный тест: эталонный список слотов записан в нём
+  # намеренно и независимо, чтобы ловить правки декларации, а не повторять её.
+  - '**/skin_slots.go'
+  - '**/skin_slots_test.go'

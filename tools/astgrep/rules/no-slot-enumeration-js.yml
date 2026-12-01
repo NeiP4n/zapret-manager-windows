@@ -1,0 +1,19 @@
+id: no-slot-enumeration-js
+language: JavaScript
+severity: error
+message: |
+  Перечисление имён слотов скина вне модуля декларации (internal/web/skin_slots.go).
+  Подписи и порядок карточек слотов UI получает из ответа skin_list (данные декларации),
+  а не из локальной таблицы вида ART_NAMES.
+note: |
+  Ищет объектный литерал JS, в тексте которого встречаются два и более ключа
+  с id слотов (bg, portrait, logo, header, rank_*).
+rule:
+  all:
+    - kind: object
+    - pattern: $OBJ
+constraints:
+  OBJ:
+    regex: "(bg|portrait|logo|header|rank_[a-z_]+)\\s*:\\s*['\"][^'\"]*['\"][\\s\\S]*?(bg|portrait|logo|header|rank_[a-z_]+)\\s*:"
+ignores:
+  - '**/skin_slots.go'
