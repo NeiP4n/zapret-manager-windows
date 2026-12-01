@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/byetube"
 	"github.com/zapretmanager/zmwin/internal/doh"
 	"github.com/zapretmanager/zmwin/internal/hosts"
@@ -96,6 +97,8 @@ func scheduler(ctx context.Context) {
 			if hosts.Due(now) {
 				go safe("hosts", func() { hosts.AutoTick(ctx) })
 			}
+			// WARP autofix (awgfix): the tick itself applies the 5/15/30 min interval
+			go safe("awgfix", func() { awg.FixTick(ctx) })
 			if time.Since(lastDNS) > time.Minute {
 				lastDNS = time.Now()
 				safe("doh", doh.Watch)

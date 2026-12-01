@@ -532,6 +532,22 @@ func register() {
 		_ = a.Into("opts", &o)
 		return job("warp", "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
 	})
+	reg("awg_fix_set", func(ctx context.Context, a Args) (any, error) {
+		if err := awg.FixSetMode(a.S("mode")); err != nil {
+			return nil, err
+		}
+		return awg.FixStatus(), nil
+	})
+	reg("awg_fix_skip", func(ctx context.Context, a Args) (any, error) {
+		if err := awg.FixSetSkip(a.S("name"), a.B("off")); err != nil {
+			return nil, err
+		}
+		return awg.FixStatus(), nil
+	})
+	reg("awg_fix_reset", func(ctx context.Context, a Args) (any, error) {
+		awg.FixReset()
+		return awg.FixStatus(), nil
+	})
 
 	// ---------- ByeTube ----------
 	reg("bt_status", func(ctx context.Context, a Args) (any, error) { return byetube.Status(), nil })

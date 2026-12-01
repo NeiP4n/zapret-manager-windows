@@ -140,8 +140,11 @@ ZM.page('awg', {
   dot: d => d && (d.awg || []).some(t => t.running) ? 'ok' : '',
   async render() {
     const s = await ZM.api('awg_status');
+    const fx = s.fix || { mode: 'off', max: 4, skip: [], dead: [], log: [] };
+    const fixSkip = fx.skip || [];
     const tun = (s.tunnels || []).map(t => `<tr>
-      <td><b>${esc(t.name)}</b>${t.warp ? ' ' + badge('off', 'WARP') : ''}${t.obfs ? ' <span class="muted" style="font-size:12px">маскировка</span>' : ''}</td>
+      <td><b>${esc(t.name)}</b>${t.warp ? ' ' + badge('off', 'WARP') : ''}${t.obfs ? ' <span class="muted" style="font-size:12px">маскировка</span>' : ''}
+        ${(t.warp || t.warp_peer) ? `<br><label class="chk" style="font-size:12px"><input type="checkbox" data-chg="fixtun" data-n="${esc(t.name)}" ${fixSkip.includes(t.name) ? '' : 'checked'}> автопочинка</label>` : ''}</td>
       <td>${t.running ? badge('ok', t.handshake ? 'связь есть' : 'поднят') : badge('off', 'выключен')}</td>
       <td class="mono" style="font-size:12px">${esc(t.endpoint)}<br><span class="muted">${esc(t.address)}</span></td>
       <td class="nowrap">${t.running ? btn('tun', 'Стоп', 'sm', { n: t.name, a: 'stop' }) : btn('tun', 'Старт', 'sm pri', { n: t.name, a: 'start' })}
@@ -150,6 +153,14 @@ ZM.page('awg', {
     ${card('Туннели', tun ? `<div class="scroll"><table class="zm"><tr><th>Имя</th><th>Состояние</th><th>Сервер / адрес</th><th></th></tr>${tun}</table></div>
       <p class="hint">«Весь трафик» — AllowedIPs 0.0.0.0/0: весь интернет компьютера пойдёт в туннель. Чтобы через туннель шли только выбранные сайты, оставьте «Только подсеть» и выберите туннель как интерфейс в Forkozz.</p>` : '<p class="empty">Туннелей пока нет — добавьте свой .conf или создайте WARP</p>',
       `${btn('add', '+ Добавить', 'sm pri')}${s.client ? btn('client', 'Удалить клиент', 'sm dng', { a: 'remove' }) : btn('client', 'Установить клиент', 'sm pri', { a: 'install' })}`)}
+    ${card('Автопочинка WARP', `
+      ${field('Проверять туннели каждые', sel('fixMode', [['off', 'Не проверять'], ['5', '5 минут'], ['15', '15 минут'], ['30', '30 минут']], fx.mode))}
+      <div class="zm-actions">${btn('fixset', 'Сохранить', 'pri')}</div>
+      ${fx.fixing ? `<p class="hint">Сейчас чинится туннель <b>${esc(fx.fixing)}</b>…</p>` : ''}
+      ${(fx.dead || []).map(d => `<div class="zm-row"><span class="lbl">${esc(d.name)}</span><span>не работает с ${when(d.since)} · попыток ${d.tries} из ${fx.max}</span></div>`).join('')}
+      ${(fx.dead || []).length ? `<div class="zm-actions">${btn('fixreset', 'Попробовать снова', 'sm')}</div>` : ''}
+      ${(fx.log || []).length ? `<hr class="zm-sep"><p class="hint" style="margin-bottom:4px">Журнал автопочинки</p>${(fx.log || []).map(e => `<div class="zm-row"><span class="lbl">${when(e.t)}</span><span>${esc(e.text)}</span></div>`).join('')}` : ''}
+      <p class="hint">Если туннель WARP перестал отвечать (нет рукопожатий), панель сама подберёт ему другую точку входа, с третьей попытки — ещё и новые ключи. Не вышло — вернётся прежняя настройка. После ${fx.max} попыток починка туннеля останавливается до кнопки «Попробовать снова». Тумблер у каждого туннеля WARP — в таблице выше.</p>`)}
     ${card('Бесплатный WARP с маскировкой', `
       <p class="hint">Ключи Cloudflare WARP + обфускация AmneziaWG (Jc/Jmin/Jmax и сигнатурный пакет I1), как на роутере. Туннель «warp» используется Steer и Mixomo.</p>
       <div class="row2">
@@ -164,6 +175,9 @@ ZM.page('awg', {
   act: {
     client(b) { ZM.call('awg_client', { action: b.dataset.a }, { title: 'AmneziaWG' }); },
     tun(b) { ZM.call('awg_tunnel', { name: b.dataset.n, action: b.dataset.a }, { ok: 'Готово' }); },
+    fixset() { ZM.call('awg_fix_set', { mode: val('fixMode') }, { ok: 'Сохранено' }); },
+    fixreset() { ZM.call('awg_fix_reset', {}, { ok: 'Попытки сброшены — проверка запущена' }); },
+    fixtun(b) { ZM.call('awg_fix_skip', { name: b.dataset.n, off: !b.checked }, { ok: b.checked ? 'Автопочинка туннеля включена' : 'Автопочинка туннеля выключена' }); },
     async del(b) { if (await ZM.confirm('Удалить туннель ' + b.dataset.n + '?', 'Конфигурация будет удалена.', 'Удалить', true)) ZM.call('awg_tunnel', { name: b.dataset.n, action: 'delete' }, { ok: 'Удалён' }); },
     async edit(b) { const r = await ZM.api('awg_conf_get', { name: b.dataset.n }); this.dlg(b.dataset.n, r.content); },
     add() { this.dlg('', ''); },

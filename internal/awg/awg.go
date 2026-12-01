@@ -31,6 +31,9 @@ import (
 const (
 	clientRepo = "amnezia-vpn/amneziawg-windows-client"
 	WarpName   = "warp"
+	// WarpPeer is the well-known Cloudflare WARP server key (router:
+	// AWG_WARP_PEER) — any tunnel whose peer matches is a WARP tunnel.
+	WarpPeer = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 )
 
 var (
@@ -136,6 +139,7 @@ type Tunnel struct {
 	Handshake int64  `json:"handshake"`
 	Obfs      bool   `json:"obfs"`
 	Warp      bool   `json:"warp"`
+	WarpPeer  bool   `json:"warp_peer"`
 }
 
 func field(conf, key string) string {
@@ -154,7 +158,7 @@ func Tunnels() []Tunnel {
 		name := strings.TrimSuffix(filepath.Base(f), ".conf")
 		c := app.ReadText(f)
 		t := Tunnel{Name: name, Address: field(c, "Address"), Endpoint: field(c, "Endpoint"), Allowed: field(c, "AllowedIPs"),
-			Obfs: field(c, "Jc") != "", Warp: name == WarpName}
+			Obfs: field(c, "Jc") != "", Warp: name == WarpName, WarpPeer: field(c, "PublicKey") == WarpPeer}
 		t.FullRoute = strings.Contains(t.Allowed, "0.0.0.0/0")
 		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devUp[name])
 		if t.Running {
@@ -417,8 +421,46 @@ func I1(kind string) string {
 	return ""
 }
 
+// sipPair builds the SIP-call masking pair (router: AWG_SIP_I1/AWG_SIP_I2):
+// an INVITE as I1 and its «100 Trying» answer as I2, sharing Via branch,
+// Call-ID and CSeq so the two signature packets look like one call.
+func sipPair() (i1, i2 string) {
+	host := i1Hosts[rnd(0, len(i1Hosts)-1)]
+	user, from := rstr(8), rstr(8)
+	branch := "z9hG4bK" + rstr(10)
+	tag := rnd(100000, 999999)
+	callID := rstr(16) + "@" + host
+	cseq := rnd(1000, 9999)
+	via := fmt.Sprintf("SIP/2.0/UDP 192.168.%d.%d:5060;branch=%s", rnd(0, 255), rnd(2, 254), branch)
+	fromLine := fmt.Sprintf("From: <sip:%s@%s>;tag=%d", from, host, tag)
+	invite := strings.Join([]string{
+		"INVITE sip:" + user + "@" + host + " SIP/2.0",
+		"Via: " + via,
+		fromLine,
+		"To: <sip:" + user + "@" + host + ">",
+		"Call-ID: " + callID,
+		fmt.Sprintf("CSeq: %d INVITE", cseq),
+		"Max-Forwards: 70", "User-Agent: PJSIP/2.13", "Content-Length: 0", "", ""}, "\r\n")
+	trying := strings.Join([]string{
+		"SIP/2.0 100 Trying",
+		"Via: " + via,
+		"To: <sip:" + user + "@" + host + ">",
+		fromLine,
+		"Call-ID: " + callID,
+		fmt.Sprintf("CSeq: %d INVITE", cseq),
+		"Content-Length: 0", "", ""}, "\r\n")
+	return "<b 0x" + hex.EncodeToString([]byte(invite)) + ">", "<b 0x" + hex.EncodeToString([]byte(trying)) + ">"
+}
+
 // WarpConfText renders a WARP config with the router's obfuscation defaults.
 func WarpConfText(k *Keys, endpoint, i1 string, full bool) string {
+	return warpConfText(k, endpoint, i1, "", full)
+}
+
+// warpConfText is WarpConfText with an optional second signature packet:
+// with I2 set (SIP masking) the config also gains RandomTrailers and
+// DisableCookies, like the router's _awg_write_sip_conf.
+func warpConfText(k *Keys, endpoint, i1, i2 string, full bool) string {
 	addr := k.V4
 	if k.V6 != "" {
 		addr += ", " + k.V6
@@ -431,6 +473,9 @@ func WarpConfText(k *Keys, endpoint, i1 string, full bool) string {
 		"S1 = 0", "S2 = 0", "Jc = 4", "Jmin = 40", "Jmax = 70", "H1 = 1", "H2 = 2", "H3 = 3", "H4 = 4"}
 	if i1 != "" {
 		lines = append(lines, "I1 = "+i1)
+	}
+	if i2 != "" {
+		lines = append(lines, "I2 = "+i2, "RandomTrailers = on", "DisableCookies = on")
 	}
 	lines = append(lines, "", "[Peer]", "PublicKey = "+k.Peer, "AllowedIPs = "+allowed, "Endpoint = "+endpoint, "PersistentKeepalive = 25")
 	return strings.Join(lines, "\n") + "\n"
@@ -471,14 +516,18 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 	} else {
 		j.Say("==> Ключи WARP уже есть — оставляем их")
 	}
-	i1 := I1(o.I1)
+	i1, i2 := I1(o.I1), ""
+	if o.I1 == "sip" {
+		i1, i2 = sipPair()
+		j.Say("==> Маскировка SIP: пара пакетов INVITE/100 Trying, RandomTrailers и DisableCookies (старые версии AmneziaWG эти параметры просто пропустят)")
+	}
 	eps := []string{o.Endpoint}
 	if o.Endpoint == "" || o.Endpoint == "auto" {
 		eps = Endpoints
 	}
 	probe := len(eps) > 1 && ClientInstalled() && !app.Dev
 	for idx, ep := range eps {
-		if err := SaveConf(WarpName, WarpConfText(k, ep, i1, o.Full)); err != nil {
+		if err := SaveConf(WarpName, warpConfText(k, ep, i1, i2, o.Full)); err != nil {
 			return err
 		}
 		if !probe {
@@ -506,7 +555,7 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 		_ = Stop(WarpName)
 	}
 	if probe {
-		_ = SaveConf(WarpName, WarpConfText(k, Endpoints[0], i1, o.Full))
+		_ = SaveConf(WarpName, warpConfText(k, Endpoints[0], i1, i2, o.Full))
 		return fmt.Errorf("ни одна точка входа WARP не ответила — провайдер, вероятно, блокирует WARP; попробуйте другой вариант маскировки I1")
 	}
 	return nil
@@ -519,9 +568,10 @@ type StatusInfo struct {
 	Endpoints []string `json:"endpoints"`
 	I1Kinds   []string `json:"i1_kinds"`
 	Dir       string   `json:"dir"`
+	Fix       FixInfo  `json:"fix"`
 }
 
 func Status() StatusInfo {
 	return StatusInfo{Client: ClientInstalled(), Tunnels: Tunnels(), Warp: app.Exists(WarpConf()),
-		Endpoints: Endpoints, I1Kinds: I1Kinds, Dir: Dir()}
+		Endpoints: Endpoints, I1Kinds: I1Kinds, Dir: Dir(), Fix: FixStatus()}
 }
