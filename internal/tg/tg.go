@@ -628,10 +628,13 @@ func applySocks(s state, c *Config, in Config) error {
 }
 
 // autoSocksPort picks the first free port from 1080 up (original UI behaviour).
+// "Free" counts both proxies' MTProto ports and both SOCKS ports: a SOCKS
+// listener of the other proxy is just as taken as its main port.
 func autoSocksPort(s state, mainPort int) int {
 	used := map[int]bool{mainPort: true}
 	for _, o := range Variants {
 		used[s[o.ID].Port] = true
+		used[s[o.ID].SocksPort] = true
 	}
 	for p := 1080; p <= 1099; p++ {
 		if !used[p] {
@@ -754,7 +757,7 @@ func CheckExt(ctx context.Context, id, host string) (ExtCheck, error) {
 			ips, lerr := net.DefaultResolver.LookupIP(rctx, "ip4", host)
 			cancel()
 			if lerr != nil {
-				return ExtCheck{}, fmt.Errorf("Адрес не похож на домен или IPv4")
+				return ExtCheck{}, fmt.Errorf("Не удалось разрешить домен %s — проверьте написание и доступ к DNS", host)
 			}
 			for _, ip := range ips {
 				if ip4 := ip.To4(); ip4 != nil && len(out.IPs) < 4 {

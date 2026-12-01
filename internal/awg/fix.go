@@ -445,12 +445,15 @@ func fixOne(j *app.Job, name string) error {
 		return fmt.Errorf("конфигурация туннеля %s не найдена", name)
 	}
 	base := old
+	keysOK := false
 	if keys {
 		j.Say("==> Получаем новые ключи WARP")
 		if nk, err := Register(j.Ctx(), j.Say); err != nil {
 			j.Say("   !! новые ключи получить не удалось: %v", err)
+			fixSay("%s: новые ключи получить не удалось (%v) — продолжаем со старыми ключами", name, err)
 		} else {
 			base = applyKeys(old, nk)
+			keysOK = true
 			j.Say("   ✓ новые ключи получены")
 		}
 	}
@@ -485,7 +488,7 @@ func fixOne(j *app.Job, name string) error {
 		if ok {
 			fixClear(name)
 			msg := fmt.Sprintf("%s не работал %d мин — подобрана точка %s", name, mins, ep)
-			if keys {
+			if keysOK {
 				msg += ", новые ключи"
 			}
 			fixSay("%s", msg)

@@ -1,6 +1,9 @@
 package tg
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -224,5 +227,36 @@ func TestConfigureP8(t *testing.T) {
 	}
 	if c := load()["rs"]; !c.ExtOpen || c.ExtHost != "myhome.ddns.net" {
 		t.Errorf("ext stored: %+v", c)
+	}
+}
+
+// P12 gate fixes: the SOCKS autopick must skip the other proxy's SOCKS port
+// too, and CheckExt must not blame the address format for a DNS failure.
+
+func TestAutoSocksPortSkipsSocks(t *testing.T) {
+	s := state{
+		"go": {Port: 1443, SocksOn: true, SocksPort: 1080},
+		"rs": {Port: 2443, SocksOn: true, SocksPort: 1081},
+	}
+	if p := autoSocksPort(s, 2443); p != 1082 {
+		t.Errorf("autoport must skip both SOCKS ports (1080, 1081): got %d, want 1082", p)
+	}
+}
+
+func TestCheckExtErrors(t *testing.T) {
+	needBase(t)
+	save(state{"go": {Port: 1080}, "rs": {Port: 1443, Installed: true}})
+	if _, err := CheckExt(context.Background(), "rs", "bad_host"); err == nil || !strings.Contains(err.Error(), "не похож на домен") {
+		t.Errorf("invalid format must keep the format message: got %v", err)
+	}
+	// A failing resolver, deterministically: the dev sandbox's own resolver
+	// is a wildcard and would "resolve" any name.
+	old := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, fmt.Errorf("тестовый DNS недоступен")
+	}}
+	defer func() { net.DefaultResolver = old }()
+	if _, err := CheckExt(context.Background(), "rs", "no-such-host-zzz.invalid"); err == nil || !strings.Contains(err.Error(), "Не удалось разрешить") {
+		t.Errorf("unresolvable domain must say so honestly: got %v", err)
 	}
 }
