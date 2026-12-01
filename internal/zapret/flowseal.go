@@ -2,8 +2,11 @@ package zapret
 
 import (
 	"archive/zip"
+	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -103,13 +106,63 @@ func flowsealOrder(a, b string) bool {
 	return ia < ib
 }
 
-// DownloadFlowseal fetches the Flowseal repo zip, parses its .bat strategies and installs every
-// payload it ships into files/fake (do_flowseal_download + do_add_fake_flow).
+// fsRefreshFakes are the payloads the router refreshes from a new archive even
+// when a file already exists (FLOWSEAL_FAKES); any other payload is installed
+// only when missing.
+var fsRefreshFakes = map[string]bool{
+	"stun2.bin": true, "quic_initial_4pda_to.bin": true, "quic_initial_5ka_ru.bin": true,
+	"quic_initial_lemana_pro.bin": true, "quic_initial_rutube_ru.bin": true,
+	"quic_initial_steam_chat_com.bin": true, "quic_initial_steamcommunity_com.bin": true,
+	"quic_initial_steamstatic_com.bin": true, "quic_initial_tencent_com.bin": true,
+	"tls_clienthello_4pda_to.bin": true, "tls_clienthello_5ka_ru.bin": true,
+	"tls_clienthello_awswaf_com.bin": true, "tls_clienthello_max_ru.bin": true,
+	"tls_clienthello_sochi_park.bin": true, "tls_clienthello_steam_chat_com.bin": true,
+	"tls_clienthello_steamstatic_com.bin": true, "tls_clienthello_teamspeak_com.bin": true,
+	"tls_clienthello_www_sferum_ru.bin": true, "tls_clienthello_www_google_com_2.bin": true,
+}
+
+// zipIntact verifies an archive the way the router's `unzip -tq` does: every
+// entry must read to the end (archive/zip checks the CRC at EOF).
+func zipIntact(path string) bool {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			return false
+		}
+		_, err = io.Copy(io.Discard, rc)
+		rc.Close()
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadFlowseal fetches the Flowseal strategies archive — primarily the one
+// shipped inside the original's repo (files/Flowseal_str.zip, flat layout),
+// with the Flowseal repo zip as fallback (nested layout, bin/ payloads) —
+// verifies it, parses its .bat strategies and installs every payload it ships
+// into files/fake (do_flowseal_download + do_add_fake_flow).
 func DownloadFlowseal(j *app.Job) error {
 	ctx := j.Ctx()
 	j.Say("==> Скачиваем список стратегий Flowseal")
 	zp := filepath.Join(app.TmpDir, "flowseal.zip")
-	if err := app.Download(ctx, FlowsealZip, zp, 5, j); err != nil {
+	ok := false
+	for _, u := range []string{FlowsealZipMain, FlowsealZipAlt, FlowsealZip} {
+		if err := app.Download(ctx, u, zp, 3, j); err == nil && zipIntact(zp) {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		if app.Exists(flowsealFile()) {
+			j.Say("   · Остался прежний список Flowseal — его стратегии можно выбирать")
+		}
 		return fmt.Errorf("не удалось скачать архив — проверьте соединение с GitHub")
 	}
 	defer app.Remove(zp)
@@ -118,13 +171,26 @@ func DownloadFlowseal(j *app.Job) error {
 		return fmt.Errorf("архив повреждён: %v", err)
 	}
 	defer zr.Close()
+	if fi, err := os.Stat(zp); err == nil {
+		j.Say("   ✓ Архив скачан и проверен: %d КБ", fi.Size()/1024)
+	}
+	// The current archive is flat (.bat/.bin at the root); the repo archive nests
+	// everything under zapret-discord-youtube-main/ with payloads in bin/.
+	prefix := ""
+	for _, f := range zr.File {
+		if strings.HasPrefix(f.Name, "zapret-discord-youtube-main/") {
+			prefix = "zapret-discord-youtube-main/"
+			break
+		}
+	}
 	j.Say("==> Разбираем .bat-стратегии")
 	type bat struct{ name, text string }
 	var bats []bat
 	fakes := 0
 	for _, f := range zr.File {
-		base := filepath.Base(f.Name)
-		dir := filepath.Base(filepath.Dir(f.Name))
+		rel := strings.TrimPrefix(f.Name, prefix)
+		base := path.Base(rel)
+		dir := path.Dir(rel)
 		rc, err := f.Open()
 		if err != nil {
 			continue
@@ -134,13 +200,17 @@ func DownloadFlowseal(j *app.Job) error {
 		switch {
 		case dir != "bin" && strings.HasPrefix(base, "general") && strings.HasSuffix(base, ".bat") && base != "general (ALT5).bat":
 			bats = append(bats, bat{strings.TrimSuffix(base, ".bat"), string(data)})
-		case dir == "bin" && strings.HasSuffix(base, ".bin"):
+		case (dir == "bin" || dir == ".") && strings.HasSuffix(base, ".bin") && !strings.HasPrefix(base, "ACTIVE_"):
 			dst := filepath.Join(app.FakeDir, base)
-			if !app.Exists(dst) {
+			switch cur, err := os.ReadFile(dst); {
+			case err != nil:
+				_ = app.WriteFileAtomic(dst, data)
+				fakes++
+			case fsRefreshFakes[base] && !bytes.Equal(cur, data):
 				_ = app.WriteFileAtomic(dst, data)
 				fakes++
 			}
-			if a, ok := fsAlias[base]; ok && !strings.HasPrefix(base, "ACTIVE_") && !app.Exists(filepath.Join(app.FakeDir, a)) {
+			if a, ok := fsAlias[base]; ok && !app.Exists(filepath.Join(app.FakeDir, a)) {
 				_ = app.WriteFileAtomic(filepath.Join(app.FakeDir, a), data)
 				fakes++
 			}

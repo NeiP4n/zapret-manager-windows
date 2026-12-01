@@ -29,7 +29,7 @@ evade ── ничего из internal (независимый модуль д�
 |---|---|---|---|
 | `app` | пути (`%ProgramData%\ZapretManager`, `ZM_BASE`), `Settings`/`KV`, фоновые `Job`, загрузки, логи | `S()`, `Update()`, `StartJob`, `P()`, `Base`, `Dev` | внутренности загрузок, формат KV |
 | `osx` | единственный Windows-слой: процессы, служба, PowerShell, firewall, Job Object | `Run`, `PS`, `ProcStart/Stop`, `Service*`, `Elevate` | всё, что не меняет сигнатуры |
-| `zapret` | winws: установка, `BuildArgs`, стратегии, тестер, `RandomBody`/`ValidateBody` | текст стратегии в формате роутера (`state\strategy.txt`) | пресеты, генератор, тестер |
+| `zapret` | winws: установка, `BuildArgs`, стратегии, тестер, `RandomBody`/`ValidateBody`; тела v/Dv/YouTube/gVideo — из скачиваемых списков оригинала (StrV/StrDiscord/StrYoutube/StrGVideo), запечённые пресеты — офлайн-фолбэк; Flowseal — архив `files/Flowseal_str.zip` оригинала, репозиторий Flowseal — запасной источник | текст стратегии в формате роутера (`state\strategy.txt`) | пресеты, генератор, тестер |
 | `zapret2` | winws2 + lua (внутри пакета `zapret`) | то же | — |
 | `evade` | диагностика блокировки, план лечения, модель 26→16→3 | `Evidence`, `Classify`, `Scan`, `Plan`, `Model` | признаки, правила, веса (через `genmodel`) |
 | `doh` | свой DoH-прокси на 127.0.0.1:53, смена/восстановление DNS | `Apply`, `Shutdown`, `Watch` | провайдеры, кеш |

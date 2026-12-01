@@ -140,11 +140,19 @@ func register() {
 	reg("strategy_list", func(ctx context.Context, a Args) (any, error) {
 		switch a.S("kind") {
 		case "v":
+			if a.B("refresh") {
+				return job("v_download", "Загрузка стратегий v", func(j *app.Job) error { return zapret.DownloadV(j.Ctx(), j) })
+			}
 			var out []M
-			for i := 1; i <= 10; i++ {
+			for _, i := range zapret.VIds() {
 				out = append(out, M{"id": fmt.Sprintf("v%d", i), "label": fmt.Sprintf("Стратегия v%d", i), "body": zapret.Join(zapret.StrategyV(i))})
 			}
 			return M{"items": out}, nil
+		case "dv":
+			if a.B("refresh") {
+				return job("dv_download", "Загрузка стратегий Discord", func(j *app.Job) error { return zapret.DownloadDv(j.Ctx(), j) })
+			}
+			return M{"items": zapret.DvList()}, nil
 		case "flowseal":
 			if a.B("peek") {
 				return M{"items": zapret.FlowsealList()}, nil

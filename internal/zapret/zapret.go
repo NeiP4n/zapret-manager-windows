@@ -26,6 +26,13 @@ const (
 	ExcludeURL    = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/zapret-hosts-user-exclude.txt"
 	YoutubeStrURL = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrYoutube"
 	GVideoStrURL  = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrGVideo"
+	VStrURL       = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrV"
+	DvStrURL      = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/StrDiscord"
+	// Flowseal strategies now ship as an archive inside the original's repo (the
+	// router's FLOWSEAL_ZIP / FLOWSEAL_ZIP_ALT); the Flowseal repo zip stays as
+	// the fallback source (FlowsealZip).
+	FlowsealZipMain = "https://github.com/StressOzz/Zapret-Manager/raw/refs/heads/main/files/Flowseal_str.zip"
+	FlowsealZipAlt  = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Flowseal_str.zip"
 	RknURL        = "https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
 )
 
@@ -44,6 +51,8 @@ func bodyPath() string     { return app.P("state", "strategy.txt") }
 func flowsealFile() string { return app.P("state", "flowseal_strategies.txt") }
 func youtubeFile() string  { return app.P("state", "youtube_strategies.txt") }
 func gvideoFile() string   { return app.P("state", "gvideo_strategies.txt") }
+func vFile() string        { return app.P("state", "v_strategies.txt") }
+func dvFile() string       { return app.P("state", "discord_strategies.txt") }
 func ListPath(rel string) string {
 	return filepath.Join(app.Base, filepath.FromSlash(rel))
 }
@@ -469,7 +478,7 @@ func Remove(j *app.Job) error {
 	osx.UnloadWinDivert()
 	j.Say("   ✓ winws остановлен, драйвер WinDivert выгружен")
 	j.Say("==> Удаляем файлы, стратегии и списки")
-	app.Remove(app.BinZapret, app.FakeDir, app.ListsDir, bodyPath(), flowsealFile(), youtubeFile(), TestDir())
+	app.Remove(app.BinZapret, app.FakeDir, app.ListsDir, bodyPath(), flowsealFile(), youtubeFile(), gvideoFile(), vFile(), dvFile(), TestDir())
 	app.Update(func(s *app.Settings) {
 		s.ZapretEnabled, s.ZapretVersion, s.FlowsealName = false, "", ""
 		s.YvOff, s.DvOff, s.RknOn, s.XtremeBackup = false, false, false, nil

@@ -242,7 +242,7 @@ func CheckAll(ctx context.Context, ts []Target) (ok int, fails []string) {
 func candidates(ctx context.Context, mode string, j *app.Job) ([]Block, error) {
 	var text string
 	addV := func() {
-		for n := 1; n <= 10; n++ {
+		for _, n := range VIds() {
 			text += Join(StrategyV(n)) + "\n"
 		}
 	}
@@ -264,7 +264,7 @@ func candidates(ctx context.Context, mode string, j *app.Job) ([]Block, error) {
 		}
 	case "v_flowseal", "domain":
 		if err := addFS(); err != nil {
-			j.Say("!! Flowseal не скачался — проверяем только v1–v10")
+			j.Say("!! Flowseal не скачался — проверяем только %s", VRangeLabel())
 		}
 		addV()
 	case "youtube":
@@ -522,7 +522,7 @@ func AutoBest(j *app.Job) error {
 	}
 	last := AutoLast{At: time.Now().Unix(), Mode: mode}
 	defer func() { _ = autoKV.Save(&last) }()
-	j.Say("==> Автоподбор стратегии: %s", map[string]string{"v": "v1–v10", "flowseal": "Flowseal"}[mode]+map[bool]string{true: "v + Flowseal"}[mode == "v_flowseal"])
+	j.Say("==> Автоподбор стратегии: %s", map[string]string{"v": VRangeLabel(), "flowseal": "Flowseal"}[mode]+map[bool]string{true: "v + Flowseal"}[mode == "v_flowseal"])
 	if !Installed() {
 		last.Result = "error"
 		return ErrNotInstalled

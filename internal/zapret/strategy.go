@@ -321,10 +321,11 @@ func captureKeep(body []string) keepState {
 	return k
 }
 
-// SetV applies built-in strategy v1..v10 while keeping YouTube/Discord/game/QUIC/RKN/wssize
-// choices (strategy_set_v).
+// SetV applies a main strategy (any number the downloaded StrV list carries;
+// the baked v1..v10 while no list is downloaded) while keeping
+// YouTube/Discord/game/QUIC/RKN/wssize choices (strategy_set_v).
 func SetV(n int) error {
-	if n < 1 || n > 10 {
+	if n < 1 {
 		return fmt.Errorf("некорректная версия")
 	}
 	if !Installed() {
@@ -332,6 +333,12 @@ func SetV(n int) error {
 	}
 	if err := Guard(); err != nil {
 		return err
+	}
+	if !app.Exists(vFile()) {
+		_ = DownloadV(context.Background(), nil) // the router's _str_path fetches the list on demand
+	}
+	if !vKnown(n) {
+		return fmt.Errorf("стратегия v%d не найдена — обновите список стратегий", n)
 	}
 	k := captureKeep(LoadBody())
 	xtremeUndo(k.body)
@@ -562,9 +569,7 @@ type DiscordInfo struct {
 func DiscordStatus() DiscordInfo {
 	body := LoadBody()
 	d := DiscordInfo{Fakes: FakeChoices}
-	for i := 1; i <= 17; i++ {
-		d.Available = append(d.Available, fmt.Sprintf("Dv%d", i))
-	}
+	d.Available = DvList()
 	if m := firstMatch(body, dvMarkRx); m != nil {
 		d.Current = "Dv" + m[1]
 	}
@@ -630,8 +635,14 @@ func SetDiscord(num string) error {
 		})
 	}
 	n := atoi(strings.TrimPrefix(num, "Dv"))
-	if n < 1 || n > 17 {
+	if n < 1 {
 		return fmt.Errorf("некорректный номер Dv")
+	}
+	if !app.Exists(dvFile()) {
+		_ = DownloadDv(context.Background(), nil) // the router's _str_path fetches the list on demand
+	}
+	if !dvKnown(n) {
+		return fmt.Errorf("стратегии Dv%d нет в списке — обновите список стратегий", n)
 	}
 	return mutate(func(body []string) ([]string, error) {
 		if !hasLine(body, "--filter-l7=discord,stun") || !anyMatch(body, dvTCPLine) {
@@ -989,7 +1000,7 @@ func SetOpt(what, val string, ctx context.Context) error {
 			body := LoadBody()
 			if !rknOn(body) {
 				if !hasLine(body, exclHL) {
-					return fmt.Errorf("текущая стратегия не подходит для списков РКН — выберите одну из v1–v10")
+					return fmt.Errorf("текущая стратегия не подходит для списков РКН — выберите одну из %s", VRangeLabel())
 				}
 				t, err := app.FetchText(ctx, RknURL, 40*time.Second)
 				if err != nil || strings.Count(t, "\n") < 100 {

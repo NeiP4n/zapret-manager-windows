@@ -3,10 +3,16 @@ package zapret
 import (
 	"fmt"
 	"strings"
+
+	"github.com/zapretmanager/zmwin/internal/app"
 )
 
-// Built-in strategy catalogue, identical to the router backend (strategy_v1..v10, Dv1..Dv17,
-// strategy_Gv*, strategy_TCP_common) with paths in portable form.
+// Built-in strategy catalogue (strategy_v1..v10, Dv1..Dv17, strategy_Gv*,
+// strategy_TCP_common) with paths in portable form. Since P2 the v/Dv bodies
+// normally come from the downloadable StrV/StrDiscord lists (strlists.go); the
+// baked tables below are the offline fallback — and the explicit fallback for a
+// number the downloaded list no longer carries, so an existing user's chosen
+// strategy keeps resolving to the very same body after the switch to lists.
 
 const (
 	PortsGameUDP = "88,1024-2407,2409-4499,4502-19293,19345-49999,50101-65535"
@@ -34,7 +40,14 @@ var vStrategies = map[int][]string{
 	10: {"#v10", "--filter-tcp=443", exclHL, "--dpi-desync=fake,split2", "--dpi-desync-split-pos=2", "--dpi-desync-fake-tls=" + FK + "tls_clienthello_www_google_com.bin", "--dpi-desync-hostfakesplit-mod=host=maxcdn.bootstrapcdn.com", "--dpi-desync-fake-tls-mod=rnd,sni=maxcdn.bootstrapcdn.com", "--dpi-desync-fooling=ts"},
 }
 
-func StrategyV(n int) []string { return append([]string(nil), vStrategies[n]...) }
+// StrategyV returns the main strategy body (marker line included): the block
+// from the downloaded StrV list when present, the baked body otherwise.
+func StrategyV(n int) []string {
+	if b := findBlock(app.ReadText(vFile()), fmt.Sprintf("v%d", n)); len(b) > 0 {
+		return b
+	}
+	return append([]string(nil), vStrategies[n]...)
+}
 
 const dvHead = "--filter-tcp=" + DiscordTCP
 
@@ -62,8 +75,13 @@ var dvStrategies = map[int][]string{
 	17: {"--dpi-desync=hostfakesplit", "--dpi-desync-repeats=4", "--dpi-desync-fooling=ts", "--dpi-desync-hostfakesplit-mod=host=www.google.com"},
 }
 
-// StrategyDv returns the Discord TCP profile lines (without marker).
+// StrategyDv returns the Discord TCP profile lines (without marker): the block
+// from the downloaded StrDiscord list when present (its head lines included),
+// the baked dvCommon + body otherwise.
 func StrategyDv(n int) []string {
+	if b := findBlock(app.ReadText(dvFile()), fmt.Sprintf("Dv%d", n)); len(b) > 1 {
+		return append([]string(nil), b[1:]...)
+	}
 	return append(append([]string{}, dvCommon...), dvStrategies[n]...)
 }
 
@@ -100,12 +118,11 @@ func udp443Block() []string {
 }
 
 func discordBlock() []string {
-	return []string{"--new", "--filter-udp=" + DiscordUDP, "--filter-l7=discord,stun",
+	out := []string{"--new", "--filter-udp=" + DiscordUDP, "--filter-l7=discord,stun",
 		"--dpi-desync=fake", "--dpi-desync-fake-discord=" + FK + "stun.bin",
 		"--dpi-desync-fake-stun=" + FK + "stun.bin", "--dpi-desync-repeats=6",
-		"#Dv1", "--new", dvHead, "--hostlist-domains=discord.media",
-		"--dpi-desync=multisplit", "--dpi-desync-split-seqovl=652", "--dpi-desync-split-pos=2",
-		"--dpi-desync-split-seqovl-pattern=" + gtls}
+		"#Dv1", "--new"}
+	return append(out, StrategyDv(1)...)
 }
 
 // FakeFiles that Discord / game profiles may switch between (router discord_set_fake whitelist).
