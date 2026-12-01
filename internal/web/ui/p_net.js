@@ -39,17 +39,28 @@ ZM.page('doh', {
   dot: d => d && d.doh.installed ? (d.doh.running ? 'ok' : 'bad') : '',
   async render() {
     const s = await ZM.api('doh_status', { adapters: true });
-    const prov = s.providers.map(p => `<button class="btn ${s.installed && s.current === p.id ? 'on' : ''}" data-act="prov" data-id="${p.id}">${esc(p.title)}</button>`).join('')
-      + `<button class="btn ${s.installed && s.current === 'custom' ? 'on' : ''}" data-act="custom">Свой адрес…</button>`;
+    const nameOf = ref => { const p = s.providers.find(x => x.id === ref); if (p) return p.title; const o = (s.own || []).find(x => x.url === ref); return o ? (o.name || o.url) : ref; };
+    const provBtns = g => s.providers.filter(p => (p.group || 'plain') === g).map(p => `<button class="btn ${s.installed && s.current === p.id ? 'on' : ''}" data-act="prov" data-id="${p.id}">${esc(p.title)}</button>`).join('');
+    const ownBtns = (s.own || []).map(o => `<span style="display:inline-flex;gap:2px"><button class="btn ${s.installed && s.current === o.url ? 'on' : ''}" data-act="ownSel" data-u="${esc(o.url)}">${esc(o.name || o.url)}</button><button class="btn" data-act="ownDel" data-u="${esc(o.url)}" title="Убрать из «Своих»">✕</button></span>`).join('');
+    const fo = s.failover || { chain: [], events: [] };
+    const chainChips = (fo.chain || []).map(ref => `<span style="display:inline-flex;gap:2px"><span class="btn on" style="pointer-events:none">${esc(nameOf(ref))}</span><button class="btn" data-act="chainDel" data-u="${esc(ref)}" title="Убрать из цепочки">✕</button></span>`).join('');
+    const addOpts = [...s.providers.map(p => [p.id, p.title]), ...(s.own || []).map(o => [o.url, o.name || o.url])].filter(([v]) => v !== fo.pref && !(fo.chain || []).includes(v));
+    const modeTxt = { normal: 'DNS идёт через основной сервер', backup: 'DNS идёт через запасной сервер', direct: 'временно без DoH — обычный DNS' }[fo.mode || 'normal'];
+    const bc = s.boot_check || {};
+    const bcRows = bc.need ? (bc.list || []).map(e => row(`<span class="mono">${esc(e.ip)}</span>`, e.ok ? badge('ok', 'отвечает') : badge('bad', 'молчит'))).join('') : '';
     const ad = (s.adapters || []).map(a => `<tr><td>${esc(a.name)}<div class="muted" style="font-size:12px">${esc(a.desc)}</div></td><td class="mono">${esc(a.current || '—')}</td><td class="muted">${a.static4 || a.static6 ? 'вручную' : 'DHCP'}</td></tr>`).join('');
     return `${s.error ? notice('bad', esc(s.error)) : ''}${s.hosts_extra ? notice('warn', 'В hosts есть свои записи — для этих доменов Windows не спрашивает DNS.') : ''}
+    ${s.clock_bad ? notice('warn', `Часы компьютера расходятся с сетевым временем примерно на ${dur(Math.abs(s.clock_skew_sec || 0))} — с неверным временем DoH-серверы не проходят проверку сертификатов. Включите автоматическую синхронизацию времени Windows.`) : ''}
     <div class="zm-cards c2">
       ${card('DNS over HTTPS', `
         ${tog('dohOn', 'Шифровать DNS', 'Все запросы Windows идут к выбранному провайдеру по HTTPS — провайдер интернета их не видит и не подменяет', s.installed, 'enable')}
-        <hr class="zm-sep"><b>Провайдер</b><div class="grid-btns" style="margin-top:8px">${prov}</div>
+        <hr class="zm-sep"><b>Без подмены</b><div class="grid-btns" style="margin-top:8px">${provBtns('plain')}</div>
+        <b>С обходом геоблокировок</b><div class="grid-btns" style="margin-top:8px">${provBtns('geo')}</div>
+        <b>Свои</b><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${ownBtns}${btn('ownAdd', '＋ Свой сервер', 'sm')}</div>
         <p class="hint">Сейчас: <span class="mono">${esc(s.url)}</span></p>
         <div class="zm-row">${btn('test', 'Проверить')}<input type="text" id="tname" value="youtube.com" style="width:180px"><span id="tres" class="muted"></span></div>`,
         s.installed ? (s.running ? badge('ok', 'работает') : badge('bad', 'не работает')) : badge('off', 'выключен'))}
+      <div style="display:flex;flex-direction:column;gap:14px">
       ${card('Режим', `
         <div class="grid-btns">${btn('mode', 'Свой DoH-прокси', s.mode === 'proxy' ? 'on' : '', { m: 'proxy' })}${btn('mode', 'Встроенный DoH Windows 11', s.mode === 'windows' ? 'on' : '', { m: 'windows' })}</div>
         <p class="hint">${s.mode === 'proxy' ? 'Zapret Manager слушает 127.0.0.1:53 и пересылает запросы по DoH (как https-dns-proxy на роутере). Работает на Windows 10 и 11, со всеми провайдерами. При остановке службы DNS адаптеров возвращаются.' : 'Windows 11 сама шифрует DNS (netsh dns add encryption). Без промежуточного прокси, но только для провайдеров с известным IP.'}</p>
@@ -57,17 +68,59 @@ ZM.page('doh', {
         <hr class="zm-sep">${field('Bootstrap DNS', `<input type="text" id="boot" value="${esc(s.bootstrap_custom)}" placeholder="${esc((s.bootstrap || []).join(', '))}">`)}
         <p class="hint">Обычный DNS, через который один раз узнаётся адрес самого DoH-сервера. Пусто — адреса провайдера. Если недоступен, используется DoH по IP (1.1.1.1, 8.8.8.8).</p>
         <div class="zm-actions">${btn('boot', 'Сохранить')}</div>`)}
+      ${card('Bootstrap DNS', bc.need ? `
+        ${row('Сервер', `<span class="mono">${esc(bc.host)}</span>`)}
+        ${row('Список', { custom: 'ваш', provider: 'адреса провайдера', default: 'по умолчанию' }[bc.src] || bc.src)}
+        ${bcRows}
+        ${row('Отвечают', `${bc.ok} из ${bc.total}`)}
+        <div class="zm-actions">${btn('bootcheck', 'Проверить заново')}</div>
+        <p class="hint">Обычные DNS-серверы, через которые узнаётся адрес самого DoH-сервера. Если молчат все — DoH не сможет стартовать.</p>`
+        : `<p class="hint">Адрес сервера задан IP-адресом (${esc(bc.host || '—')}) — Bootstrap DNS не нужен.</p>`)}
+      </div>
     </div>
+    ${card('Если сервер перестал отвечать', `
+      <div class="zm-cards c2" style="gap:0 14px">
+        <div>${tog('foOn', 'Переключаться на запасной', 'Раз в минуту проверяется основной сервер; перестал отвечать — DNS уходит на запасной из цепочки, вернулся — обратно', fo.fo, 'foSave')}</div>
+        <div>${tog('foDirect', 'Если не отвечает ни один', 'Временно вернуть обычный DNS провайдера, чтобы сеть не осталась без DNS; как только сервер ответит — DoH вернётся', fo.direct, 'foSave')}</div>
+      </div>
+      ${row('Основной', esc(nameOf(fo.pref)))}${row('Сейчас', `${esc(nameOf(fo.active))} <span class="muted">(${modeTxt})</span>`)}
+      <b>Цепочка запасных</b> <span class="muted">(до 3, по порядку)</span>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0">${chainChips || '<span class="muted">пока пусто</span>'}</div>
+      <input type="hidden" id="foChain" value="${esc((fo.chain || []).join(','))}">
+      ${(fo.chain || []).length < 3 ? `<div class="zm-row">${sel('foAdd', addOpts, addOpts.length ? addOpts[0][0] : '')}${btn('chainAdd', 'Добавить в цепочку')}</div>` : ''}
+      ${(fo.events || []).length ? `<hr class="zm-sep"><p class="hint">Журнал автопереключения</p>${(fo.events || []).slice().reverse().map(e => row(when(e.at), esc(e.text))).join('')}` : ''}`)}
     ${s.mode === 'proxy' && s.installed ? card('Статистика прокси', `<div class="kv"><span>Запросов</span><span>${s.stats.queries}</span><span>Из кэша</span><span>${s.stats.cache_hits}</span><span>Ошибок</span><span>${s.stats.errors}${s.stats.last_error ? ` <span class="muted">(${esc(s.stats.last_error)})</span>` : ''}</span><span>IP сервера</span><span class="mono">${esc(s.stats.server_ips || '—')}</span></div>`) : ''}
     ${card('Сетевые адаптеры', ad ? `<div class="scroll"><table class="zm"><tr><th>Адаптер</th><th>DNS сейчас</th><th>Исходно</th></tr>${ad}</table></div>` : '<p class="empty">Нет активных адаптеров</p>')}`;
   },
   act: {
     enable(b) { ZM.call('doh_enable', { on: b.checked }, { ok: b.checked ? 'DoH включён' : 'DoH выключен, DNS адаптеров возвращён' }); },
     prov(b) { ZM.call('doh_set', { provider: b.dataset.id }, { ok: 'Провайдер выбран' }); },
-    async custom() { const u = await ZM.prompt('Свой DoH-сервер', 'Адрес вида https://сервер/dns-query', 'https://'); if (u) ZM.call('doh_set', { provider: 'custom', custom: u }, { ok: 'Готово' }); },
+    ownSel(b) { ZM.call('doh_set', { provider: b.dataset.u }, { ok: 'Провайдер выбран' }); },
+    async ownDel(b) { if (await ZM.confirm('Убрать сервер из «Своих»?', b.dataset.u, 'Убрать', true)) ZM.call('doh_own_set', { action: 'del', url: b.dataset.u }, { ok: 'Убран' }); },
+    async ownAdd() {
+      const u = await ZM.prompt('Свой DoH-сервер', 'Адрес вида https://сервер/dns-query', 'https://');
+      if (!u) return;
+      const n = await ZM.prompt('Название сервера', 'Как показывать в списке — можно пустым', '');
+      const r = await ZM.api('doh_own_set', { action: 'add', url: u, name: n || '' }).catch(e => { ZM.toast(e.message, 'err'); return null; });
+      if (r) ZM.call('doh_set', { provider: u }, { ok: 'Свой сервер добавлен и выбран' });
+    },
     mode(b) { ZM.call('doh_mode', { mode: b.dataset.m }, { ok: 'Режим изменён' }); },
     force(b) { ZM.call('doh_force', { on: b.checked }, { ok: 'Сохранено' }); },
     boot() { ZM.call('doh_bootstrap', { value: val('boot') }, { ok: 'Сохранено' }); },
+    bootcheck() { ZM.call('doh_boot_check', {}, { ok: 'Bootstrap DNS проверен' }); },
+    foSave() { ZM.call('doh_failover_set', { fo: val('foOn'), direct: val('foDirect'), chain: val('foChain') }, { ok: 'Сохранено' }); },
+    chainAdd() {
+      const v = val('foAdd'); if (!v) return;
+      const cur = (val('foChain') || '').split(',').filter(Boolean);
+      if (!cur.includes(v) && cur.length < 3) cur.push(v);
+      document.getElementById('foChain').value = cur.join(',');
+      this.foSave();
+    },
+    chainDel(b) {
+      const cur = (val('foChain') || '').split(',').filter(x => x && x !== b.dataset.u);
+      document.getElementById('foChain').value = cur.join(',');
+      this.foSave();
+    },
     async test(b) {
       const out = document.getElementById('tres'); out.innerHTML = '<span class="spin"></span>';
       try { const r = await ZM.api('doh_test', { name: val('tname') }); out.innerHTML = `<span class="mono">${esc(r.ips.join(', '))}</span> · ${r.ms} мс`; }

@@ -222,7 +222,11 @@ func (p *Proxy) handle(q []byte) []byte {
 }
 
 func (p *Proxy) exchange(wire []byte) ([]byte, error) {
-	req, _ := http.NewRequest("POST", p.URL, bytes.NewReader(wire))
+	return p.exchangeCtx(context.Background(), wire)
+}
+
+func (p *Proxy) exchangeCtx(ctx context.Context, wire []byte) ([]byte, error) {
+	req, _ := http.NewRequestWithContext(ctx, "POST", p.URL, bytes.NewReader(wire))
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := p.client.Do(req)
@@ -355,7 +359,7 @@ func Query(ctx context.Context, dohURL, name string, bootstrap []string) ([]stri
 	m := dnsmessage.Message{Header: dnsmessage.Header{RecursionDesired: true},
 		Questions: []dnsmessage.Question{{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
 	wire, _ := m.Pack()
-	resp, err := p.exchange(wire)
+	resp, err := p.exchangeCtx(ctx, wire)
 	if err != nil {
 		return nil, err
 	}

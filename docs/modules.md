@@ -32,7 +32,7 @@ evade ── ничего из internal (независимый модуль д�
 | `zapret` | winws: установка, `BuildArgs`, стратегии, тестер, `RandomBody`/`ValidateBody`; тела v/Dv/YouTube/gVideo — из скачиваемых списков оригинала (StrV/StrDiscord/StrYoutube/StrGVideo), запечённые пресеты — офлайн-фолбэк; Flowseal — архив `files/Flowseal_str.zip` оригинала, репозиторий Flowseal — запасной источник | текст стратегии в формате роутера (`state\strategy.txt`) | пресеты, генератор, тестер |
 | `zapret2` | winws2 + lua (внутри пакета `zapret`) | то же | — |
 | `evade` | диагностика блокировки, план лечения, модель 26→16→3 | `Evidence`, `Classify`, `Scan`, `Plan`, `Model` | признаки, правила, веса (через `genmodel`) |
-| `doh` | свой DoH-прокси на 127.0.0.1:53, смена/восстановление DNS | `Apply`, `Shutdown`, `Watch` | провайдеры, кеш |
+| `doh` | свой DoH-прокси на 127.0.0.1:53, смена/восстановление DNS; каталог провайдеров оригинала (30, группы и варианты фильтрации), «Свои» (до 12), автопереключение: цепочка до 3 запасных, бэкофф плохих серверов, парковка на обычный DNS, фейлсейф при включении/смене, карточка Bootstrap DNS, детект перекоса часов | `Apply`, `Shutdown`, `Watch`, `SetFailover`, `OwnSet`, `BootCheck` | провайдеры, кеш, состояние failover (KV `doh_fo`) |
 | `hosts` | пресеты hosts, GeoHide, редактор | `Status`, `Toggle`, `SetFile` | блоки, парсинг |
 | `tg` | TG WS Proxy (Go/Rust сборки) | `Install`, `Action`, `Status` | — |
 | `awg` | AmneziaWG/WARP, I1-обфускация | `InstallClient`, `Start/Stop`, `Warp*` | — |

@@ -390,6 +390,23 @@ func register() {
 	reg("doh_mode", func(ctx context.Context, a Args) (any, error) { return nil, doh.SetMode(a.S("mode")) })
 	reg("doh_force", func(ctx context.Context, a Args) (any, error) { return nil, doh.SetForce(a.B("on")) })
 	reg("doh_bootstrap", func(ctx context.Context, a Args) (any, error) { return nil, doh.SetBootstrap(a.S("value")) })
+	reg("doh_failover_set", func(ctx context.Context, a Args) (any, error) {
+		var chain []string
+		if s := a.S("chain"); s != "" {
+			chain = strings.Split(s, ",")
+		}
+		if err := doh.SetFailover(a.B("fo"), a.B("direct"), chain); err != nil {
+			return nil, err
+		}
+		return doh.Status(false).Failover, nil
+	})
+	reg("doh_own_set", func(ctx context.Context, a Args) (any, error) {
+		if err := doh.OwnSet(a.S("action"), a.S("url"), a.S("name")); err != nil {
+			return nil, err
+		}
+		return doh.Status(false).Own, nil
+	})
+	reg("doh_boot_check", func(ctx context.Context, a Args) (any, error) { return doh.BootCheck(true), nil })
 	reg("doh_test", func(ctx context.Context, a Args) (any, error) {
 		ips, d, err := doh.Test(ctx, a.S("provider"), a.S("name"))
 		if err != nil {
