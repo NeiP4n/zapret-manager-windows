@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"sync"
@@ -120,8 +121,10 @@ func register() {
 		case "install", "update":
 			return job("install_zapret", "Установка Zapret", zapret.Install)
 		case "full":
+			_ = app.AutoBackup("перед полной переустановкой Zapret") // П11: автобэкап перед рискованным действием
 			return job("install_zapret", "Полная переустановка Zapret", FullReinstall)
 		case "remove":
+			_ = app.AutoBackup("перед удалением Zapret")
 			return job("remove_zapret", "Удаление Zapret", zapret.Remove)
 		case "start":
 			return nil, zapret.SetEnabled(true)
@@ -272,6 +275,9 @@ func register() {
 	// ---------- strategy test ----------
 	reg("test_status", func(ctx context.Context, a Args) (any, error) { return TestStatus(), nil })
 	reg("test_start", func(ctx context.Context, a Args) (any, error) {
+		if app.S().DirectAll { // тест поднимает временный winws — при «Всё напрямую» нельзя (П11)
+			return nil, app.ErrDirectAll
+		}
 		mode := a.S("mode")
 		var doms []string
 		if mode == "domain" {
@@ -340,6 +346,9 @@ func register() {
 		return TestStatus(), nil
 	})
 	reg("autobest_run", func(ctx context.Context, a Args) (any, error) {
+		if app.S().DirectAll {
+			return nil, app.ErrDirectAll
+		}
 		return job("strategy_test", "Автоподбор стратегии", zapret.AutoBest)
 	})
 	reg("autobest_clear", func(ctx context.Context, a Args) (any, error) { zapret.AutoLastClear(); return nil, nil })
@@ -351,6 +360,7 @@ func register() {
 		case "install", "update":
 			return job("install_zapret2", "Установка Zapret2", zapret.Install2)
 		case "remove":
+			_ = app.AutoBackup("перед удалением Zapret2")
 			return job("remove_zapret2", "Удаление Zapret2", zapret.Remove2)
 		case "start":
 			return nil, zapret.SetEnabled2(true)
@@ -465,6 +475,83 @@ func register() {
 		return M{"output": out}, err
 	})
 	reg("versions", func(ctx context.Context, a Args) (any, error) { return Versions(a.B("refresh")), nil })
+
+	// ---------- платформа (П11): события, «Всё напрямую», бэкап, расписания, «Что нового» ----------
+	reg("events", func(ctx context.Context, a Args) (any, error) {
+		n := a.I("n")
+		if n <= 0 {
+			n = 15
+		}
+		return M{"items": app.Events(n)}, nil
+	})
+	reg("direct_set", func(ctx context.Context, a Args) (any, error) {
+		on := a.B("on")
+		return job("direct_all", "Режим «Всё напрямую»", func(j *app.Job) error { return DirectSet(j, on) })
+	})
+	reg("backup_list", func(ctx context.Context, a Args) (any, error) { return M{"items": app.ListBackups()}, nil })
+	reg("backup_create", func(ctx context.Context, a Args) (any, error) {
+		info, err := app.CreateBackup(a.S("name"), false, "")
+		if err != nil {
+			return nil, err
+		}
+		return info, nil
+	})
+	reg("backup_delete", func(ctx context.Context, a Args) (any, error) { return nil, app.DeleteBackup(a.S("name")) })
+	reg("backup_export", func(ctx context.Context, a Args) (any, error) {
+		data, err := app.ExportBackup(a.S("name"))
+		if err != nil {
+			return nil, err
+		}
+		return M{"filename": a.S("name"), "b64": base64.StdEncoding.EncodeToString(data)}, nil
+	})
+	reg("backup_preview", func(ctx context.Context, a Args) (any, error) {
+		return BackupPreview(a.S("name"), a.S("data"))
+	})
+	reg("backup_restore", func(ctx context.Context, a Args) (any, error) {
+		var bk *app.Backup
+		var err error
+		if id := a.S("id"); id != "" {
+			bk, err = pendingBackup(id)
+			if err == nil {
+				defer dropPending(id)
+			}
+		} else {
+			bk, err = app.ReadStoredBackup(a.S("name"))
+		}
+		if err != nil {
+			return nil, err
+		}
+		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error { return RestoreBackup(j, bk) })
+	})
+	reg("upd_get", func(ctx context.Context, a Args) (any, error) {
+		s := app.S()
+		st := loadUpdState()
+		return M{"check_h": s.UpdCheckH, "night": s.NightUpd, "time": s.NightUpdTime,
+			"last_check": st.LastCheck, "last_night": st.LastNight, "log": UpdLog(30)}, nil
+	})
+	reg("upd_set", func(ctx context.Context, a Args) (any, error) {
+		h := a.I("check_h")
+		switch h {
+		case 0, 6, 12, 24:
+		default:
+			return nil, fmt.Errorf("интервал проверки версий: 0 (только вручную), 6, 12 или 24 часа")
+		}
+		t := a.S("time")
+		if t == "" {
+			t = "04:40"
+		}
+		var hh, mm int
+		if n, _ := fmt.Sscanf(t, "%d:%d", &hh, &mm); n != 2 || hh > 23 || mm > 59 {
+			return nil, fmt.Errorf("неверное время ночного обновления")
+		}
+		t = fmt.Sprintf("%02d:%02d", hh, mm)
+		night := a.B("night")
+		app.Update(func(s *app.Settings) { s.UpdCheckH, s.NightUpd, s.NightUpdTime = h, night, t })
+		return M{"check_h": h, "night": night, "time": t}, nil
+	})
+	reg("upd_log", func(ctx context.Context, a Args) (any, error) { return M{"lines": UpdLog(60)}, nil })
+	reg("whatsnew", func(ctx context.Context, a Args) (any, error) { return WhatsNew(), nil })
+	reg("whatsnew_ack", func(ctx context.Context, a Args) (any, error) { WhatsNewAck(); return nil, nil })
 	reg("self_check", func(ctx context.Context, a Args) (any, error) { return SelfCheck(a.B("force")), nil })
 	reg("self_update", func(ctx context.Context, a Args) (any, error) {
 		return job("self_update", "Обновление Zapret Manager", SelfUpdate)
@@ -572,6 +659,9 @@ func register() {
 		return nil, byetube.Configure(c)
 	})
 	reg("bt_test", func(ctx context.Context, a Args) (any, error) {
+		if app.S().DirectAll {
+			return nil, app.ErrDirectAll
+		}
 		extra := zapret.Lines(a.S("extra"))
 		return job("bytetube_test", "Тест стратегий ByeDPI", func(j *app.Job) error { return byetube.RunTest(j, extra) })
 	})
@@ -724,6 +814,7 @@ type DashInfo struct {
 	Jobs     []app.JobStatus    `json:"jobs"`
 	Theme    string             `json:"theme"`
 	Quic     bool               `json:"quic_blocked"`
+	Direct   bool               `json:"direct"` // «Всё напрямую» (П11)
 }
 
 var (
@@ -747,7 +838,7 @@ func Dashboard() DashInfo {
 	inetMu.Unlock()
 	d := DashInfo{Sys: sysinfo.Get(), Zapret: zapret.GetStatus(), Zapret2: zapret.GetStatus2(), DoH: doh.Status(false),
 		TG: tg.Status(), AWG: awg.Tunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
-		Jobs: app.RunningJobs(), Theme: app.S().Theme, Quic: sysinfo.GetStatus().QuicBlocked}
+		Jobs: app.RunningJobs(), Theme: app.S().Theme, Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll}
 	for _, it := range hosts.Status().Items {
 		if it.Enabled {
 			d.Hosts++

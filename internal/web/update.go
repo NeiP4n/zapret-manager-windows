@@ -67,6 +67,11 @@ func SelfCheck(force bool) SelfInfo {
 
 // SelfUpdate downloads the latest ZapretManager.exe, swaps it in and restarts the service.
 func SelfUpdate(j *app.Job) error {
+	// An auto-backup before a risky action (П11): if the new version
+	// misbehaves, the settings can be rolled back from the copy.
+	if err := app.AutoBackup("перед обновлением Zapret Manager"); err != nil {
+		j.Say("!! Автобэкап не удался (%v) — продолжаем без него", err)
+	}
 	info := SelfCheck(true)
 	if info.Latest == "" {
 		return fmt.Errorf("не удалось узнать последнюю версию — проверьте доступ к GitHub или смените зеркало")
@@ -106,6 +111,7 @@ func SelfUpdate(j *app.Job) error {
 		_ = os.Rename(dst+".old", dst)
 		return fmt.Errorf("не удалось заменить программу: %v", err)
 	}
+	MarkUpdated(app.Version, info.Latest) // «Что нового» after the restart (П11)
 	j.Say("==> Перезапускаем службу — панель переподключится через несколько секунд")
 	restartServiceDetached()
 	return nil

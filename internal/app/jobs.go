@@ -83,6 +83,7 @@ func StartJob(name, label string, fn func(j *Job) error) error {
 	j := &Job{Name: name, Label: label, ctx: ctx, cancel: cancel, running: true, started: time.Now()}
 	jobs[name] = j
 	jobsMu.Unlock()
+	Event("job", label)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -141,6 +142,11 @@ func (j *Job) finish(err error) {
 		j.errText = err.Error()
 	}
 	j.mu.Unlock()
+	if err != nil {
+		Event("job", j.Label+" — ошибка: "+err.Error())
+	} else {
+		Event("job", j.Label+" — готово")
+	}
 	j.cancel()
 }
 

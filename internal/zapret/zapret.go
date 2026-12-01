@@ -190,6 +190,10 @@ func absPathArg(a string) string {
 
 // Restart applies the configuration: (re)start winws if enabled, otherwise stop it.
 func Restart() error {
+	if app.S().DirectAll { // «Всё напрямую» (П11): settings stay, the process doesn't
+		osx.ProcStop(ProcName)
+		return nil
+	}
 	if !Installed() {
 		osx.ProcStop(ProcName)
 		return nil
@@ -215,6 +219,9 @@ func Restart() error {
 }
 
 func SetEnabled(on bool) error {
+	if on && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	if !Installed() {
 		return ErrNotInstalled
 	}

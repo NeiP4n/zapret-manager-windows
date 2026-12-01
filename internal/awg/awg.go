@@ -216,6 +216,9 @@ func SaveConf(name, conf string) error {
 }
 
 func Start(name string) error {
+	if app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	if !nameRx.MatchString(name) || !app.Exists(confPath(name)) {
 		return fmt.Errorf("туннель не найден")
 	}

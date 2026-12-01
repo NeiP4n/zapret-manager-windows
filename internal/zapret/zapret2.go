@@ -186,6 +186,10 @@ func build2Args() ([]string, error) {
 }
 
 func Restart2() error {
+	if app.S().DirectAll { // «Всё напрямую» (П11)
+		osx.ProcStop(Proc2Name)
+		return nil
+	}
 	s := app.S()
 	SyncPorts2() // ports follow the strategy2 profiles, like in Zapret (П4)
 	if !Installed2() || !s.Zapret2Enabled {
@@ -208,6 +212,9 @@ func Restart2() error {
 
 // SetEnabled2 starts/stops Zapret2. Zapret and Zapret2 can't run together unless expert mode.
 func SetEnabled2(on bool) error {
+	if on && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	if !Installed2() {
 		return fmt.Errorf("Zapret2 не установлен")
 	}

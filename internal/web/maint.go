@@ -123,6 +123,60 @@ func Versions(refresh bool) M {
 	return M{"items": verCache, "ts": verAt.Unix()}
 }
 
+// reapplyAll brings every component back to its saved configuration —
+// the boot sequence of core, reused after «Всё напрямую» is switched off
+// and after a backup restore (web cannot call core: core imports web).
+func reapplyAll(j *app.Job) {
+	if err := zapret.Restart(); err != nil {
+		j.Say("!! Zapret: %v", err)
+	}
+	if err := zapret.Restart2(); err != nil {
+		j.Say("!! Zapret2: %v", err)
+	}
+	if err := doh.Apply(); err != nil {
+		j.Say("!! DoH: %v", err)
+	}
+	tg.Boot()
+	byetube.Boot()
+	routing.Boot()
+}
+
+// DirectSet toggles the global «Всё напрямую» mode (router 5.071): every
+// circumvention component stops and DNS returns to normal, but no setting
+// is reset — switching the mode off restores the previous state. AmneziaWG
+// tunnels are stopped too and, like at service start, are NOT restarted
+// automatically (the user starts tunnels by hand).
+func DirectSet(j *app.Job, on bool) error {
+	if on == app.S().DirectAll {
+		j.Say("==> Режим «Всё напрямую» уже %s", map[bool]string{true: "включён", false: "выключен"}[on])
+		return nil
+	}
+	if on {
+		j.Say("==> Включаем «Всё напрямую»: останавливаем все компоненты обхода")
+		app.Update(func(s *app.Settings) { s.DirectAll = true })
+		// The module guards engage with the flag: Restart/Apply now only stop.
+		_ = zapret.Restart()
+		_ = zapret.Restart2()
+		_ = doh.Apply()
+		routing.Stop()
+		byetube.Shutdown() // PAC off; the process is stopped by StopAll below
+		tg.StopAll()
+		for _, t := range awg.Tunnels() {
+			if t.Running {
+				_ = awg.Stop(t.Name)
+			}
+		}
+		osx.StopAll()
+		j.Say("==> Готово: весь трафик идёт напрямую. Настройки компонентов сохранены — выключение режима вернёт всё как было")
+		return nil
+	}
+	j.Say("==> Выключаем «Всё напрямую»: возвращаем компоненты в работу")
+	app.Update(func(s *app.Settings) { s.DirectAll = false })
+	reapplyAll(j)
+	j.Say("==> Готово. Туннели AmneziaWG при необходимости запустите вручную")
+	return nil
+}
+
 // UninstallAll removes everything and restores the system (router: system_uninstall_panel +
 // removal of every component).
 func UninstallAll(j *app.Job) error {

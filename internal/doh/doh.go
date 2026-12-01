@@ -854,7 +854,9 @@ func Apply() error {
 
 // applyConfigLocked is Apply's body for an already loaded config. mu held; the caller saves.
 func applyConfigLocked(c *Config) error {
-	if !c.Enabled {
+	if !c.Enabled || app.S().DirectAll {
+		// «Всё напрямую» (П11): DNS is restored but the DoH config keeps
+		// Enabled as the user set it — Apply brings it back when the mode ends.
 		teardownLocked(c)
 		return nil
 	}
@@ -902,6 +904,9 @@ func Shutdown() {
 // Watch re-applies DNS to adapters that appeared later (new Wi-Fi, docking station…)
 // and, when failover is configured, runs the failover watch (see failover.go).
 func Watch() {
+	if app.S().DirectAll {
+		return
+	}
 	c := load()
 	if !c.Enabled || c.Mode != "proxy" {
 		return
@@ -922,6 +927,9 @@ func reapplyAdapters() {
 }
 
 func Enable(on bool) error {
+	if on && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()

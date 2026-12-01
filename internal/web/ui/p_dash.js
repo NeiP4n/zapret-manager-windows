@@ -4,6 +4,8 @@ ZM.page('dash', {
   title: 'Дашборд',
   async render() {
     const d = ZM.dash || await ZM.api('status');
+    ZM.eventsCache = (await ZM.api('events', { n: 12 }).catch(() => ({ items: [] }))).items || [];
+    whatsNewCheck();
     return this.html(d);
   },
   live(d) { if (!document.querySelector('.zm-modal:not([hidden])')) document.getElementById('page').innerHTML = this.html(d); },
@@ -48,6 +50,9 @@ ZM.page('dash', {
     ].join('');
 
     return `${selfBanner()}${warn}${styleMeter(d)}
+    ${card('Всё напрямую', `
+      ${tog('dall', 'Весь трафик — напрямую', 'Останавливает Zapret, Zapret2, маршрутизацию, прокси и туннели и возвращает обычный DNS. Настройки не сбрасываются: выключение режима вернёт всё как было (туннели AmneziaWG запустите вручную)', d.direct, 'direct')}
+      ${d.direct ? notice('warn', 'Режим включён: обход блокировок полностью выключен, интернет работает как без Zapret Manager.') : ''}`)}
     <div class="zm-cards c2">
       ${card('Zapret', zr, stBadge(z.installed, z.running))}
       ${card('Компьютер', `
@@ -60,9 +65,11 @@ ZM.page('dash', {
         <div class="zm-row" style="display:block"><span class="lbl">Память ${bytes(s.mem_used)} из ${bytes(s.mem_total)}</span><div class="bar ${lvl(mem)}"><i style="width:${mem}%"></i></div></div>`)}
     </div>
     ${card('Компоненты', `<div class="tiles">${tiles}</div>`)}
+    ${card('События', eventsHtml())}
     ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}`;
   },
   act: {
+    direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»' }); },
     async zstart() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'start' }, { ok: 'Zapret запущен' }); },
     zstop() { ZM.call('zapret_action', { action: 'stop' }, { ok: 'Zapret остановлен' }); },
     zrestart() { ZM.call('zapret_action', { action: 'restart' }, { ok: 'Zapret перезапущен' }); },
@@ -83,6 +90,29 @@ ZM.page('dash', {
     },
   },
 });
+
+// Events card (П11): the last actions of the panel from the events journal.
+function eventsHtml() {
+  const ev = ZM.eventsCache || [];
+  if (!ev.length) return '<p class="hint">Пока пусто. Здесь будут последние действия панели: установки, обновления, запуски и остановки компонентов.</p>';
+  return ev.map(e => `<div class="zm-row"><span class="lbl">${when(e.ts)}</span><span>${esc(e.text)}</span></div>`).join('');
+}
+
+// «Что нового» (П11): once after a self-update, show the release notes.
+function whatsNewCheck() {
+  if (ZM.wnChecked) return;
+  ZM.wnChecked = true;
+  ZM.api('whatsnew').then(w => {
+    if (!w || !w.show) return;
+    const d = ZM.modal(`<h3>Что нового — Zapret Manager ${esc(w.to)}</h3>
+      <p class="muted">Обновлено с версии ${esc(w.from || '—')}.</p>
+      ${w.notes ? `<pre class="log" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(w.notes)}</pre>` : `<p>Заметки о выпуске подгрузить не удалось — <a href="${esc(w.url)}" target="_blank">открыть страницу релиза на GitHub</a>.</p>`}
+      <div class="zm-actions"><button class="btn pri" data-x="ok">Понятно</button></div>`);
+    d.addEventListener('click', e => {
+      if (e.target.dataset.x === 'ok') { ZM.api('whatsnew_ack').catch(() => {}); ZM.closeModal(); }
+    });
+  }).catch(() => {});
+}
 
 function versTable(items) {
   return `<div class="scroll"><table class="zm"><tr><th>Компонент</th><th>Установлен</th><th>Последний</th><th></th></tr>${items.map(i =>

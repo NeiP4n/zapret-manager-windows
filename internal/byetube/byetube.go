@@ -149,6 +149,11 @@ function FindProxyForURL(url, host) {
 }
 
 func start(c Config) error {
+	if app.S().DirectAll { // «Всё напрямую» (П11): config keeps Enabled, nothing runs
+		osx.ProcStop(procName)
+		setPAC(&c, false)
+		return nil
+	}
 	if !c.Enabled || !Installed() {
 		osx.ProcStop(procName)
 		setPAC(&c, false)
@@ -278,6 +283,9 @@ func Remove(j *app.Job) error {
 }
 
 func SetEnabled(on bool) error {
+	if on && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()

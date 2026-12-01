@@ -52,6 +52,12 @@ func boot() {
 		}
 	}()
 	zapret.RecoverTest()
+	if app.S().DirectAll {
+		// «Всё напрямую» (П11) переживает перезапуск службы: компоненты
+		// остаются выключенными, пока пользователь не выключит режим.
+		app.Logf("«Всё напрямую»: компоненты не запускаются")
+		return
+	}
 	if err := zapret.Restart(); err != nil {
 		app.Logf("zapret: %v", err)
 	}
@@ -93,6 +99,8 @@ func scheduler(ctx context.Context) {
 			lastMinute = minute
 			safe("tg", tg.Tick)
 			safe("routing", func() { routing.Tick(ctx, now) })
+			// version check schedule + nightly auto-update (П11)
+			safe("upd", func() { web.SchedTick(now) })
 			// daily hosts list refresh (hosts_auto_tick): ~04:MM, minute fixed at enable time
 			if hosts.Due(now) {
 				go safe("hosts", func() { hosts.AutoTick(ctx) })
@@ -113,7 +121,7 @@ func scheduler(ctx context.Context) {
 				}
 			}
 			// nightly auto-best (test_auto_tick)
-			if s.AutobestTime != "" && minute == s.AutobestTime && zapret.Installed() && s.ZapretEnabled {
+			if s.AutobestTime != "" && minute == s.AutobestTime && zapret.Installed() && s.ZapretEnabled && !s.DirectAll {
 				if _, busy := app.BusyJob(); !busy {
 					_ = app.StartJob("strategy_test", "Автоподбор стратегии", zapret.AutoBest)
 				}

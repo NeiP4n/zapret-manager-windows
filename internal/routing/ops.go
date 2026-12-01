@@ -662,6 +662,9 @@ func Tick(ctx context.Context, now time.Time) {
 
 // SetEngine turns the whole engine on/off without losing settings.
 func SetEngine(on bool) error {
+	if on && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
 	if !on {
 		Stop()
 		return nil

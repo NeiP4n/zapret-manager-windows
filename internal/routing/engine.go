@@ -691,6 +691,10 @@ func (c Config) mode() string {
 
 // Restart regenerates the config and (re)starts mihomo, or stops it when nothing is enabled.
 func Restart() error {
+	if app.S().DirectAll { // «Всё напрямую» (П11)
+		osx.ProcStop(procName)
+		return nil
+	}
 	mu.Lock()
 	c := Load()
 	mu.Unlock()

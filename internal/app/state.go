@@ -2,9 +2,15 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"sync"
 )
+
+// ErrDirectAll is returned by component start paths while the global
+// «Всё напрямую» mode is on (router 5.071): settings stay untouched,
+// nothing circumvents anything until the mode is switched off.
+var ErrDirectAll = fmt.Errorf("включён режим «Всё напрямую» — выключите его на дашборде, чтобы запускать компоненты")
 
 // Settings is the manager's persistent configuration (the router keeps the same knobs in UCI
 // /etc/config/zapret and flag files under /opt/zapret-manager-luci).
@@ -13,8 +19,8 @@ type Settings struct {
 	ZapretEnabled bool   `json:"zapret_enabled"`
 	PortsTCP      string `json:"ports_tcp"`
 	PortsUDP      string `json:"ports_udp"`
-	PortsManual   bool   `json:"ports_manual"`   // ports set by hand: no strategy sync (router: zapret.ports.manual flag file)
-	PortsOwnTCP   string `json:"ports_own_tcp"`  // user's own ports, kept across strategies (router: zapret.ports.own)
+	PortsManual   bool   `json:"ports_manual"`  // ports set by hand: no strategy sync (router: zapret.ports.manual flag file)
+	PortsOwnTCP   string `json:"ports_own_tcp"` // user's own ports, kept across strategies (router: zapret.ports.own)
 	PortsOwnUDP   string `json:"ports_own_udp"`
 	PortsOwnSet   bool   `json:"ports_own_set"` // own ports captured at least once (router: zapret.ports.own exists)
 	DisableIPv6   bool   `json:"disable_ipv6"`
@@ -39,6 +45,12 @@ type Settings struct {
 	AutobestTime string `json:"autobest_time"` // HH:MM or ""
 	AutobestMode string `json:"autobest_mode"` // v|flowseal|v_flowseal
 
+	// Platform (П11)
+	DirectAll    bool   `json:"direct_all"`     // global «Всё напрямую» kill-switch (router 5.071)
+	UpdCheckH    int    `json:"upd_check_h"`    // version check interval in hours: 0 = only on panel open, else 6|12|24 (router 4.68)
+	NightUpd     bool   `json:"night_upd"`      // nightly auto-update of panel + components with a journal (router 4.61)
+	NightUpdTime string `json:"night_upd_time"` // HH:MM
+
 	// UI
 	Theme  string `json:"theme"`
 	Mirror string `json:"mirror"` // GitHub proxy prefix ("" = direct)
@@ -54,6 +66,7 @@ func defaultSettings() Settings {
 		AutobestMode: "v_flowseal",
 		Theme:        "auto",
 		Port:         DefaultPort,
+		NightUpdTime: "04:40",
 	}
 }
 
@@ -81,6 +94,14 @@ func Update(fn func(s *Settings)) Settings {
 	b, _ := json.MarshalIndent(cur, "", "  ")
 	_ = WriteFileAtomic(settingsPath(), b)
 	return *cur
+}
+
+// ReloadSettings drops the cached settings so the next S()/Update re-reads
+// settings.json from disk (a backup restore replaces the file wholesale).
+func ReloadSettings() {
+	setMu.Lock()
+	defer setMu.Unlock()
+	cur = nil
 }
 
 func loadLocked() {

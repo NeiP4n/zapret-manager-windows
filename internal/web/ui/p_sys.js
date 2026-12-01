@@ -26,11 +26,55 @@ ZM.page('system', {
     ${card('Zapret Manager', `<div class="zm-row">Версия <b>${esc(i.version)}</b>${ZM.self ? (ZM.self.newer ? ' ' + badge('warn', 'доступна ' + ZM.self.latest) : ZM.self.latest ? ' ' + badge('ok', 'последняя') : '') : ''}</div>
       <div class="zm-actions">${ZM.self && ZM.self.newer ? `<button class="btn pri" data-selfupd="1">Обновить до ${esc(ZM.self.latest)}</button>` : ''}${btn('selfchk', 'Проверить обновления')}</div>`)}
     ${card('Версии компонентов', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Нажмите «Проверить», чтобы сравнить с последними релизами.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}
+    ${card('Резервная копия настроек', `<div id="bkp">${await backupsHtml()}</div>
+      <div class="zm-actions">${btn('bkcreate', 'Создать копию', 'pri')}${btn('bkup', 'Загрузить копию (.zmb)')}<input type="file" id="bkfile" accept=".zmb,.zip" hidden></div>
+      <p class="hint">Копия — файл .zmb: настройки, стратегии и конфиги туннелей AmneziaWG. Перед рискованными действиями (восстановление, обновление программы, удаление Zapret) панель делает автобэкап сама; автоматических копий хранится 5. Перед восстановлением видны различия с текущими настройками.</p>`)}
+    ${await updCardHtml()}
     ${card('Журналы', `<div class="grid-btns">${[['manager', 'Zapret Manager'], ['winws', 'winws'], ['winws2', 'winws2'], ['mihomo', 'Mihomo'], ['byedpi', 'ByeDPI'], ['tg-go', 'TG (Go)'], ['tg-rs', 'TG (Rust)']].map(([n, t]) => btn('log', t, '', { n })).join('')}</div>`)}
     ${card('Удаление', `<p>Удалит Zapret Manager и все компоненты, вернёт DNS адаптеров, hosts-блоки останутся, правила брандмауэра и системный прокси будут убраны.</p>
       <div class="zm-actions">${btn('uninstall', 'Удалить Zapret Manager полностью', 'dng')}</div>`)}`;
   },
   act: {
+    async bkcreate() {
+      const name = await ZM.prompt('Новая резервная копия', 'Имя копии (можно оставить пустым)', '');
+      if (name === null) return;
+      if (await ZM.call('backup_create', { name }, { ok: 'Копия создана', reload: false }))
+        document.getElementById('bkp').innerHTML = await backupsHtml();
+    },
+    bkup() {
+      const i = document.getElementById('bkfile');
+      i.onchange = () => {
+        const f = i.files[0]; if (!f) return;
+        if (f.size > 8 * 1024 * 1024) return ZM.toast('Файл больше 8 МБ — это не копия настроек', 'err');
+        const rd = new FileReader();
+        rd.onload = async () => {
+          const r = await ZM.api('backup_preview', { data: rd.result }).catch(e => { ZM.toast(e.message, 'err'); return null; });
+          if (r) backupPreviewModal(r);
+        };
+        rd.readAsDataURL(f);
+      };
+      i.click();
+    },
+    async bkdown(b) {
+      const r = await ZM.api('backup_export', { name: b.dataset.f }).catch(e => { ZM.toast(e.message, 'err'); return null; });
+      if (!r) return;
+      const bin = atob(r.b64); const arr = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([arr], { type: 'application/octet-stream' }));
+      a.download = r.filename; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    },
+    async bkprev(b) {
+      const r = await ZM.api('backup_preview', { name: b.dataset.f }).catch(e => { ZM.toast(e.message, 'err'); return null; });
+      if (r) { r._file = b.dataset.f; backupPreviewModal(r); }
+    },
+    async bkdel(b) {
+      if (!await ZM.confirm('Удалить копию?', 'Файл копии будет удалён безвозвратно.', 'Удалить', true)) return;
+      if (await ZM.call('backup_delete', { name: b.dataset.f }, { ok: 'Копия удалена', reload: false }))
+        document.getElementById('bkp').innerHTML = await backupsHtml();
+    },
+    updsave() { ZM.call('upd_set', { check_h: +val('updchk'), night: val('updngt'), time: val('updtime') }, { ok: 'Расписание сохранено' }); },
     async cdn() { const r = await ZM.call('skin_steam_cdn', {}, { reload: false }); if (r) { ZM.toast(`Скачано артов: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
     async steam() { const r = await ZM.call('skin_steam_import', {}, { reload: false }); if (r) { ZM.toast(`Артов взято из Steam: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
     pick(b) { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => {
@@ -61,6 +105,47 @@ ZM.page('system', {
     },
   },
 });
+
+// ---------- резервная копия и расписание обновлений (П11) ----------
+async function backupsHtml() {
+  const r = await ZM.api('backup_list').catch(() => ({ items: [] }));
+  const items = r.items || [];
+  if (!items.length) return '<p class="hint">Копий пока нет — создайте первую кнопкой ниже.</p>';
+  return `<div class="scroll"><table class="zm"><tr><th>Копия</th><th>Создана</th><th>Размер</th><th></th></tr>${items.map(b => `
+    <tr><td>${esc(b.name)}${b.auto ? ' ' + badge('warn', 'авто') : ''}<br><span class="muted">${b.files} файлов · Zapret Manager ${esc(b.app || '—')}</span></td>
+    <td>${when(b.created)}</td><td>${bytes(b.size)}</td>
+    <td style="white-space:nowrap">${btn('bkdown', 'Скачать', 'sm', { f: b.file })} ${btn('bkprev', 'Различия и восстановление', 'sm', { f: b.file })} ${btn('bkdel', '✕', 'sm dng', { f: b.file })}</td></tr>`).join('')}</table></div>`;
+}
+
+// backupPreviewModal shows the diff of a copy against the current settings
+// and offers the restore (an auto-backup of the current state is made first).
+function backupPreviewModal(r) {
+  const names = { new: ['ok', 'новый'], changed: ['warn', 'изменится'], same: ['', 'совпадает'], removed: ['bad', 'удалится'] };
+  const rows = (r.diff || []).map(x => `<tr><td class="mono">${esc(x.path)}</td><td>${names[x.status] ? badge(names[x.status][0], names[x.status][1]) : esc(x.status)}</td><td>${x.status === 'new' ? '—' : bytes(x.cur_size)}</td><td>${x.status === 'removed' ? '—' : bytes(x.new_size)}</td></tr>`).join('');
+  const d = ZM.modal(`<h3>Резервная копия: ${esc(r.info.name)}</h3>
+    <p class="muted">Создана ${when(r.info.created)} · Zapret Manager ${esc(r.info.app || '—')} · файлов: ${r.info.files}</p>
+    <p class="muted">Что произойдёт при восстановлении (перед ним панель сделает автобэкап текущего состояния):</p>
+    <div class="scroll" style="max-height:300px;overflow:auto"><table class="zm"><tr><th>Файл</th><th></th><th>Сейчас</th><th>Станет</th></tr>${rows}</table></div>
+    <div class="zm-actions"><button class="btn" data-x="no">Закрыть</button><button class="btn pri" data-x="yes">Восстановить</button></div>`);
+  d.addEventListener('click', async e => {
+    const x = e.target.dataset.x; if (!x) return;
+    ZM.closeModal();
+    if (x !== 'yes') return;
+    if (!await ZM.confirm('Восстановить настройки?', 'Текущие настройки будут заменены копией, компоненты переприменятся. Автобэкап текущего состояния делается автоматически.', 'Восстановить')) return;
+    await ZM.call('backup_restore', r.id ? { id: r.id } : { name: r._file }, { title: 'Восстановление настроек' });
+  });
+}
+
+async function updCardHtml() {
+  const u = await ZM.api('upd_get').catch(() => null);
+  if (!u) return '';
+  return card('Обновления по расписанию', `
+    ${field('Проверка версий', sel('updchk', [[0, 'Только при открытии панели'], [6, 'Каждые 6 часов'], [12, 'Каждые 12 часов'], [24, 'Раз в сутки']], u.check_h))}
+    ${tog('updngt', 'Ночные автообновления', 'В заданное время панель обновит компоненты и себя, если вышли новые версии. Каждый шаг пишется в журнал ниже и в события на дашборде; перед обновлением делается автобэкап настроек', u.night, 'updntog')}
+    ${field('Время ночного обновления', `<input type="text" id="updtime" value="${esc(u.time || '04:40')}" style="width:90px" placeholder="04:40">`)}
+    <div class="zm-actions">${btn('updsave', 'Сохранить', 'pri')}<span class="muted">${u.last_check ? 'Последняя проверка по расписанию: ' + when(u.last_check) : 'Проверок по расписанию ещё не было'}</span></div>
+    <pre class="log" style="max-height:180px;overflow:auto">${(u.log || []).map(esc).join('\n') || 'Журнал обновлений пуст'}</pre>`);
+}
 
 const ART_NAMES = { bg: 'Фон', portrait: 'Портрет (боковая панель)', logo: 'Логотип', header: 'Шапка', rank_d: 'Ранг D', rank_c: 'Ранг C', rank_b: 'Ранг B', rank_a: 'Ранг A',
   rank_s: 'Ранг S', rank_ss: 'Ранг SS', rank_sss: 'Ранг SSS', rank_ultrakill: 'Ранг ULTRAKILL' };

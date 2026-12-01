@@ -173,6 +173,7 @@ func Handler() http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
 			return
 		}
+		noteEvent(name, args, res) // events journal for the dashboard card (П11)
 		if res == nil {
 			res = map[string]bool{"ok": true}
 		}

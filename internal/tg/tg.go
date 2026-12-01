@@ -513,6 +513,9 @@ func Action(id, action string) error {
 	defer save(s)
 	switch action {
 	case "start", "restart":
+		if app.S().DirectAll {
+			return app.ErrDirectAll
+		}
 		c.Enabled = true
 	case "stop":
 		c.Enabled = false
@@ -786,6 +789,9 @@ func CheckExt(ctx context.Context, id, host string) (ExtCheck, error) {
 
 // Boot starts enabled proxies when the service starts.
 func Boot() {
+	if app.S().DirectAll { // «Всё напрямую» (П11)
+		return
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	s := load()
@@ -800,6 +806,9 @@ func Boot() {
 
 // Tick restarts proxies on their own interval (router: tg_auto_tick).
 func Tick() {
+	if app.S().DirectAll { // «Всё напрямую» (П11)
+		return
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	s := load()
