@@ -1,12 +1,12 @@
 'use strict';
-// ULTRAKILL skin engine (pastel edition): style meter, bonus pops, soft vignette, HUD and user art slots.
-// The game's rank palette, softened to pastels; no gore, no screen shake — comfort first.
-// Game art comes only from the user's own Steam cache / uploads.
+// ULTRAKILL skin engine (menu edition): style meter, bonus pops, red damage vignette, HUD and user art slots.
+// Canon rank palette sampled from the game (blood red #ff0000, ULTRAKILL gold); no screen shake, no screen gore.
+// The backdrop scene is drawn in CSS; user art (own screenshots) drops into the same slots.
 
 const UK = {
   on: false, points: 0, rankIdx: -1, art: {}, last: 0, combo: 0,
-  RANKS: [['D', 'Destructive', '#8fc7ff'], ['C', 'Chaotic', '#a5e8b0'], ['B', 'Brutal', '#ffe08a'], ['A', 'Anarchic', '#ffb37e'],
-    ['S', 'Supreme', '#ff9d9d'], ['SS', 'SSadistic', '#ff9d9d'], ['SSS', 'SSShitstorm', '#ff9d9d'], ['ULTRAKILL', '', '#ffe27a']],
+  RANKS: [['D', 'Destructive', '#2b9fff'], ['C', 'Chaotic', '#2fe05a'], ['B', 'Brutal', '#ffe600'], ['A', 'Anarchic', '#ff8a00'],
+    ['S', 'Supreme', '#ff0000'], ['SS', 'SSadistic', '#ff0000'], ['SSS', 'SSShitstorm', '#ff0000'], ['ULTRAKILL', '', '#ffc800']],
   BONUS: ['+PARRY', '+RICOSHOT', '+DISRESPECT', '+LIMB HIT', '+FRIED', '+INSTAKILL', '+CHARGEBACK', '+SPLATTERED', '+BIG KILL', '+STYLE'],
   STEP: 120,
 
@@ -72,7 +72,8 @@ const UK = {
       this.art = r.have || {};
     } catch (e) { this.art = {}; }
     const root = document.documentElement.style, v = Date.now();
-    root.setProperty('--uk-bg', this.art.bg ? `url("/skin/ultrakill/bg?v=${v}")` : 'none');
+    // no user art: drop the inline value so the CSS-drawn hell scene (the --uk-bg default) shows through
+    if (this.art.bg) root.setProperty('--uk-bg', `url("/skin/ultrakill/bg?v=${v}")`); else root.removeProperty('--uk-bg');
     root.setProperty('--uk-portrait', this.art.portrait ? `url("/skin/ultrakill/portrait?v=${v}")` : 'none');
     root.setProperty('--uk-logo', this.art.logo ? `url("/skin/ultrakill/logo?v=${v}")` : 'none');
     document.documentElement.classList.toggle('uk-has-bg', !!this.art.bg);
@@ -81,21 +82,21 @@ const UK = {
   },
 
   hit(x, y, power) {
-    // pastel edition: a click earns style points only — no blood, no shake
+    // a click earns style points only — no blood, no shake
     this.style(18 * power);
   },
   drawGore() {
-    // pastel edition: the screen stays clean — no ambient gore
+    // the backdrop scene lives in CSS (style.css, --uk-bg); no ambient screen gore
   },
   shake(px) {
-    // pastel edition: screen shake removed for comfort; kept as a no-op for callers
+    // screen shake stays removed; kept as a no-op for callers
   },
   damage() {
-    // soft rose vignette (see #ukFlash in style.css) instead of the damage flash
+    // red damage vignette (see #ukFlash in style.css), as in the game
     const f = document.getElementById('ukFlash');
     f.classList.remove('hit'); void f.offsetWidth; f.classList.add('hit');
     this.points = Math.max(0, this.points - 240);
-    this.pop('-HURT', '#ff9d9d');
+    this.pop('-HURT', '#ff0000');
   },
 
   // ---------- style ----------
@@ -115,13 +116,13 @@ const UK = {
   style(pts, label) {
     this.points = Math.min(this.STEP * 8 - 1, this.points + pts);
     this.last = Date.now();
-    if (label) this.pop(label);
+    if (label) this.pop(label, null, pts);
   },
-  pop(text, color) {
+  pop(text, color, pts) {
     const box = document.getElementById('ukPops');
     if (!box) return;
     const p = document.createElement('div');
-    p.className = 'uk-pop'; p.textContent = text; if (color) p.style.color = color;
+    p.className = 'uk-pop'; p.textContent = pts ? `${text} +${pts}` : text; if (color) p.style.color = color;
     box.prepend(p);
     while (box.children.length > 6) box.lastChild.remove();
     setTimeout(() => p.remove(), 2600);
@@ -147,7 +148,9 @@ const UK = {
       r.classList.remove('bump'); void r.offsetWidth; r.classList.add('bump');
     }
     bar.style.width = (idx === this.RANKS.length - 1 ? 100 : pct) + '%';
-    document.getElementById('ukHud').classList.toggle('idle', Date.now() - this.last > 6000);
+    const hud = document.getElementById('ukHud');
+    hud.classList.toggle('idle', Date.now() - this.last > 6000);
+    hud.classList.toggle('uk-max', idx === this.RANKS.length - 1);
     // HP: internet + zapret + no conflicts
     const d = ZM.dash;
     if (d) {
