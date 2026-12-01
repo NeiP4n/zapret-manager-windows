@@ -31,17 +31,103 @@ func body2Path() string  { return app.P("state", "strategy2.txt") }
 func Opt2Get() string    { return app.ReadText(body2Path()) }
 func ports2Path() string { return app.P("state", "zapret2_ports.json") }
 
+// Ports2 mirrors the Zapret ports model (П4): the effective ports follow
+// the strategy2 profiles unless the user switches to manual mode; the user's
+// own ports are captured once and kept across strategies.
 type Ports2 struct {
-	TCP string `json:"tcp"`
-	UDP string `json:"udp"`
+	TCP    string `json:"tcp"`
+	UDP    string `json:"udp"`
+	Manual bool   `json:"manual"`
+	OwnTCP string `json:"own_tcp"`
+	OwnUDP string `json:"own_udp"`
+	OwnSet bool   `json:"own_set"`
 }
 
 var ports2KV = app.NewKV("zapret2_ports")
 
-func GetPorts2() Ports2 {
+func loadPorts2() Ports2 {
 	p := Ports2{TCP: "80,443", UDP: "443"}
 	ports2KV.Load(&p)
 	return p
+}
+
+func GetPorts2() Ports2 { return loadPorts2() }
+
+func ownPorts2(p Ports2, stTCP, stUDP string) (string, string) {
+	if p.OwnSet && !p.Manual {
+		return normPorts(p.OwnTCP), normPorts(p.OwnUDP)
+	}
+	return diffPorts(p.TCP, stTCP), diffPorts(p.UDP, stUDP)
+}
+
+// SyncPorts2 reconciles the effective Zapret2 ports with the strategy2
+// profiles (the П4 sync, second contour). Reports whether they changed.
+func SyncPorts2() bool {
+	p := loadPorts2()
+	if p.Manual {
+		return false
+	}
+	body := Lines(Opt2Get())
+	if len(body) == 0 {
+		return false
+	}
+	stTCP, stUDP, wildT, wildU := scanBodyPorts(body)
+	ownTCP, ownUDP := ownPorts2(p, stTCP, stUDP)
+	np := p
+	changed := false
+	if !np.OwnSet {
+		np.OwnTCP, np.OwnUDP, np.OwnSet = ownTCP, ownUDP, true
+	}
+	if !wildT {
+		if tgt := unionPorts(stTCP, ownTCP); tgt != "" && tgt != normPorts(np.TCP) {
+			np.TCP, changed = tgt, true
+		}
+	}
+	if !wildU {
+		if tgt := unionPorts(stUDP, ownUDP); tgt != "" && tgt != normPorts(np.UDP) {
+			np.UDP, changed = tgt, true
+		}
+	}
+	if changed || !p.OwnSet {
+		_ = ports2KV.Save(&np)
+	}
+	return changed
+}
+
+// Ports2Info is the panel view of the Zapret2 ports (same shape as PortsInfo).
+func Ports2Info() PortsInfo {
+	p := loadPorts2()
+	body := Lines(Opt2Get())
+	stTCP, stUDP, wildT, wildU := scanBodyPorts(body)
+	ownTCP, ownUDP := ownPorts2(p, stTCP, stUDP)
+	pi := PortsInfo{
+		Installed: Installed2(),
+		Sync:      !p.Manual,
+		Opt:       len(body) > 0,
+		TCP:       p.TCP, UDP: p.UDP,
+		STCP: stTCP, SUDP: stUDP,
+		OwnTCP: ownTCP, OwnUDP: ownUDP,
+		WildTCP: wildT, WildUDP: wildU,
+		DefTCP: defPortsTCP, DefUDP: defPortsUDP,
+	}
+	if !wildT {
+		pi.MissTCP = diffPorts(stTCP, p.TCP)
+		pi.ExtraTCP = diffPorts(p.TCP, stTCP)
+		pi.TTCP = unionPorts(stTCP, ownTCP)
+	}
+	if !wildU {
+		pi.MissUDP = diffPorts(stUDP, p.UDP)
+		pi.ExtraUDP = diffPorts(p.UDP, stUDP)
+		pi.TUDP = unionPorts(stUDP, ownUDP)
+	}
+	if pi.TTCP == "" {
+		pi.TTCP = normPorts(p.TCP)
+	}
+	if pi.TUDP == "" {
+		pi.TUDP = normPorts(p.UDP)
+	}
+	pi.Pending = pi.Sync && (pi.TTCP != normPorts(p.TCP) || pi.TUDP != normPorts(p.UDP))
+	return pi
 }
 
 type Status2 struct {
@@ -79,6 +165,7 @@ func build2Args() ([]string, error) {
 	for _, f := range []string{"zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"} {
 		args = append(args, "--lua-init=@"+filepath.Join(lua, f))
 	}
+	args = append(args, blobArgs()...)
 	n := 0
 	for _, l := range Lines(Opt2Get()) {
 		t := strings.TrimSpace(l)
@@ -100,6 +187,7 @@ func build2Args() ([]string, error) {
 
 func Restart2() error {
 	s := app.S()
+	SyncPorts2() // ports follow the strategy2 profiles, like in Zapret (П4)
 	if !Installed2() || !s.Zapret2Enabled {
 		osx.ProcStop(Proc2Name)
 		return nil
@@ -135,17 +223,64 @@ func SetOpt2(content string) error {
 	if !strings.Contains(content, "--") {
 		return fmt.Errorf("в стратегии нет ни одного параметра --…")
 	}
+	backup2Body()
 	if err := app.WriteText(body2Path(), strings.TrimSpace(content)+"\n"); err != nil {
 		return err
 	}
 	return Restart2()
 }
 
-func SetPorts2(tcp, udp string) error {
-	if err := ports2KV.Save(&Ports2{TCP: strings.TrimSpace(tcp), UDP: strings.TrimSpace(udp)}); err != nil {
-		return err
+// SetPorts2 applies a Zapret2 ports edit (the П4 editor, second contour):
+// in sync mode tcp/udp are the user's own ports and the effective ones are
+// re-derived from the strategy; in manual mode they are the effective ports.
+// A failed start restores the previous ports.
+func SetPorts2(mode, tcp, udp string) (PortsInfo, error) {
+	if !Installed2() {
+		return PortsInfo{}, fmt.Errorf("Zapret2 не установлен")
 	}
-	return Restart2()
+	if mode != "sync" && mode != "manual" {
+		return PortsInfo{}, fmt.Errorf("неизвестный режим")
+	}
+	ctcp, err := cleanPorts(tcp)
+	if err != nil {
+		return PortsInfo{}, fmt.Errorf("TCP: %w", err)
+	}
+	cudp, err := cleanPorts(udp)
+	if err != nil {
+		return PortsInfo{}, fmt.Errorf("UDP: %w", err)
+	}
+	if len(Lines(Opt2Get())) == 0 {
+		return PortsInfo{}, fmt.Errorf("стратегия Zapret2 пуста")
+	}
+	old := loadPorts2()
+	np := old
+	changed := false
+	if mode == "sync" {
+		np.OwnTCP, np.OwnUDP, np.OwnSet = normPorts(ctcp), normPorts(cudp), true
+		np.Manual = false
+		if err := ports2KV.Save(&np); err != nil {
+			return PortsInfo{}, err
+		}
+		changed = SyncPorts2()
+	} else {
+		if ctcp == "" && cudp == "" {
+			return PortsInfo{}, fmt.Errorf("укажите хотя бы один порт TCP или UDP")
+		}
+		changed = normPorts(ctcp) != normPorts(old.TCP) || normPorts(cudp) != normPorts(old.UDP)
+		np.Manual = true
+		np.TCP, np.UDP = ctcp, cudp
+		if err := ports2KV.Save(&np); err != nil {
+			return PortsInfo{}, err
+		}
+	}
+	if changed {
+		if err := Restart2(); err != nil {
+			_ = ports2KV.Save(&old)
+			_ = Restart2()
+			return PortsInfo{}, fmt.Errorf("Zapret2 не запустился с этими портами — прежние порты возвращены")
+		}
+	}
+	return Ports2Info(), nil
 }
 
 func Install2(j *app.Job) error {
@@ -199,6 +334,7 @@ func Install2(j *app.Job) error {
 		_ = app.WriteText(body2Path(), strings.Join(default2Opt, "\n")+"\n")
 	}
 	app.Update(func(s *app.Settings) { s.Zapret2Version = strings.TrimPrefix(tag, "v"); s.Zapret2Enabled = true })
+	checkBlobs2(ctx, j.Say) // the router runs the same blob check at install
 	j.Say("==> Запускаем winws2")
 	if err := Restart2(); err != nil {
 		return err
@@ -211,7 +347,7 @@ func Remove2(j *app.Job) error {
 	j.Say("==> Останавливаем Zapret2")
 	osx.ProcStop(Proc2Name)
 	osx.UnloadWinDivert()
-	app.Remove(app.BinZapret2, body2Path(), ports2Path())
+	app.Remove(app.BinZapret2, body2Path(), body2BakPath(), ports2Path())
 	_ = os.MkdirAll(app.BinZapret2, 0o755)
 	app.Update(func(s *app.Settings) { s.Zapret2Enabled, s.Zapret2Version = false, "" })
 	j.Say("==> Готово, Zapret2 удалён")

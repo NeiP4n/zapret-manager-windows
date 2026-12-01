@@ -261,7 +261,7 @@ func scanBodyPorts(body []string) (tcp, udp string, wildTCP, wildUDP bool) {
 			case x == "--filter-udp":
 				hu = true
 				pend = 'u'
-			case strings.HasPrefix(x, "--dpi-desync"):
+			case strings.HasPrefix(x, "--dpi-desync"), strings.HasPrefix(x, "--lua-desync"):
 				des = true
 			}
 		}

@@ -361,7 +361,38 @@ func register() {
 	})
 	reg("z2_opt_get", func(ctx context.Context, a Args) (any, error) { return M{"content": zapret.Opt2Get()}, nil })
 	reg("z2_opt_set", func(ctx context.Context, a Args) (any, error) { return nil, zapret.SetOpt2(a.S("content")) })
-	reg("z2_ports_set", func(ctx context.Context, a Args) (any, error) { return nil, zapret.SetPorts2(a.S("tcp"), a.S("udp")) })
+	reg("z2_ports_get", func(ctx context.Context, a Args) (any, error) { return zapret.Ports2Info(), nil })
+	reg("z2_ports_set", func(ctx context.Context, a Args) (any, error) {
+		return zapret.SetPorts2(a.S("mode"), a.S("tcp"), a.S("udp"))
+	})
+	reg("z2_list_get", func(ctx context.Context, a Args) (any, error) { return zapret.List2Get(), nil })
+	reg("z2_list_set", func(ctx context.Context, a Args) (any, error) {
+		var items []zapret.Z2ProfInfo
+		if err := a.Into("items", &items); err != nil {
+			return nil, err
+		}
+		return zapret.List2Get(), zapret.List2Set(items)
+	})
+	reg("z2_list_default", func(ctx context.Context, a Args) (any, error) { return nil, zapret.List2Default() })
+	reg("z2_config_rollback", func(ctx context.Context, a Args) (any, error) { return nil, zapret.Config2Rollback() })
+	reg("z2_blob_get", func(ctx context.Context, a Args) (any, error) { return zapret.Blobs2Get(), nil })
+	reg("z2_blob_set", func(ctx context.Context, a Args) (any, error) {
+		var items []struct {
+			Name string `json:"name"`
+			On   bool   `json:"on"`
+		}
+		if err := a.Into("items", &items); err != nil {
+			return nil, err
+		}
+		on := make(map[string]bool, len(items))
+		for _, it := range items {
+			on[it.Name] = it.On
+		}
+		return zapret.Blobs2Get(), zapret.Blobs2Set(on)
+	})
+	reg("z2_blob_check", func(ctx context.Context, a Args) (any, error) {
+		return job("z2_blobs", "Проверка блобов Zapret2", zapret.CheckBlobs2)
+	})
 
 	// ---------- hosts ----------
 	reg("hosts_status", func(ctx context.Context, a Args) (any, error) { return hosts.Status(), nil })

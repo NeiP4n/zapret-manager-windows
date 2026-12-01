@@ -342,14 +342,71 @@ ZM.page('zapret2', {
       <p><b>winws2</b> — новое поколение zapret: стратегии описываются lua-программами (<span class="mono">--lua-desync</span>). Несовместим с основным Zapret: оба перехватывают один и тот же трафик.</p>
       ${s.zapret_installed && !s.expert ? notice('warn', 'Стоит Zapret — он несовместим с Zapret2. Удалите Zapret или включите Expert mode в «Системе».') : ''}
       <div class="zm-actions">${btn('install', 'Установить Zapret2', 'pri')}</div>`, badge('off', 'не установлен'));
-    const opt = await ZM.api('z2_opt_get');
+    const [opt, lst, bl, p] = await Promise.all([ZM.api('z2_opt_get'), ZM.api('z2_list_get'), ZM.api('z2_blob_get'), ZM.api('z2_ports_get')]);
+    this.p2info = p;
+    if (!this.z2l) { this.z2l = (lst.items || []).map(x => ({ i: x.i, on: x.on, label: x.label, text: x.text })); this.z2lorig = JSON.stringify(this.z2l.map(x => [x.i, x.on])); }
+    if (!this.z2b) { this.z2b = {}; (bl.items || []).forEach(x => { this.z2b[x.name] = x.on; }); this.z2borig = JSON.stringify(this.z2b); }
+    const q = (this.z2q || '').toLowerCase();
+    const vis = this.z2l.map((x, pos) => ({ x, pos })).filter(({ x }) => !q || (x.label + ' ' + x.text).toLowerCase().includes(q));
+    const onCount = this.z2l.filter(x => x.on).length;
+    const dirty = JSON.stringify(this.z2l.map(x => [x.i, x.on])) !== this.z2lorig;
+    const listCard = card('Стратегии', `
+      ${field('Поиск', `<input type="text" id="z2q" data-chg="z2q" value="${esc(this.z2q || '')}" placeholder="протокол, порт, текст профиля">`)}
+      <p class="hint" id="z2cnt">Включено ${onCount} из ${this.z2l.length}</p>
+      ${vis.map(({ x, pos }) => `<div class="zm-row"><label class="chk"><input type="checkbox" data-chg="z2lon" data-pos="${pos}" ${x.on ? 'checked' : ''}> <b>${esc(x.label)}</b></label>
+        <span class="right"><button class="btn" data-act="z2up" data-pos="${pos}">▲</button> <button class="btn" data-act="z2dn" data-pos="${pos}">▼</button></span></div>
+        <p class="hint mono" style="white-space:pre-wrap">${esc(x.text)}</p>`).join('') || '<p class="hint">Ничего не найдено.</p>'}
+      ${dirty ? '<p class="hint">Есть несохранённые изменения порядка или включения.</p>' : ''}
+      <div class="zm-actions">${btn('z2save', 'Сохранить и применить', 'pri')}${dirty ? btn('z2undo', 'Отменить изменения') : ''}<span class="right"></span>${btn('z2def', 'Стандартный набор')}${lst.backup ? btn('z2roll', 'Откатить конфиг') : ''}</div>`);
+    const bq = (this.z2bq || '').toLowerCase();
+    const groups = {};
+    (bl.items || []).forEach(x => { (groups[x.group] = groups[x.group] || []).push(x); });
+    const blobRow = x => {
+      const on = this.z2b[x.name];
+      if (bq && !(x.name + ' ' + x.file).toLowerCase().includes(bq)) return '';
+      if (this.z2bonly && !on) return '';
+      const marks = [x.used_on ? 'используется' : (x.used && x.used.length ? 'в выключенных' : ''), !x.have ? 'нет файла' : ''].filter(Boolean).join(' · ');
+      return `<div class="zm-row"><label class="chk"><input type="checkbox" data-chg="z2bon" data-name="${esc(x.name)}" ${on ? 'checked' : ''}> <span class="mono">${esc(x.name)}</span></label>
+        <span class="right hint">${esc(x.file)}${marks ? ' · ' + esc(marks) : ''}</span></div>`;
+    };
+    const bdirty = JSON.stringify(this.z2b) !== this.z2borig;
+    const blobCard = card('Блобы', `
+      <p class="hint">Блобы — именованные fake-пакеты, на которые ссылаются стратегии (<span class="mono">blob=…</span>). Включённый блоб с файлом подставляется в winws2 при запуске.</p>
+      ${field('Поиск', `<input type="text" id="z2bq" data-chg="z2bq" value="${esc(this.z2bq || '')}" placeholder="имя или файл">`)}
+      <label class="chk"><input type="checkbox" data-chg="z2bonly" ${this.z2bonly ? 'checked' : ''}> Только включённые</label>
+      <p class="hint">Включено ${Object.values(this.z2b).filter(Boolean).length} из ${bl.total}</p>
+      ${['TLS', 'QUIC', 'Прочее'].map(g => (groups[g] || []).length ? `<h4>${g} <span class="right"><button class="btn" data-act="z2ball" data-g="${g}">Все</button> <button class="btn" data-act="z2bnone" data-g="${g}">Нет</button></span></h4>${groups[g].map(blobRow).join('')}` : '').join('')}
+      ${bdirty ? '<p class="hint">Есть несохранённые изменения флагов.</p>' : ''}
+      <div class="zm-actions">${btn('z2bsave', 'Сохранить и применить', 'pri')}${btn('z2bcheck', 'Проверить и докачать')}</div>`);
+    const portsCard = card('Порты перехвата', `
+      <p class="hint">Какие порты WinDivert передаёт в winws2 (на роутере — NFQWS_PORTS_TCP/UDP у Zapret2). Профиль стратегии работает, только если его порты есть здесь.</p>
+      <label class="chk"><input type="checkbox" data-chg="z2psync" ${p.sync ? 'checked' : ''}> Брать порты из стратегии</label>
+      ${!p.opt ? `<p class="hint">Стратегия не задана — сверять порты не с чем.</p>` : ''}
+      ${p.sync ? `
+      ${row('Из стратегии TCP', p.wild_tcp ? 'любые порты' : (p.s_tcp ? `<span class="mono">${esc(p.s_tcp)}</span>` : 'стратегия не использует'))}
+      ${row('Из стратегии UDP', p.wild_udp ? 'любые порты' : (p.s_udp ? `<span class="mono">${esc(p.s_udp)}</span>` : 'стратегия не использует'))}
+      ${field('Свои порты TCP', `<input type="text" id="z2potcp" class="mono" value="${esc(p.own_tcp)}">`)}
+      ${field('Свои порты UDP', `<input type="text" id="z2poudp" class="mono" value="${esc(p.own_udp)}">`)}
+      ${row('Сейчас в winws2', `<span class="mono">TCP ${esc(p.tcp || '—')} · UDP ${esc(p.udp || '—')}</span>`)}
+      ${p.pending ? `<p class="hint">Порты ещё не сверены со стратегией — сверятся при следующем перезапуске, а кнопка ниже сверит сразу.</p>` : `<p class="hint">✓ Все порты стратегии доходят до winws2.</p>`}` : `
+      ${field('TCP', `<input type="text" id="z2ptcp" class="mono" value="${esc(p.tcp)}">`)}
+      ${field('UDP', `<input type="text" id="z2pudp" class="mono" value="${esc(p.udp)}">`)}
+      ${(p.miss_tcp || p.miss_udp) ? `<p class="hint">Части стратегии не работают — в списке нет портов:${p.miss_tcp ? ` TCP <span class="mono">${esc(p.miss_tcp)}</span>` : ''}${p.miss_udp ? ` UDP <span class="mono">${esc(p.miss_udp)}</span>` : ''}</p>
+      <div class="zm-actions">${btn('z2padd', 'Добавить недостающие')}</div>` : ''}
+      ${(p.extra_tcp || p.extra_udp) ? `<p class="hint">Стратегия не использует:${p.extra_tcp ? ` TCP <span class="mono">${esc(p.extra_tcp)}</span>` : ''}${p.extra_udp ? ` UDP <span class="mono">${esc(p.extra_udp)}</span>` : ''}</p>
+      <div class="zm-actions">${btn('z2pdrop', 'Убрать лишние')}</div>` : ''}
+      ${!p.miss_tcp && !p.miss_udp && !p.extra_tcp && !p.extra_udp && p.opt ? `<p class="hint">✓ Порты совпадают со стратегией.</p>` : ''}`}
+      <div class="zm-actions">${btn('z2ports', 'Сохранить и применить', 'pri')}</div>`);
     return `${card('Zapret2 ' + esc(s.version), `${row('Процесс', procInfo(s.proc) || '—')}
       <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
     <div class="zm-cards c2">
-      ${card('Стратегия (NFQWS2_OPT)', `<p class="hint">&lt;HOSTLIST&gt; заменяется на исключения из списков Zapret. lua-библиотеки подключаются автоматически.</p>
+      ${listCard}
+      ${blobCard}
+    </div>
+    <div class="zm-cards c2">
+      ${card('Стратегия целиком (NFQWS2_OPT)', `<p class="hint">&lt;HOSTLIST&gt; заменяется на исключения из списков Zapret. lua-библиотеки подключаются автоматически. Выключенный профиль — его строки закомментированы (<span class="mono">#</span>).</p>
         <textarea class="mono" id="z2opt" style="min-height:280px">${esc(opt.content)}</textarea><div class="zm-actions">${btn('save', 'Сохранить и перезапустить', 'pri')}</div>`)}
-      ${card('Порты', `${field('TCP', `<input type="text" id="z2tcp" class="mono" value="${esc(s.ports.tcp)}">`)}${field('UDP', `<input type="text" id="z2udp" class="mono" value="${esc(s.ports.udp)}">`)}
-        <div class="zm-actions">${btn('ports', 'Сохранить', 'pri')}</div>`)}
+      ${portsCard}
     </div>`;
   },
   act: {
@@ -358,7 +415,70 @@ ZM.page('zapret2', {
     start() { ZM.call('z2_action', { action: 'start' }, { ok: 'Запущен' }); },
     stop() { ZM.call('z2_action', { action: 'stop' }, { ok: 'Остановлен' }); },
     log() { logViewer('winws2'); },
-    save() { ZM.call('z2_opt_set', { content: val('z2opt') }, { ok: 'Сохранено' }); },
-    ports() { ZM.call('z2_ports_set', { tcp: val('z2tcp'), udp: val('z2udp') }, { ok: 'Сохранено' }); },
+    save() { this.z2l = null; ZM.call('z2_opt_set', { content: val('z2opt') }, { ok: 'Сохранено' }); },
+    // --- strategy list editor ---
+    z2q(b) { this.z2q = b.value; ZM.refresh(); },
+    z2lon(b) { const x = this.z2l[+b.dataset.pos]; if (x) { x.on = b.checked; const c = document.getElementById('z2cnt'); if (c) c.textContent = `Включено ${this.z2l.filter(y => y.on).length} из ${this.z2l.length}`; } },
+    z2up(b) { this.z2move(+b.dataset.pos, -1); },
+    z2dn(b) { this.z2move(+b.dataset.pos, 1); },
+    z2move(pos, dir) {
+      const q = (this.z2q || '').toLowerCase();
+      const match = x => !q || (x.label + ' ' + x.text).toLowerCase().includes(q);
+      let j = pos + dir;
+      while (j >= 0 && j < this.z2l.length && !match(this.z2l[j])) j += dir;
+      if (j < 0 || j >= this.z2l.length) return;
+      [this.z2l[pos], this.z2l[j]] = [this.z2l[j], this.z2l[pos]];
+      ZM.refresh();
+    },
+    async z2save() {
+      try { await ZM.api('z2_list_set', { items: this.z2l }); this.z2l = null; ZM.toast('Стратегии сохранены, Zapret2 перезапущен', 'ok'); ZM.refresh(); }
+      catch (e) { ZM.toast(e.message, 'err'); }
+    },
+    z2undo() { this.z2l = null; ZM.refresh(); },
+    async z2def() { if (await ZM.confirm('Восстановить стандартный набор стратегий?', 'Текущий список будет заменён встроенным.', 'Восстановить')) { this.z2l = null; ZM.call('z2_list_default', {}, { ok: 'Стандартный набор применён' }); } },
+    async z2roll() { if (await ZM.confirm('Откатить стратегию Zapret2?', 'Вернётся версия, сохранённая перед последней правкой.', 'Откатить')) { this.z2l = null; ZM.call('z2_config_rollback', {}, { ok: 'Откат применён' }); } },
+    // --- blobs ---
+    z2bq(b) { this.z2bq = b.value; ZM.refresh(); },
+    z2bonly(b) { this.z2bonly = b.checked; ZM.refresh(); },
+    z2bon(b) { this.z2b[b.dataset.name] = b.checked; },
+    z2ball(b) { this.z2bGroup(b.dataset.g, true); },
+    z2bnone(b) { this.z2bGroup(b.dataset.g, false); },
+    z2bGroup(g, on) { Object.keys(this.z2b).forEach(n => { if (blobGroupOf(n) === g) this.z2b[n] = on; }); ZM.refresh(); },
+    async z2bsave() {
+      const items = Object.keys(this.z2b).map(name => ({ name, on: this.z2b[name] }));
+      try { await ZM.api('z2_blob_set', { items }); this.z2b = null; ZM.toast('Блобы сохранены, Zapret2 перезапущен', 'ok'); ZM.refresh(); }
+      catch (e) { ZM.toast(e.message, 'err'); }
+    },
+    z2bcheck() { ZM.call('z2_blob_check', {}, { title: 'Проверка блобов Zapret2' }); },
+    // --- ports ---
+    z2psync(b) {
+      const p = this.p2info || {};
+      if (b.checked) ZM.call('z2_ports_set', { mode: 'sync', tcp: p.own_tcp || '', udp: p.own_udp || '' }, { ok: 'Порты берутся из стратегии' });
+      else ZM.call('z2_ports_set', { mode: 'manual', tcp: p.tcp || '', udp: p.udp || '' }, { ok: 'Порты заданы вручную' });
+    },
+    z2ports() {
+      const p = this.p2info || {};
+      if (p.sync) ZM.call('z2_ports_set', { mode: 'sync', tcp: val('z2potcp'), udp: val('z2poudp') }, { ok: 'Порты сохранены' });
+      else ZM.call('z2_ports_set', { mode: 'manual', tcp: val('z2ptcp'), udp: val('z2pudp') }, { ok: 'Порты сохранены' });
+    },
+    z2padd() {
+      const p = this.p2info || {};
+      const add = (id, miss) => { if (!miss) return; const el = document.getElementById(id); const v = el.value.replace(/[\s,;]+$/, ''); el.value = (v ? v + ',' : '') + miss; };
+      add('z2ptcp', p.miss_tcp); add('z2pudp', p.miss_udp);
+    },
+    z2pdrop() {
+      const p = this.p2info || {};
+      const drop = (id, extra) => { if (!extra) return; const el = document.getElementById(id); el.value = pDiffPorts(el.value, extra); };
+      drop('z2ptcp', p.extra_tcp); drop('z2pudp', p.extra_udp);
+    },
   },
 });
+
+// Blob group by name, mirroring the backend's file-prefix grouping closely
+// enough for the card's Все/Нет buttons (names embed the file stem).
+function blobGroupOf(name) {
+  const stem = name.replace(/^blob_/, '');
+  if (/^tls_/.test(stem)) return 'TLS';
+  if (/^quic/.test(stem)) return 'QUIC';
+  return 'Прочее';
+}
