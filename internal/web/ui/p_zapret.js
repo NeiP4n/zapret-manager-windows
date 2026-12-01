@@ -9,7 +9,20 @@ const TEST_MODES = [
   ['domain', 'Свои сайты', 'Подобрать стратегию под указанные домены'],
   ['custom', 'Свои стратегии', 'Ваш список стратегий на заблокированных сайтах'],
   ['custom_yt', 'Свои на YouTube', 'Ваш список стратегий на адресах YouTube'],
+  ['gvonly', 'gVideo', 'Подбор блока gVideo: отдельно на серверах googlevideo.com или поверх выбранной стратегии YouTube'],
 ];
+
+// tKeyFor builds the results key of a test run (backend: testKey) — results of
+// the youtube/custom_yt tests are stored per addon selection.
+function tKeyFor(mode, ipid, gv) {
+  if (mode !== 'youtube' && mode !== 'custom_yt') return mode;
+  return mode + (ipid ? '_ipid' : '') + (gv && gv !== 'all' ? '_gv' + gv : '');
+}
+
+function autoText(e) {
+  const t = { applied: 'применена ' + e.best, kept: 'оставлена текущая', close: 'лучше в пределах погрешности — оставлена текущая', ctrl: 'сайты открываются и без Zapret — не меняли', none: 'не удалось определить', nochange: '#nochange — ничего не меняли', error: 'ошибка' }[e.result] || e.result;
+  return esc(t) + (e.best ? ` <span class="muted">(лучшая ${esc(e.best)} ${e.best_ok}/${e.total}, текущая ${e.cur_ok}${e.cur ? ', была ' + esc(e.cur) : ''})</span>` : '');
+}
 
 ZM.page('zapret', {
   title: 'Zapret',
@@ -100,14 +113,18 @@ ZM.page('zapret', {
   async tab_test() {
     const st = await ZM.api('test_status');
     this.tmode = this.tmode || 'v_flowseal';
-    const res = await ZM.api('test_results', { mode: this.tmode });
+    if (this.tipid === undefined) this.tipid = st.ipid_want === 'on';
+    if (this.tgv === undefined) this.tgv = st.gv_want > 0 ? String(st.gv_want) : '';
+    this.tbase = this.tbase || 'none';
+    const key = this.tkey = tKeyFor(this.tmode, this.tipid, this.tgv);
+    const res = await ZM.api('test_results', { mode: key });
     const a = st.auto || {}, last = a.last;
-    const modes = TEST_MODES.map(([id, t]) => `<button class="btn ${this.tmode === id ? 'on' : ''}" data-act="tmode" data-id="${id}">${t}${st.has[id] ? ' ✓' : ''}</button>`).join('');
+    const modes = TEST_MODES.map(([id, t]) => `<button class="btn ${this.tmode === id ? 'on' : ''}" data-act="tmode" data-id="${id}">${t}${st.has[tKeyFor(id, this.tipid, this.tgv)] ? ' ✓' : ''}</button>`).join('');
     const desc = (TEST_MODES.find(m => m[0] === this.tmode) || [])[2];
     let table = '<p class="hint">Результатов этого режима пока нет.</p>';
     if (res && res.items) {
       const best = res.items.filter(i => !i.control).reduce((b, i) => !b || i.ok > b.ok ? i : b, null);
-      table = `<p class="hint">Тест от ${when(res.at)}${res.stopped ? ' (остановлен)' : ''}, адресов: ${res.domains.length}</p>
+      table = `<p class="hint">Тест от ${when(res.at)}${res.stopped ? ' (остановлен)' : ''}, адресов: ${res.domains.length}${res.extra ? ', дополнения: ' + esc(res.extra) : ''}</p>
       <div class="scroll"><table class="zm"><tr><th>Стратегия</th><th>Открылось</th><th>Не открылись</th><th></th></tr>${res.items.map(i => `
         <tr class="${best && i === best && i.ok > 0 ? 'best' : ''}"><td>${esc(i.name)}</td><td class="nowrap"><b>${i.ok}</b> / ${i.total}</td>
         <td class="muted" style="font-size:12px">${esc((i.fails || []).slice(0, 12).join(', '))}${(i.fails || []).length > 12 ? '…' : ''}</td>
@@ -118,17 +135,23 @@ ZM.page('zapret', {
       <div class="grid-btns">${modes}</div>
       <p class="hint">${esc(desc)}</p>
       ${this.tmode === 'domain' ? field('Домены (до 30, через пробел или запятую)', `<input type="text" id="tdoms" style="width:100%" placeholder="rutracker.org, x.com">`) : ''}
+      ${(this.tmode === 'youtube' || this.tmode === 'custom_yt') ? `<div class="zm-row"><label class="chk"><input type="checkbox" data-chg="tipid" ${this.tipid ? 'checked' : ''}> ipid — маскировка IP-ID (--ip-id=zero)</label>
+        <span class="lbl">gVideo</span>${sel('tgvSel', [['', 'без gVideo'], ...(st.gv_ids || []).map(n => [String(n), 'gVideo' + n]), ['all', 'все варианты (серия)']], this.tgv, 'tgv')}</div>
+        <p class="hint">Дополнения добавляются к каждой стратегии теста, а кнопка «Применить» у результата применяет стратегию вместе с ними.</p>` : ''}
+      ${this.tmode === 'gvonly' ? `<div class="zm-row"><span class="lbl">Основа</span>${sel('tbaseSel', [['none', 'без основы — только googlevideo.com'], ...(st.yt_names || []).map(n => [n, n])], this.tbase, 'tbase')}
+        <label class="chk"><input type="checkbox" data-chg="tipid" ${this.tipid ? 'checked' : ''} ${this.tbase === 'none' ? 'disabled' : ''}> ipid</label></div>` : ''}
       <div class="zm-actions">${st.running ? btn('tstop', 'Остановить тест', 'dng') : btn('tstart', 'Запустить тест', 'pri')}
         ${this.tmode === 'domain' ? btn('tadd', 'Добавить домены в свой список') : ''}${btn('tclear', 'Очистить результаты')}</div>
       <hr class="zm-sep">${table}`)}
     <div class="zm-cards c2">
     ${card('Автоподбор по расписанию', `
-      <p class="hint">Раз в сутки тест подбирает лучшую стратегию и применяет её, только если она открыла больше сайтов, чем текущая.</p>
+      <p class="hint">Раз в сутки тест подбирает лучшую стратегию. Лидер перепроверяется ещё дважды, итоговая оценка — худший из трёх прогонов; стратегия применяется, только если она заметно лучше текущей (не меньше 2 сайтов или 5%), иначе в выводе остаётся рекомендация.</p>
       <div class="zm-row"><span class="lbl">Время</span><input type="time" id="abTime" value="${esc(a.time || '04:00')}">
         ${sel('abMode', [['v_flowseal', 'v + Flowseal'], ['v', 'v1–v10'], ['flowseal', 'Flowseal']], a.mode)}</div>
       <div class="zm-actions">${btn('abOn', a.time ? 'Сохранить' : 'Включить', 'pri')}${a.time ? btn('abOff', 'Выключить') : ''}${btn('abRun', 'Запустить сейчас')}</div>
       ${row('Сейчас', a.time ? badge('ok', 'каждый день в ' + a.time) : badge('off', 'выключен'))}
-      ${last ? row('Последний запуск', `${when(last.at)} — ${esc({ applied: 'применена ' + last.best, kept: 'оставлена текущая', none: 'не удалось определить', nochange: '#nochange — ничего не меняли', error: 'ошибка' }[last.result] || last.result)}${last.best ? ` <span class="muted">(лучшая ${esc(last.best)} ${last.best_ok}/${last.total}, текущая ${last.cur_ok})</span>` : ''}`) : ''}`)}
+      ${last ? row('Последний запуск', `${when(last.at)} — ${autoText(last)}`) : ''}
+      ${(last ? (a.log || []).slice(1) : (a.log || [])).length ? `<hr class="zm-sep"><p class="hint">Журнал автоподбора (последние 5)</p>${(last ? (a.log || []).slice(1) : (a.log || [])).map(e => row(when(e.at), autoText(e))).join('')}` : ''}`)}
     ${card('Свои стратегии для теста', `
       <p class="hint">Каждая начинается со строки <span class="mono">#Название</span>, далее параметры winws по одному в строке. Пути можно писать как на роутере (/opt/zapret/files/fake/…).</p>
       <textarea class="mono" id="custom" placeholder="#my1&#10;--filter-tcp=443&#10;--dpi-desync=fake,multisplit">${esc(st.custom || '')}</textarea>
@@ -190,13 +213,28 @@ ZM.page('zapret', {
     lnc(b) { ZM.call('nochange_set', { id: b.dataset.id, on: b.checked }, { ok: 'Сохранено' }); },
     snc(b) { ZM.call('nochange_set', { id: 'strategy', on: b.checked }, { ok: b.checked ? 'Стратегия защищена от изменений' : 'Защита снята' }); },
     tmode(b) { this.tmode = b.dataset.id; ZM.refresh(); },
-    tstart() { ZM.call('test_start', { mode: this.tmode, domains: val('tdoms') }, { title: 'Тест стратегий' }); },
+    tipid(b) { this.tipid = b.checked; ZM.refresh(); },
+    tgv(b) { this.tgv = b.value; ZM.refresh(); },
+    tbase(b) { this.tbase = b.value; ZM.refresh(); },
+    tstart() {
+      let extra = '-';
+      if (this.tmode === 'youtube' || this.tmode === 'custom_yt') {
+        const p = [];
+        if (this.tipid) p.push('ipid');
+        if (this.tgv === 'all') p.push('gvall');
+        else if (this.tgv) p.push('gv' + this.tgv);
+        extra = p.join(' ') || '-';
+      } else if (this.tmode === 'gvonly' && this.tbase && this.tbase !== 'none') {
+        extra = this.tbase + (this.tipid ? ' ipid' : '');
+      }
+      ZM.call('test_start', { mode: this.tmode, domains: val('tdoms'), extra }, { title: 'Тест стратегий' });
+    },
     tstop() { ZM.call('test_stop', {}, { ok: 'Тест останавливается…' }); },
     tadd() { ZM.call('add_user_domains', { domains: val('tdoms') }, { ok: 'Домены добавлены в свой список' }); },
-    tclear() { ZM.call('test_clear', { mode: this.tmode }, { ok: 'Очищено' }); },
+    tclear() { ZM.call('test_clear', { mode: this.tkey || this.tmode }, { ok: 'Очищено' }); },
     tapply(b) {
       const n = b.dataset.name, m = /^v(\d+)$/.exec(n);
-      if (this.tmode === 'youtube') ZM.call('strategy_set', { kind: 'youtube', id: n }, { ok: 'Применена ' + n });
+      if (this.tmode === 'youtube' || this.tmode === 'custom_yt') ZM.call('test_apply', { key: this.tkey || this.tmode, name: n }, { ok: 'Применена ' + n });
       else if (m) ZM.call('strategy_set', { kind: 'v', id: m[1] }, { ok: 'Применена ' + n });
       else ZM.call('strategy_set', { kind: 'flowseal', id: n }, { ok: 'Применена ' + n });
     },
@@ -211,9 +249,9 @@ ZM.page('zapret', {
 });
 
 function canApply(mode, name) {
-  if (mode === 'current' || mode === 'custom' || mode === 'custom_yt') return false;
+  if (mode === 'current' || mode === 'custom' || mode === 'gvonly') return false;
   if (mode === 'youtube') return /^Yv\d+$/.test(name);
-  return true;
+  return true; // v, flowseal, v_flowseal, domain — strategy_set; custom_yt — test_apply
 }
 
 ZM.page('zapret2', {

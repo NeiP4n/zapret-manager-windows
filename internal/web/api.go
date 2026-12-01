@@ -295,10 +295,23 @@ func register() {
 		if (mode == "custom" || mode == "custom_yt") && strings.TrimSpace(zapret.CustomTest()) == "" {
 			return nil, fmt.Errorf("список своих стратегий пуст — добавьте их и сохраните")
 		}
+		extra := a.S("extra")
+		if _, err := zapret.ParseTestExtra(mode, extra); err != nil {
+			return nil, err
+		}
 		return job("strategy_test", "Тест стратегий", func(j *app.Job) error {
-			_, err := zapret.RunTest(j, mode, doms)
+			_, err := zapret.RunTestAll(j, mode, doms, extra)
 			return err
 		})
+	})
+	reg("test_apply", func(ctx context.Context, a Args) (any, error) {
+		zapret.Mu.Lock()
+		defer zapret.Mu.Unlock()
+		extra, err := zapret.TestApply(a.S("key"), a.S("name"))
+		if err != nil {
+			return nil, err
+		}
+		return M{"ok": true, "extra": extra}, nil
 	})
 	reg("test_stop", func(ctx context.Context, a Args) (any, error) { return M{"ok": app.CancelJob("strategy_test")}, nil })
 	reg("test_results", func(ctx context.Context, a Args) (any, error) { return zapret.LoadResults(a.S("mode")), nil })
@@ -656,10 +669,12 @@ func Dashboard() DashInfo {
 func TestStatus() M {
 	j := app.JobState("strategy_test")
 	has := M{}
-	for _, m := range zapret.TestModes {
-		has[m] = zapret.LoadResults(m) != nil
+	for _, k := range zapret.TestKeys() {
+		has[k] = zapret.LoadResults(k) != nil
 	}
 	s := app.S()
 	return M{"running": j.Running, "job": j, "has": has, "custom": zapret.CustomTest(),
-		"auto": M{"time": s.AutobestTime, "mode": s.AutobestMode, "last": zapret.AutoLastGet()}}
+		"gv_ids": zapret.GVideoIDs(), "yt_names": zapret.YoutubeList(),
+		"gv_want": s.GVideo, "ipid_want": s.Ipid,
+		"auto": M{"time": s.AutobestTime, "mode": s.AutobestMode, "last": zapret.AutoLastGet(), "log": zapret.AutoLogGet()}}
 }
