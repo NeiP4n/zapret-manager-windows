@@ -24,6 +24,8 @@ func TestRouterParity(t *testing.T) {
 		{"strategy_set_v v5", "discord_set_dv off", "strategy_set_v v6", "discord_set_dv 12", "strategy_set_youtube off", "strategy_set_v v1", "strategy_set_youtube Yv11", "game_set 3", "game_set off"},
 		{"strategy_set_v v4", "youtube_quic_set on", "strategy_set_flowseal 'general (ALT11)'", "strategy_set_flowseal general", "strategy_set_v v8", "strategy_set_youtube Yv20", "game_set 4", "game_toggle_xtreme", "game_toggle_xtreme", "strategy_set_v v10"},
 		{"strategy_set_v v7", "_zo_wss_add", "strategy_set_v v2", "_zo_wss_del", "strategy_set_youtube Yv05", "discord_set_dv 17", "discord_set_dv 3", "strategy_set_flowseal 'general (FAKE TLS AUTO)'", "discord_set_dv 9"},
+		{"strategy_set_v v7", "zapret_opt_set gv:7", "strategy_set_v v3", "zapret_opt_set gv:12", "strategy_set_youtube Yv05", "zapret_opt_set gv:off", "strategy_set_v v2", "zapret_opt_set gv:1"},
+		{"zapret_opt_set gv:2", "strategy_set_v v5", "discord_set_dv 5", "game_set 2", "zapret_opt_set gv:3", "youtube_quic_set on", "strategy_set_flowseal 'general (ALT11)'", "zapret_opt_set gv:off", "zapret_opt_set gv:10"},
 	}
 	for si, sc := range scenarios {
 		w := t.TempDir()
@@ -42,6 +44,9 @@ func TestRouterParity(t *testing.T) {
 		resetSettings()
 		_ = app.WriteText(youtubeFile(), NormalizePaths(readFile(t, yt)))
 		_ = app.WriteText(flowsealFile(), NormalizePaths(readFile(t, fs)))
+		if gv := os.Getenv("ZM_GV"); gv != "" {
+			_ = app.WriteText(gvideoFile(), NormalizePaths(readFile(t, gv)))
+		}
 		_ = SaveBody([]string{"--filter-tcp=443"})
 		for i, op := range sc {
 			runOp(t, op)
@@ -91,6 +96,12 @@ func runOp(t *testing.T, op string) {
 		err = SetOpt("wssize", "on", nil)
 	case "_zo_wss_del":
 		err = SetOpt("wssize", "off", nil)
+	case "zapret_opt_set":
+		kv := strings.SplitN(arg, ":", 2)
+		if len(kv) != 2 {
+			t.Fatalf("bad zapret_opt_set arg %q", arg)
+		}
+		err = SetOpt(kv[0], kv[1], nil)
 	default:
 		t.Fatalf("unknown op %s", op)
 	}

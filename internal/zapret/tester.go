@@ -50,7 +50,7 @@ rr10---sn-gvnuxaxjvh-304z.googlevideo.com rr12---sn-gvnuxaxjvh-bvwz.googlevideo.
 rr1---sn-ug5onuxaxjvh-p5ge.googlevideo.com rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com
 rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com`)
 
-var TestModes = []string{"v", "flowseal", "v_flowseal", "youtube", "current", "domain", "custom", "custom_yt"}
+var TestModes = []string{"v", "flowseal", "v_flowseal", "youtube", "current", "domain", "custom", "custom_yt", "gvonly"}
 
 func TestDir() string        { return app.P("state", "test") }
 func customTestFile() string { return app.P("state", "custom_test.txt") }
@@ -137,6 +137,18 @@ func YoutubeTargets() []Target {
 	var out []Target
 	for _, d := range ytDomains {
 		out = append(out, Target{d, "https://" + d + "/"})
+	}
+	return out
+}
+
+// GVideoTargets are the googlevideo.com subset of the YouTube targets — the only
+// hosts the gvonly test mode checks (router: "только на серверах googlevideo.com").
+func GVideoTargets() []Target {
+	var out []Target
+	for _, t := range YoutubeTargets() {
+		if strings.Contains(t.Name, "googlevideo.com") {
+			out = append(out, t)
+		}
 	}
 	return out
 }
@@ -264,6 +276,21 @@ func candidates(ctx context.Context, mode string, j *app.Job) ([]Block, error) {
 		text += app.ReadText(youtubeFile())
 	case "custom", "custom_yt":
 		text += NormalizePaths(app.ReadText(customTestFile()))
+	case "gvonly":
+		// each gVideo variant alone, without a YouTube base (router: _test_build_candidates
+		// gvonly with ZT_GVB=none — the candidate body is the #gvideoN block itself)
+		if !app.Exists(gvideoFile()) {
+			if err := DownloadGVideo(ctx, j); err != nil {
+				return nil, err
+			}
+		}
+		var out []Block
+		for _, n := range GVideoIDs() {
+			if blk := gvideoBlockLines(n); blk != nil {
+				out = append(out, Block{Name: fmt.Sprintf("gVideo%d", n), Lines: blk})
+			}
+		}
+		return out, nil
 	}
 	blocks := SplitBlocks(text, reHash)
 	if mode != "youtube" && mode != "custom" && mode != "custom_yt" {
@@ -295,6 +322,8 @@ func RunTest(j *app.Job, mode string, domains []string) (*TestResults, error) {
 	switch mode {
 	case "youtube", "custom_yt":
 		targets = YoutubeTargets()
+	case "gvonly":
+		targets = GVideoTargets()
 	case "domain":
 		for _, d := range domains {
 			targets = append(targets, Target{d, "https://" + d + "/"})
