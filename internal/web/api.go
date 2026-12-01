@@ -227,15 +227,15 @@ func register() {
 	reg("nfqws_opt_set", func(ctx context.Context, a Args) (any, error) { return nil, zapret.SetRaw(a.S("content")) })
 	reg("nochange_set", func(ctx context.Context, a Args) (any, error) { return nil, zapret.ListNochange(a.S("id"), a.B("on")) })
 	reg("export_router", func(ctx context.Context, a Args) (any, error) { return M{"text": zapret.ExportRouter()}, nil })
+	reg("ports_get", func(ctx context.Context, a Args) (any, error) {
+		return zapret.GetPorts(), nil
+	})
 	reg("ports_set", func(ctx context.Context, a Args) (any, error) {
-		tcp, udp := strings.ReplaceAll(a.S("tcp"), " ", ""), strings.ReplaceAll(a.S("udp"), " ", "")
-		for _, p := range strings.Split(tcp+","+udp, ",") {
-			if p != "" && !portRx.MatchString(p) {
-				return nil, fmt.Errorf("порт или диапазон указан неверно: %s", p)
-			}
+		mode := a.S("mode")
+		if mode == "" {
+			mode = "manual" // panels before P4 sent bare lists — a hand-set list it stays
 		}
-		app.Update(func(s *app.Settings) { s.PortsTCP, s.PortsUDP = tcp, udp })
-		return nil, zapret.Restart()
+		return zapret.SetPorts(mode, a.S("tcp"), a.S("udp"))
 	})
 	reg("lists_status", func(ctx context.Context, a Args) (any, error) {
 		ls, err := zapret.ListsStatus()

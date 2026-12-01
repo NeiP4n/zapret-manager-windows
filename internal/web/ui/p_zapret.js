@@ -161,6 +161,8 @@ ZM.page('zapret', {
 
   async tab_edit(z) {
     const r = await ZM.api('nfqws_opt_get');
+    const p = await ZM.api('ports_get');
+    this.pinfo = p;
     return `<div class="zm-cards c2">
     ${card('Текущая стратегия', `
       <p class="hint">Блок NFQWS_OPT в том же формате, что на роутере: профили разделяются <span class="mono">--new</span>, строки <span class="mono">#…</span> — названия и маркеры. Можно вставить целиком блок из /etc/config/zapret — пути переведутся автоматически.</p>
@@ -168,10 +170,26 @@ ZM.page('zapret', {
       <div class="zm-actions">${btn('osave', 'Сохранить и перезапустить', 'pri')}${btn('export', 'Экспорт для роутера')}
         <label class="chk right"><input type="checkbox" data-chg="snc" ${z.nochange ? 'checked' : ''}> Не изменять стратегию (#nochange)</label></div>`)}
     ${card('Порты перехвата', `
-      <p class="hint">Какие порты WinDivert передаёт в winws (на роутере — NFQWS_PORTS_TCP/UDP). Панель сама добавляет порты Discord и игр.</p>
-      ${field('TCP', `<input type="text" id="ptcp" class="mono" value="${esc(z.ports_tcp)}">`)}
-      ${field('UDP', `<input type="text" id="pudp" class="mono" value="${esc(z.ports_udp)}">`)}
-      <div class="zm-actions">${btn('ports', 'Сохранить', 'pri')}</div>
+      <p class="hint">Какие порты WinDivert передаёт в winws (на роутере — NFQWS_PORTS_TCP/UDP). Профиль стратегии работает, только если его порты есть здесь.</p>
+      <label class="chk"><input type="checkbox" data-chg="psync" ${p.sync ? 'checked' : ''} ${p.testing ? 'disabled' : ''}> Брать порты из стратегии</label>
+      <p class="hint">${p.sync ? 'При каждом перезапуске winws панель сверяет порты со стратегией: добавляет порты её профилей и убирает те, что стратегии больше не нужны. Свои порты остаются всегда.' : 'Панель эти порты не меняет — следите, чтобы в них были порты стратегии.'}</p>
+      ${p.testing ? `<p class="hint">Идёт тест стратегий — порты можно будет поменять, когда он закончится.</p>` : ''}
+      ${!p.opt ? `<p class="hint">Стратегия не задана — сверять порты не с чем.</p>` : ''}
+      ${p.sync ? `
+      ${row('Из стратегии TCP', p.wild_tcp ? 'любые порты' : (p.s_tcp ? `<span class="mono">${esc(p.s_tcp)}</span>` : 'стратегия не использует'))}
+      ${row('Из стратегии UDP', p.wild_udp ? 'любые порты' : (p.s_udp ? `<span class="mono">${esc(p.s_udp)}</span>` : 'стратегия не использует'))}
+      ${field('Свои порты TCP', `<input type="text" id="potcp" class="mono" value="${esc(p.own_tcp)}">`)}
+      ${field('Свои порты UDP', `<input type="text" id="poudp" class="mono" value="${esc(p.own_udp)}">`)}
+      ${row('Сейчас в winws', `<span class="mono">TCP ${esc(p.tcp || '—')} · UDP ${esc(p.udp || '—')}</span>`)}
+      ${p.pending ? `<p class="hint">Порты ещё не сверены со стратегией — сверятся при следующем перезапуске, а кнопка ниже сверит сразу.</p>` : `<p class="hint">✓ Все порты стратегии доходят до winws.</p>`}` : `
+      ${field('TCP', `<input type="text" id="ptcp" class="mono" value="${esc(p.tcp)}">`)}
+      ${field('UDP', `<input type="text" id="pudp" class="mono" value="${esc(p.udp)}">`)}
+      ${(p.miss_tcp || p.miss_udp) ? `<p class="hint">Части стратегии не работают — в списке нет портов:${p.miss_tcp ? ` TCP <span class="mono">${esc(p.miss_tcp)}</span>` : ''}${p.miss_udp ? ` UDP <span class="mono">${esc(p.miss_udp)}</span>` : ''}</p>
+      <div class="zm-actions">${btn('padd', 'Добавить недостающие')}</div>` : ''}
+      ${(p.extra_tcp || p.extra_udp) ? `<p class="hint">Стратегия не использует:${p.extra_tcp ? ` TCP <span class="mono">${esc(p.extra_tcp)}</span>` : ''}${p.extra_udp ? ` UDP <span class="mono">${esc(p.extra_udp)}</span>` : ''} — winws перехватывает их зря, если они не нужны своим настройкам.</p>
+      <div class="zm-actions">${btn('pdrop', 'Убрать лишние')}</div>` : ''}
+      ${!p.miss_tcp && !p.miss_udp && !p.extra_tcp && !p.extra_udp && p.opt ? `<p class="hint">✓ Порты совпадают со стратегией.</p>` : ''}`}
+      <div class="zm-actions">${btn('ports', 'Сохранить и применить', 'pri')}${btn('pdef', p.sync ? 'Свои — как в OpenWrt' : 'Как в OpenWrt по умолчанию')}</div>
       <hr class="zm-sep"><b>Командная строка winws</b>
       <pre class="log" style="max-height:260px">${esc(r.args)}</pre>`)}
     </div>`;
@@ -244,9 +262,70 @@ ZM.page('zapret', {
     async csave() { const r = await ZM.call('test_custom_set', { content: val('custom') }, { reload: false }); if (r) ZM.toast(`Сохранено стратегий: ${r.count}`, 'ok'); },
     osave() { ZM.call('nfqws_opt_set', { content: val('opt') }, { ok: 'Стратегия сохранена, winws перезапущен' }); },
     async export() { const r = await ZM.api('export_router'); ZM.modal(`<h3>Экспорт для роутера</h3><p class="hint">Вставьте в /etc/config/zapret вместо соответствующих опций.</p><pre class="log">${esc(r.text)}</pre><div class="zm-actions"><button class="btn" data-copy="${esc(r.text)}">Копировать</button><button class="btn pri" onclick="ZM.closeModal()">Закрыть</button></div>`); },
-    ports() { ZM.call('ports_set', { tcp: val('ptcp'), udp: val('pudp') }, { ok: 'Порты сохранены' }); },
+    psync(b) {
+      const p = this.pinfo || {};
+      if (b.checked) ZM.call('ports_set', { mode: 'sync', tcp: p.own_tcp || '', udp: p.own_udp || '' }, { ok: 'Порты берутся из стратегии' });
+      else ZM.call('ports_set', { mode: 'manual', tcp: p.tcp || '', udp: p.udp || '' }, { ok: 'Порты заданы вручную' });
+    },
+    ports() {
+      const p = this.pinfo || {};
+      if (p.sync) ZM.call('ports_set', { mode: 'sync', tcp: val('potcp'), udp: val('poudp') }, { ok: 'Порты сохранены' });
+      else ZM.call('ports_set', { mode: 'manual', tcp: val('ptcp'), udp: val('pudp') }, { ok: 'Порты сохранены' });
+    },
+    padd() {
+      const p = this.pinfo || {};
+      const add = (id, miss) => { if (!miss) return; const el = document.getElementById(id); const v = el.value.replace(/[\s,;]+$/, ''); el.value = (v ? v + ',' : '') + miss; };
+      add('ptcp', p.miss_tcp); add('pudp', p.miss_udp);
+    },
+    pdrop() {
+      const p = this.pinfo || {};
+      const drop = (id, extra) => { if (!extra) return; const el = document.getElementById(id); el.value = pDiffPorts(el.value, extra); };
+      drop('ptcp', p.extra_tcp); drop('pudp', p.extra_udp);
+    },
+    pdef() {
+      const p = this.pinfo || {};
+      if (p.sync) { document.getElementById('potcp').value = p.def_tcp; document.getElementById('poudp').value = p.def_udp; }
+      else { document.getElementById('ptcp').value = p.def_tcp; document.getElementById('pudp').value = p.def_udp; }
+    },
   },
 });
+
+// Port interval arithmetic for the ports card's fix buttons — the same
+// parse/merge/diff the backend does (zp_norm/zp_diff), kept deliberately small.
+function pParsePorts(s) {
+  const rs = [];
+  (s || '').split(',').forEach(tok => {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(tok.trim());
+    if (!m) return;
+    const a = +m[1], b = m[2] ? +m[2] : a;
+    if (a < 1 || b > 65535 || a > b) return;
+    rs.push([a, b]);
+  });
+  rs.sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const r of rs) {
+    const last = out[out.length - 1];
+    if (last && r[0] <= last[1] + 1) { if (r[1] > last[1]) last[1] = r[1]; }
+    else out.push(r.slice());
+  }
+  return out;
+}
+function pFmtPorts(rs) { return rs.map(r => r[0] === r[1] ? '' + r[0] : r[0] + '-' + r[1]).join(','); }
+function pDiffPorts(a, b) {
+  const bs = pParsePorts(b), out = [];
+  for (const iv of pParsePorts(a)) {
+    let c = iv[0];
+    for (const bv of bs) {
+      if (bv[1] < c) continue;
+      if (bv[0] > iv[1]) break;
+      if (bv[0] > c) out.push([c, bv[0] - 1]);
+      c = bv[1] + 1;
+      if (c > iv[1]) break;
+    }
+    if (c <= iv[1]) out.push([c, iv[1]]);
+  }
+  return pFmtPorts(out);
+}
 
 function canApply(mode, name) {
   if (mode === 'current' || mode === 'custom' || mode === 'gvonly') return false;

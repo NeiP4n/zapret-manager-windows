@@ -194,6 +194,7 @@ func Restart() error {
 		osx.ProcStop(ProcName)
 		return nil
 	}
+	SyncPorts() // router: _zp_sync inside zapret_restart — ports follow the strategy
 	if !app.S().ZapretEnabled {
 		osx.ProcStop(ProcName)
 		return nil

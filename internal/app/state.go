@@ -13,6 +13,10 @@ type Settings struct {
 	ZapretEnabled bool   `json:"zapret_enabled"`
 	PortsTCP      string `json:"ports_tcp"`
 	PortsUDP      string `json:"ports_udp"`
+	PortsManual   bool   `json:"ports_manual"`   // ports set by hand: no strategy sync (router: zapret.ports.manual flag file)
+	PortsOwnTCP   string `json:"ports_own_tcp"`  // user's own ports, kept across strategies (router: zapret.ports.own)
+	PortsOwnUDP   string `json:"ports_own_udp"`
+	PortsOwnSet   bool   `json:"ports_own_set"` // own ports captured at least once (router: zapret.ports.own exists)
 	DisableIPv6   bool   `json:"disable_ipv6"`
 	FlowsealName  string `json:"flowseal_name"`
 	YvOff         bool   `json:"yv_off"`
