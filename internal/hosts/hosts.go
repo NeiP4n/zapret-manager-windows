@@ -5,10 +5,14 @@ package hosts
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -26,7 +30,7 @@ var Titles = map[string]string{
 }
 
 func Path() string {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && os.Getenv("ZM_BASE") == "" {
 		root := os.Getenv("SystemRoot")
 		if root == "" {
 			root = `C:\Windows`
@@ -126,11 +130,14 @@ type Item struct {
 }
 
 type StatusInfo struct {
-	Path    string `json:"path"`
-	GeoHide string `json:"geohide"`
-	Items   []Item `json:"items"`
-	Lines   int    `json:"lines"`
-	Size    int64  `json:"size"`
+	Path     string `json:"path"`
+	GeoHide  string `json:"geohide"`
+	Auto     string `json:"auto"`
+	AutoLast int64  `json:"auto_last"`
+	AutoErr  string `json:"auto_err"`
+	Items    []Item `json:"items"`
+	Lines    int    `json:"lines"`
+	Size     int64  `json:"size"`
 }
 
 func Status() StatusInfo {
@@ -143,17 +150,9 @@ func Status() StatusInfo {
 	if fi, err := os.Stat(Path()); err == nil {
 		st.Size = fi.Size()
 	}
-	if strings.Contains(text, "### geohide.ru: hosts file") {
-		switch {
-		case strings.Contains(text, "# Регион серверов: US"):
-			st.GeoHide = "us"
-		case strings.Contains(text, "# Регион серверов: EU"):
-			st.GeoHide = "eu"
-		case strings.Contains(text, "# Регион серверов: RU"):
-			st.GeoHide = "ru"
-		default:
-			st.GeoHide = "unknown"
-		}
+	st.GeoHide = srcOf(text)
+	if as, ok := autoGet(); ok {
+		st.Auto, st.AutoLast, st.AutoErr = as.Src, as.Last, as.Err
 	}
 	for _, id := range Order {
 		ls, _ := blockLines(id)
@@ -231,26 +230,446 @@ func trimTail(ls []string) []string {
 	return ls
 }
 
-var geoURLs = map[string]string{
-	"eu": "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/eu/hosts",
-	"us": "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/us/hosts",
+// ---- downloaded lists (GeoHide EU/US, dns.malw.link) and their daily auto-update ----
+// Mirrors the router's hosts_replace_geohide / hosts_auto / hosts_auto_tick: a replace
+// keeps the enabled preset blocks on top of the list; the daily auto-update also
+// carries the user's own editor lines over to the fresh list.
+
+var listURLs = map[string]string{
+	"eu":   "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/eu/hosts",
+	"us":   "https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/refs/heads/main/hosts/us/hosts",
+	"malw": "https://raw.githubusercontent.com/ImMALWARE/dns.malw.link/refs/heads/master/hosts",
 }
 
-// ReplaceGeoHide replaces hosts entirely with the GeoHide DNS list for a region.
-func ReplaceGeoHide(ctx context.Context, region string) error {
-	u, ok := geoURLs[region]
+func srcName(src string) string {
+	switch src {
+	case "eu":
+		return "GeoHide EU"
+	case "us":
+		return "GeoHide US"
+	case "malw":
+		return "dns.malw.link"
+	}
+	return src
+}
+
+// srcOf detects which downloaded list a hosts text currently is (router: _hosts_src).
+func srcOf(text string) string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	geo := false
+	for _, l := range lines {
+		if strings.HasPrefix(l, "### dns.malw.link: hosts file") {
+			return "malw"
+		}
+		if strings.HasPrefix(l, "### geohide.ru: hosts file") {
+			geo = true
+		}
+	}
+	if !geo {
+		return ""
+	}
+	for _, l := range lines {
+		switch {
+		case strings.Contains(l, "# Регион серверов: US"):
+			return "us"
+		case strings.Contains(l, "# Регион серверов: EU"):
+			return "eu"
+		case strings.Contains(l, "# Регион серверов: RU"):
+			return "ru"
+		}
+	}
+	return "unknown"
+}
+
+// validateList mirrors the router's sanity check: a real hosts list has at least
+// 20 "IP hostname" lines; anything else is a broken download, not a list.
+func validateList(text string) error {
+	n := 0
+	for _, l := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 2 && net.ParseIP(f[0]) != nil {
+			n++
+		}
+	}
+	if n < 20 {
+		return fmt.Errorf("скачался не файл hosts — попробуйте ещё раз позже")
+	}
+	return nil
+}
+
+func fetchList(ctx context.Context, region string) (string, error) {
+	u, ok := listURLs[region]
 	if !ok {
-		return fmt.Errorf("неизвестный регион")
+		return "", fmt.Errorf("неизвестный регион")
 	}
 	t, err := app.FetchText(ctx, u, 40*time.Second)
 	if err != nil || strings.TrimSpace(t) == "" {
-		return fmt.Errorf("не удалось скачать GeoHide hosts")
+		if region == "malw" {
+			return "", fmt.Errorf("не удалось скачать hosts dns.malw.link")
+		}
+		return "", fmt.Errorf("не удалось скачать GeoHide hosts")
 	}
-	return write(strings.Split(t, "\n"))
+	if err := validateList(t); err != nil {
+		return "", err
+	}
+	return t, nil
 }
 
-// Reset returns the stock Windows hosts file.
-func Reset() error { return write(strings.Split(defaultHosts, "\n")) }
+func basePath() string { return app.P("state", "hosts.base") }
+func autoPath() string { return app.P("state", "hosts.auto") }
+
+func readBase() (string, bool) {
+	if !app.Exists(basePath()) {
+		return "", false
+	}
+	return app.ReadText(basePath()), true
+}
+
+func baseSrc() string {
+	t, ok := readBase()
+	if !ok {
+		return ""
+	}
+	return srcOf(t)
+}
+
+// autoState is the hosts.auto file: which list refreshes daily, when it last
+// succeeded, the last error and the fixed minute of the ~04:MM run.
+type autoState struct {
+	Src  string
+	Last int64
+	Err  string
+	Min  int
+}
+
+func autoGet() (autoState, bool) {
+	var st autoState
+	t := app.ReadText(autoPath())
+	if t == "" {
+		return st, false
+	}
+	for _, l := range strings.Split(strings.ReplaceAll(t, "\r", ""), "\n") {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "src":
+			st.Src = v
+		case "last":
+			st.Last, _ = strconv.ParseInt(v, 10, 64)
+		case "err":
+			st.Err = v
+		case "min":
+			st.Min, _ = strconv.Atoi(v)
+		}
+	}
+	if st.Src == "" {
+		return st, false
+	}
+	return st, true
+}
+
+func autoPut(st autoState) {
+	errText := strings.ReplaceAll(st.Err, "\n", " ")
+	if len(errText) > 200 {
+		errText = errText[:200]
+	}
+	_ = app.WriteText(autoPath(), fmt.Sprintf("src=%s\nlast=%d\nerr=%s\nmin=%d\n", st.Src, st.Last, errText, st.Min))
+}
+
+func autoClear() { _ = os.Remove(autoPath()) }
+
+func enabledIDs(lines []string) []string {
+	have := map[string]bool{}
+	for _, l := range lines {
+		have[norm(l)] = true
+	}
+	var out []string
+	for _, id := range Order {
+		if blockEnabled(id, have) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// presetNames collects the hostnames of the given preset blocks (router: _hosts_hostnames).
+func presetNames(ids []string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range ids {
+		ls, err := blockLines(id)
+		if err != nil {
+			continue
+		}
+		for _, l := range ls {
+			if strings.HasPrefix(l, "#") {
+				continue
+			}
+			for _, h := range strings.Fields(l)[1:] {
+				out[strings.ToLower(h)] = true
+			}
+		}
+	}
+	return out
+}
+
+// unclaim strips the given hostnames from entry lines, so the preset blocks laid on
+// top are the ones that win for those names (router: _hosts_unclaim).
+func unclaim(lines []string, names map[string]bool) []string {
+	if len(names) == 0 {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		trim := strings.TrimSpace(l)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			out = append(out, l)
+			continue
+		}
+		body, comment := l, ""
+		if i := strings.Index(l, "#"); i >= 0 {
+			body, comment = strings.TrimSpace(l[:i]), " "+strings.TrimSpace(l[i:])
+		}
+		f := strings.Fields(body)
+		if len(f) < 2 {
+			out = append(out, l)
+			continue
+		}
+		kept := f[:1]
+		dropped := false
+		for _, h := range f[1:] {
+			if names[strings.ToLower(h)] {
+				dropped = true
+			} else {
+				kept = append(kept, h)
+			}
+		}
+		if !dropped {
+			out = append(out, l)
+		} else if len(kept) > 1 {
+			out = append(out, strings.Join(kept, " ")+comment)
+		}
+	}
+	return out
+}
+
+// compose builds the live hosts content: the downloaded list, the enabled preset
+// blocks on top of it and (for the auto-update) the user's own lines at the end.
+func compose(listText string, on, extras []string) []string {
+	lines := strings.Split(strings.ReplaceAll(listText, "\r", ""), "\n")
+	lines = unclaim(lines, presetNames(on))
+	have := map[string]bool{}
+	for _, l := range lines {
+		have[norm(l)] = true
+	}
+	for _, id := range Order {
+		if !slices.Contains(on, id) {
+			continue
+		}
+		ls, err := blockLines(id)
+		if err != nil {
+			continue
+		}
+		for _, l := range ls {
+			if !have[norm(l)] {
+				lines = append(lines, l)
+				have[norm(l)] = true
+			}
+		}
+	}
+	for _, l := range extras {
+		k := norm(l)
+		if k == "" || strings.HasPrefix(k, "#") || have[k] {
+			continue
+		}
+		have[k] = true
+		lines = append(lines, k)
+	}
+	return trimTail(lines)
+}
+
+// extrasLines returns the user's own entries of the current hosts file: lines that
+// are neither part of the stored downloaded list nor of any preset block
+// (router: _hosts_extras).
+func extrasLines(cur []string, baseText string) []string {
+	known := map[string]bool{}
+	for _, l := range strings.Split(strings.ReplaceAll(baseText, "\r", ""), "\n") {
+		known[norm(l)] = true
+	}
+	for _, id := range Order {
+		ls, err := blockLines(id)
+		if err != nil {
+			continue
+		}
+		for _, l := range ls {
+			known[norm(l)] = true
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, l := range cur {
+		k := norm(l)
+		if k == "" || strings.HasPrefix(k, "#") || known[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+// applyList installs a downloaded list: it becomes the stored base, the enabled
+// preset blocks are laid on top and the result is written to hosts. A manual
+// replace also moves a running auto-update to the new list (router behaviour).
+func applyList(region, text string, extras []string) (int, error) {
+	on := enabledIDs(readLines())
+	if err := app.WriteText(basePath(), text); err != nil {
+		return 0, err
+	}
+	if err := write(compose(text, on, extras)); err != nil {
+		return 0, err
+	}
+	if st, ok := autoGet(); ok {
+		st.Src, st.Last, st.Err = region, time.Now().Unix(), ""
+		autoPut(st)
+	}
+	return len(on), nil
+}
+
+// ReplaceGeoHide replaces hosts entirely with a downloaded list (GeoHide EU/US or
+// dns.malw.link); the enabled preset blocks survive on top of the list.
+func ReplaceGeoHide(ctx context.Context, region string) error {
+	t, err := fetchList(ctx, region)
+	if err != nil {
+		return err
+	}
+	_, err = applyList(region, t, nil)
+	return err
+}
+
+// SetAuto switches the daily refresh of the current list (router: hosts_auto).
+func SetAuto(on bool) (StatusInfo, error) {
+	if !on {
+		autoClear()
+		return Status(), nil
+	}
+	src := srcOf(app.ReadText(Path()))
+	if _, ok := listURLs[src]; !ok {
+		return StatusInfo{}, fmt.Errorf("сначала замените hosts на один из готовых списков выше")
+	}
+	if baseSrc() != src {
+		drop := map[string]bool{}
+		for _, id := range Order {
+			ls, err := blockLines(id)
+			if err != nil {
+				continue
+			}
+			for _, l := range ls {
+				drop[norm(l)] = true
+			}
+		}
+		var base []string
+		for _, l := range readLines() {
+			if !drop[norm(l)] {
+				base = append(base, l)
+			}
+		}
+		if err := app.WriteText(basePath(), strings.Join(trimTail(base), "\n")); err != nil {
+			return StatusInfo{}, err
+		}
+	}
+	st, _ := autoGet()
+	st.Src, st.Err = src, ""
+	st.Min = int(time.Now().Unix()/7%50) + 5
+	autoPut(st)
+	app.Logf("Hosts: список %s будет обновляться раз в сутки", srcName(src))
+	return Status(), nil
+}
+
+// Due reports whether the daily hosts refresh should run at this minute: ~04:MM,
+// the minute fixed when auto-update was enabled, like the router's cron line.
+func Due(now time.Time) bool {
+	st, ok := autoGet()
+	if !ok {
+		return false
+	}
+	if _, ok := listURLs[st.Src]; !ok {
+		return false
+	}
+	if now.Hour() != 4 || now.Minute() != st.Min {
+		return false
+	}
+	if st.Last > 0 {
+		lt := time.Unix(st.Last, 0)
+		if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
+			return false
+		}
+	}
+	return true
+}
+
+var tickBusy atomic.Bool
+
+// AutoTick is the daily refresh itself (router: hosts_auto_tick): a fresh copy of
+// the list with the preset blocks and the user's own lines carried over. Any
+// failure keeps the previous list and is remembered in the auto state.
+func AutoTick(ctx context.Context) {
+	if !tickBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer tickBusy.Store(false)
+	st, ok := autoGet()
+	if !ok {
+		return
+	}
+	if _, ok := listURLs[st.Src]; !ok {
+		autoClear()
+		return
+	}
+	if srcOf(app.ReadText(Path())) != st.Src {
+		autoClear()
+		app.Remove(basePath())
+		app.Logf("Hosts: список %s в hosts заменён вручную — ежедневное обновление выключено", srcName(st.Src))
+		return
+	}
+	baseText, _ := readBase()
+	cur := readLines()
+	ex := extrasLines(cur, baseText)
+	t, err := fetchList(ctx, st.Src)
+	if err != nil {
+		st.Err = err.Error()
+		autoPut(st)
+		app.Logf("Hosts: свежий список %s не скачался — остался прежний", srcName(st.Src))
+		return
+	}
+	out := compose(t, enabledIDs(cur), ex)
+	_ = app.WriteText(basePath(), t)
+	if strings.Join(out, "\n") != strings.Join(trimTail(cur), "\n") {
+		if err := write(out); err != nil {
+			st.Err = err.Error()
+			autoPut(st)
+			return
+		}
+		msg := "Hosts: список " + srcName(st.Src) + " обновлён"
+		if len(enabledIDs(cur)) > 0 {
+			msg += ", отмеченные сервисы добавлены поверх"
+		}
+		if len(ex) > 0 {
+			msg += ", ваши записи сохранены"
+		}
+		app.Logf("%s", msg)
+	}
+	st.Last, st.Err = time.Now().Unix(), ""
+	autoPut(st)
+}
+
+// Reset returns the stock Windows hosts file and drops the list/auto state.
+func Reset() error {
+	autoClear()
+	app.Remove(basePath())
+	return write(strings.Split(defaultHosts, "\n"))
+}
 
 const editMax = 4 << 20
 

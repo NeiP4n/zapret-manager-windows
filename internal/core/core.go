@@ -11,6 +11,7 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/byetube"
 	"github.com/zapretmanager/zmwin/internal/doh"
+	"github.com/zapretmanager/zmwin/internal/hosts"
 	"github.com/zapretmanager/zmwin/internal/osx"
 	"github.com/zapretmanager/zmwin/internal/routing"
 	"github.com/zapretmanager/zmwin/internal/tg"
@@ -91,6 +92,10 @@ func scheduler(ctx context.Context) {
 			lastMinute = minute
 			safe("tg", tg.Tick)
 			safe("routing", func() { routing.Tick(ctx, now) })
+			// daily hosts list refresh (hosts_auto_tick): ~04:MM, minute fixed at enable time
+			if hosts.Due(now) {
+				go safe("hosts", func() { hosts.AutoTick(ctx) })
+			}
 			if time.Since(lastDNS) > time.Minute {
 				lastDNS = time.Now()
 				safe("doh", doh.Watch)

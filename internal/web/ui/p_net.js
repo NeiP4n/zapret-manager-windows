@@ -6,7 +6,7 @@ ZM.page('hosts', {
   async render() {
     const s = await ZM.api('hosts_status');
     const items = s.items.map(i => tog('h_' + i.id, esc(i.title), `${i.count} записей`, i.enabled, 'htog', { id: i.id })).join('');
-    return `${s.geohide ? notice('info', `hosts заменён списком GeoHide DNS (${esc(s.geohide.toUpperCase())}) — блоки ниже могут не совпадать.`) : ''}
+    return `${s.geohide ? notice('info', `hosts заменён списком ${s.geohide === 'malw' ? 'dns.malw.link' : 'GeoHide DNS (' + esc(s.geohide.toUpperCase()) + ')'} — блоки ниже могут не совпадать.`) : ''}
     <div class="zm-cards c2">
       ${card('Готовые блоки', `<p class="hint">Адреса сервисов, у которых по DNS приходит блокировка или заглушка. Каждый домен пишется отдельной строкой (Windows читает не больше 9 имён в строке).</p>${items}`)}
       <div style="display:flex;flex-direction:column;gap:14px">
@@ -14,8 +14,12 @@ ZM.page('hosts', {
         <div class="zm-actions">${btn('edit', 'Редактировать')}${btn('reset', 'Вернуть стандартный', 'dng')}</div>
         <div id="hed"></div>
         <p class="hint">Если антивирус блокирует запись hosts, добавьте исключение для папки Zapret Manager.</p>`)}
-      ${card('GeoHide DNS', `<p class="hint">Полностью заменит hosts списком GeoHide (сотни сервисов через их прокси-адреса). Ваши записи и блоки выше пропадут.</p>
-        <div class="grid-btns">${btn('geo', 'Европа', '', { r: 'eu' })}${btn('geo', 'США', '', { r: 'us' })}</div>`)}
+      ${card('GeoHide / MALW', `<p class="hint">Полностью заменит hosts готовым списком (сотни сервисов через прокси-адреса). Включённые блоки выше сохранятся поверх списка.</p>
+        <div class="grid-btns">${btn('geo', 'Европа', '', { r: 'eu' })}${btn('geo', 'США', '', { r: 'us' })}${btn('geo', 'MALW', '', { r: 'malw' })}</div>
+        <hr class="zm-sep">
+        ${tog('h_auto', 'Обновлять раз в сутки', 'Ночью (~04:00) скачивается свежий список; блоки и ваши записи из редактора сохраняются', !!s.auto, 'hauto')}
+        ${s.auto ? row('Список', `${s.auto === 'malw' ? 'dns.malw.link' : 'GeoHide ' + esc(s.auto.toUpperCase())} · обновлено: ${when(s.auto_last)}`) : ''}
+        ${s.auto_err ? `<p class="hint" style="color:var(--bad)">Ошибка обновления: ${esc(s.auto_err)}</p>` : ''}`)}
       </div>
     </div>`;
   },
@@ -29,7 +33,8 @@ ZM.page('hosts', {
     },
     save() { ZM.call('hosts_file_set', { content: val('htext') }, { ok: 'hosts сохранён, кэш DNS сброшен' }); },
     async reset() { if (await ZM.confirm('Вернуть стандартный hosts?', 'Будут удалены все блоки, GeoHide и ваши записи.', 'Вернуть', true)) ZM.call('hosts_reset', {}, { ok: 'hosts восстановлен' }); },
-    async geo(b) { if (await ZM.confirm('Заменить hosts на GeoHide?', 'Файл будет полностью заменён. Вернуть обычный можно кнопкой «Вернуть стандартный».', 'Заменить', true)) ZM.call('hosts_geohide', { region: b.dataset.r }, { ok: 'hosts заменён на GeoHide' }); },
+    async geo(b) { if (await ZM.confirm('Заменить hosts готовым списком?', 'Файл будет заменён скачанным списком; включённые блоки сохранятся поверх него. Вернуть обычный можно кнопкой «Вернуть стандартный».', 'Заменить', true)) ZM.call('hosts_geohide', { region: b.dataset.r }, { ok: 'hosts заменён' }); },
+    hauto(b) { ZM.call('hosts_auto', { mode: b.checked ? 'on' : 'off' }, { ok: b.checked ? 'Автообновление включено' : 'Автообновление выключено' }); },
   },
 });
 

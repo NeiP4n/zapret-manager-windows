@@ -370,6 +370,7 @@ func register() {
 		return M{"enabled": on}, err
 	})
 	reg("hosts_geohide", func(ctx context.Context, a Args) (any, error) { return nil, hosts.ReplaceGeoHide(ctx, a.S("region")) })
+	reg("hosts_auto", func(ctx context.Context, a Args) (any, error) { return hosts.SetAuto(a.S("mode") == "on") })
 	reg("hosts_reset", func(ctx context.Context, a Args) (any, error) { return nil, hosts.Reset() })
 	reg("hosts_file_get", func(ctx context.Context, a Args) (any, error) {
 		t, err := hosts.FileGet()
