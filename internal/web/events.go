@@ -70,6 +70,7 @@ var eventLabels = map[string]string{
 	"bt_action:start":        "ByeTube запущен",
 	"bt_action:stop":         "ByeTube остановлен",
 	"bt_config":              "ByeTube: настройки изменены",
+	"bt_auto":                "ByeTube: ежедневный автоподбор переключён",
 	"quic_toggle":            "Блокировка QUIC переключена",
 	"ipv6_toggle":            "IPv6 в Zapret переключён",
 	"expert_toggle":          "Expert mode переключён",

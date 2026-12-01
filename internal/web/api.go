@@ -475,6 +475,17 @@ func register() {
 		return M{"output": out}, err
 	})
 	reg("versions", func(ctx context.Context, a Args) (any, error) { return Versions(a.B("refresh")), nil })
+	// data labels for the System page (П12): strategy lists + the blob registry
+	reg("lists_info", func(ctx context.Context, a Args) (any, error) {
+		b := zapret.Blobs2Get()
+		have := 0
+		for _, it := range b.Items {
+			if it.Have {
+				have++
+			}
+		}
+		return M{"lists": zapret.ListsInfo(), "blobs": M{"total": b.Total, "enabled": b.Enabled, "have": have}}, nil
+	})
 
 	// ---------- платформа (П11): события, «Всё напрямую», бэкап, расписания, «Что нового» ----------
 	reg("events", func(ctx context.Context, a Args) (any, error) {
@@ -666,6 +677,7 @@ func register() {
 		return job("bytetube_test", "Тест стратегий ByeDPI", func(j *app.Job) error { return byetube.RunTest(j, extra) })
 	})
 	reg("bt_results", func(ctx context.Context, a Args) (any, error) { return M{"rows": byetube.Results()}, nil })
+	reg("bt_auto", func(ctx context.Context, a Args) (any, error) { return nil, byetube.SetAuto(a.B("on")) })
 
 	// ---------- routing: Steer / Forkozz / Mixomo ----------
 	reg("rt_status", func(ctx context.Context, a Args) (any, error) { return routing.Status(), nil })

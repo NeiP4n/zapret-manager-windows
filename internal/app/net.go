@@ -27,7 +27,8 @@ var Mirrors = []struct{ ID, Name, Prefix string }{
 	{"direct", "Напрямую (GitHub)", ""},
 	{"ghproxy", "gh-proxy.org", "https://gh-proxy.org/"},
 	{"ghfast", "ghfast.top", "https://ghfast.top/"},
-	{"ghllkk", "gh.llkk.cc", "https://gh.llkk.cc/"},
+	// gh.llkk.cc removed in П12: the mirror is dead (connection fails
+	// outright, checked 2026-12-01; gh-proxy.org and ghfast.top answer).
 }
 
 // Mirrored rewrites github URLs through the selected mirror.

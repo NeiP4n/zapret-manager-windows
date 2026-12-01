@@ -3,6 +3,7 @@ package zapret
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -123,6 +124,34 @@ func VRangeLabel() string {
 		return fmt.Sprintf("v%d", ids[0])
 	}
 	return fmt.Sprintf("v%d–v%d", ids[0], ids[len(ids)-1])
+}
+
+// StrListInfo is one downloadable strategy list as the System page labels
+// it (П12): how many strategies it currently offers and when the local copy
+// was downloaded (At = 0 — no local copy, the baked fallback set is in use).
+type StrListInfo struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+	At    int64  `json:"at"`
+}
+
+// ListsInfo labels every downloadable strategy list (v, Discord, YouTube,
+// gVideo, Flowseal) from the files actually on disk.
+func ListsInfo() []StrListInfo {
+	info := func(name, file string, count int) StrListInfo {
+		li := StrListInfo{Name: name, Count: count}
+		if fi, err := os.Stat(file); err == nil {
+			li.At = fi.ModTime().Unix()
+		}
+		return li
+	}
+	return []StrListInfo{
+		info("Стратегии v (StrV)", vFile(), len(VList())),
+		info("Стратегии Discord (StrDiscord)", dvFile(), len(DvList())),
+		info("Стратегии YouTube (StrYoutube)", youtubeFile(), len(YoutubeList())),
+		info("Стратегии gVideo (StrGVideo)", gvideoFile(), len(GVideoList())),
+		info("Стратегии Flowseal", flowsealFile(), len(FlowsealList())),
+	}
 }
 
 // DownloadV fetches the StrV strategy list (router: _str_fetch StrV, part of

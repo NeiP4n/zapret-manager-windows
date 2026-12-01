@@ -126,6 +126,13 @@ func scheduler(ctx context.Context) {
 					_ = app.StartJob("strategy_test", "Автоподбор стратегии", zapret.AutoBest)
 				}
 			}
+			// daily ByeDPI auto-selection (П12): ~04:MM, the minute and the
+			// once-a-day guard live in byetube.Due
+			if byetube.Due(now) && byetube.Installed() && !s.DirectAll {
+				if _, busy := app.BusyJob(); !busy {
+					_ = app.StartJob("byetube_auto", "Автоподбор ByeDPI", byetube.AutoPick)
+				}
+			}
 		}
 	}
 }

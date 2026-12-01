@@ -287,6 +287,16 @@ ZM.page('tgproxy', {
 });
 
 // ---------------- ByeTube ----------------
+function btAutoText(e) {
+  switch (e.result) {
+    case 'applied': return 'применена новая стратегия' + (e.total ? ` — открылось ${e.best_ok}/${e.total}` : '');
+    case 'kept': return 'оставлена текущая' + (e.total ? ` (лучшая дала ${e.best_ok}/${e.total})` : '');
+    case 'none': return 'стратегию определить не удалось — оставлена текущая';
+    case 'error': return 'ошибка запуска';
+    default: return e.result || '';
+  }
+}
+
 ZM.page('bytetube', {
   title: 'ByeTube',
   dot: d => d && d.bytetube.installed ? (d.bytetube.running ? 'ok' : 'bad') : '',
@@ -296,6 +306,7 @@ ZM.page('bytetube', {
       <p class="hint">Если YouTube уже работает через Zapret, ByeTube не нужен. Если нет — попробуйте его: другой способ обхода иногда срабатывает там, где winws не справляется.</p>
       <div class="zm-actions">${btn('install', 'Установить ByeTube', 'pri')}</div>`, badge('off', 'не установлен'));
     const c = s.config, res = await ZM.api('bt_results');
+    const au = s.auto || {};
     const preset = (s.presets.find(p => p.Opts === c.opts) || {}).ID || 'custom';
     const rows = (res.rows || []).slice(0, 15).map((r, i) => `<tr class="${i === 0 && r.ok ? 'best' : ''}"><td class="mono" style="font-size:12px">${esc(r.opts)}</td><td class="nowrap"><b>${r.ok}</b>/${r.total}</td><td>${btn('use', 'Применить', 'sm', { o: r.opts })}</td></tr>`).join('');
     return `<div class="zm-cards c2">
@@ -315,7 +326,13 @@ ZM.page('bytetube', {
         ${field('Дополнительные стратегии (по одной в строке)', `<textarea class="mono" id="bExtra" style="min-height:70px"></textarea>`)}
         <div class="zm-actions">${btn('test', 'Запустить подбор', 'pri')}</div>
         ${rows ? `<div class="scroll"><table class="zm"><tr><th>Параметры</th><th>Открылось</th><th></th></tr>${rows}</table></div>` : ''}`)}
-    </div>`;
+    </div>
+    ${card('Ежедневный автоподбор', `
+      <p class="hint">Раз в сутки, около 04:00, панель сама прогоняет подбор стратегий ByeDPI и применяет лучшую — только если она заметно лучше текущей (не меньше 2 адресов или 5%). Кандидаты проверяются во временных экземплярах, основной прокси не трогается.</p>
+      ${row('Сейчас', au.on ? badge('ok', 'каждый день около ' + esc(au.at || '')) : badge('off', 'выключен'))}
+      ${au.last ? row('Последний запуск', when(au.last) + (au.err ? ' — ошибка: ' + esc(au.err) : '')) : ''}
+      <div class="zm-actions">${au.on ? btn('autooff', 'Выключить') : btn('autoon', 'Включить', 'pri')}</div>
+      ${(au.log || []).length ? `<hr class="zm-sep"><p class="hint">Журнал автоподбора (последние 5)</p>${(au.log || []).map(e => row(when(e.at), btAutoText(e))).join('')}` : ''}`)}`;
   },
   cfg(opts) { return { port: +val('bPort'), opts: opts || val('bOpts'), default_domains: val('bDef'), custom_domains: val('bCustom'), pac: val('bPac') }; },
   act: {
@@ -328,5 +345,7 @@ ZM.page('bytetube', {
     save() { ZM.call('bt_config', { config: this.cfg() }, { ok: 'Сохранено' }); },
     use(b) { ZM.call('bt_config', { config: this.cfg(b.dataset.o) }, { ok: 'Стратегия применена' }); },
     test() { ZM.call('bt_test', { extra: val('bExtra') }, { title: 'Подбор стратегии ByeDPI' }); },
+    autoon() { ZM.call('bt_auto', { on: true }, { ok: 'Ежедневный автоподбор включён' }); },
+    autooff() { ZM.call('bt_auto', { on: false }, { ok: 'Ежедневный автоподбор выключен' }); },
   },
 });

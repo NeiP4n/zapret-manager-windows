@@ -50,6 +50,12 @@ type Config struct {
 	PAC        bool              `json:"pac"`
 	Version    string            `json:"version"`
 	PrevPAC    map[string]string `json:"prev_pac,omitempty"`
+	// Daily auto-selection (П12, router 4.86): AutoOn switches it, AutoMin is
+	// the fixed minute of the ~04:MM run, AutoLast/AutoErr — the last outcome.
+	AutoOn   bool   `json:"auto"`
+	AutoMin  int    `json:"auto_min"`
+	AutoLast int64  `json:"auto_last"`
+	AutoErr  string `json:"auto_err,omitempty"`
 }
 
 var (
@@ -218,12 +224,13 @@ type StatusInfo struct {
 	Domains   int           `json:"domains"`
 	PACURL    string        `json:"pac_url"`
 	Default   []string      `json:"default_list"`
+	Auto      AutoInfo      `json:"auto"`
 }
 
 func Status() StatusInfo {
 	c := load()
 	st := StatusInfo{Installed: Installed(), Config: c, Proc: osx.ProcStatus(procName), Presets: Presets,
-		Domains: len(Domains()), Default: defaultDomains}
+		Domains: len(Domains()), Default: defaultDomains, Auto: autoInfo(c)}
 	st.Config.PrevPAC = nil
 	st.Running = st.Proc.Running
 	if PACURL != nil {

@@ -26,6 +26,7 @@ ZM.page('system', {
     ${card('Zapret Manager', `<div class="zm-row">Версия <b>${esc(i.version)}</b>${ZM.self ? (ZM.self.newer ? ' ' + badge('warn', 'доступна ' + ZM.self.latest) : ZM.self.latest ? ' ' + badge('ok', 'последняя') : '') : ''}</div>
       <div class="zm-actions">${ZM.self && ZM.self.newer ? `<button class="btn pri" data-selfupd="1">Обновить до ${esc(ZM.self.latest)}</button>` : ''}${btn('selfchk', 'Проверить обновления')}</div>`)}
     ${card('Версии компонентов', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Нажмите «Проверить», чтобы сравнить с последними релизами.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}
+    ${card('Списки и блобы', await listsHtml())}
     ${card('Резервная копия настроек', `<div id="bkp">${await backupsHtml()}</div>
       <div class="zm-actions">${btn('bkcreate', 'Создать копию', 'pri')}${btn('bkup', 'Загрузить копию (.zmb)')}<input type="file" id="bkfile" accept=".zmb,.zip" hidden></div>
       <p class="hint">Копия — файл .zmb: настройки, стратегии и конфиги туннелей AmneziaWG. Перед рискованными действиями (восстановление, обновление программы, удаление Zapret) панель делает автобэкап сама; автоматических копий хранится 5. Перед восстановлением видны различия с текущими настройками.</p>`)}
@@ -107,6 +108,18 @@ ZM.page('system', {
 });
 
 // ---------- резервная копия и расписание обновлений (П11) ----------
+// Подписи скачиваемых данных (П12): когда список скачан и сколько в нём
+// стратегий; без локальной копии работает встроенный набор.
+async function listsHtml() {
+  const r = await ZM.api('lists_info').catch(() => null);
+  if (!r) return '<p class="hint">Не удалось прочитать состояние списков.</p>';
+  const rows = (r.lists || []).map(li => row(esc(li.name),
+    li.at ? `скачан ${when(li.at)} · стратегий: ${li.count}` : `встроенный набор · стратегий: ${li.count}`)).join('');
+  const b = r.blobs || {};
+  return `${rows}${row('Блобы Zapret2', `включено ${b.enabled || 0} из ${b.total || 0} · файлов на месте: ${b.have || 0}`)}
+    <p class="hint">Списки обновляются кнопками на странице Zapret; блобы проверяются и докачиваются в карточке «Блобы» на странице Zapret2.</p>`;
+}
+
 async function backupsHtml() {
   const r = await ZM.api('backup_list').catch(() => ({ items: [] }));
   const items = r.items || [];
