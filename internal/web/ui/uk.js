@@ -1,11 +1,12 @@
 'use strict';
-// ULTRAKILL skin engine: blood, screen shake, style meter, damage flash, HUD and user art slots.
-// Everything is drawn procedurally; game art comes only from the user's own Steam cache / uploads.
+// ULTRAKILL skin engine (pastel edition): style meter, bonus pops, soft vignette, HUD and user art slots.
+// The game's rank palette, softened to pastels; no gore, no screen shake — comfort first.
+// Game art comes only from the user's own Steam cache / uploads.
 
 const UK = {
   on: false, points: 0, rankIdx: -1, art: {}, last: 0, combo: 0,
-  RANKS: [['D', 'Destructive', '#2f9bff'], ['C', 'Chaotic', '#4dff7c'], ['B', 'Brutal', '#ffd21e'], ['A', 'Anarchic', '#ff8a1e'],
-    ['S', 'Supreme', '#ff1e1e'], ['SS', 'SSadistic', '#ff1e1e'], ['SSS', 'SSShitstorm', '#ff1e1e'], ['ULTRAKILL', '', '#ffd700']],
+  RANKS: [['D', 'Destructive', '#8fc7ff'], ['C', 'Chaotic', '#a5e8b0'], ['B', 'Brutal', '#ffe08a'], ['A', 'Anarchic', '#ffb37e'],
+    ['S', 'Supreme', '#ff9d9d'], ['SS', 'SSadistic', '#ff9d9d'], ['SSS', 'SSShitstorm', '#ff9d9d'], ['ULTRAKILL', '', '#ffe27a']],
   BONUS: ['+PARRY', '+RICOSHOT', '+DISRESPECT', '+LIMB HIT', '+FRIED', '+INSTAKILL', '+CHARGEBACK', '+SPLATTERED', '+BIG KILL', '+STYLE'],
   STEP: 120,
 
@@ -79,71 +80,22 @@ const UK = {
     document.documentElement.classList.toggle('uk-has-logo', !!this.art.logo);
   },
 
-  // ---------- blood ----------
-  splat(ctx, x, y, size, alpha) {
-    const reds = ['#5a0000', '#7a0000', '#8f0505', '#a30000', '#600000', '#3a0000'];
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = reds[Math.floor(Math.random() * reds.length)];
-    ctx.beginPath();
-    const pts = 14 + Math.floor(Math.random() * 10);
-    for (let i = 0; i <= pts; i++) {
-      const a = i / pts * Math.PI * 2, r = size * (0.55 + Math.random() * 0.6);
-      const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    }
-    ctx.closePath(); ctx.fill();
-    const drops = 10 + Math.floor(size / 2);
-    for (let i = 0; i < drops; i++) {
-      const a = Math.random() * Math.PI * 2, d = size * (1 + Math.random() * 3.2), r = Math.max(1, size * (0.05 + Math.random() * 0.22));
-      ctx.beginPath(); ctx.ellipse(x + Math.cos(a) * d, y + Math.sin(a) * d, r, r * (0.6 + Math.random()), a, 0, Math.PI * 2); ctx.fill();
-      if (Math.random() < 0.35) { // streak
-        ctx.lineWidth = Math.max(1, r * 0.8); ctx.strokeStyle = ctx.fillStyle;
-        ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * size * 0.8, y + Math.sin(a) * size * 0.8); ctx.lineTo(x + Math.cos(a) * d, y + Math.sin(a) * d); ctx.stroke();
-      }
-    }
-    ctx.restore();
-  },
-  drip(ctx, x, y, len) {
-    ctx.save(); ctx.fillStyle = '#6e0000'; ctx.globalAlpha = 0.85;
-    const w = 2 + Math.random() * 4;
-    ctx.fillRect(x - w / 2, y, w, len);
-    ctx.beginPath(); ctx.arc(x, y + len, w * 0.9, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  },
   hit(x, y, power) {
-    const b = this.blood.getContext('2d'), s = this.stains.getContext('2d');
-    this.splat(b, x, y, 16 * power + Math.random() * 14, 0.95);
-    this.splat(s, x + (Math.random() - .5) * 30, y + (Math.random() - .5) * 30, 12 * power + Math.random() * 12, 0.4);
-    if (Math.random() < 0.5) this.drip(s, x + (Math.random() - .5) * 40, y, 20 + Math.random() * 80);
-    this.bloodAlpha = 1; this.bloodAt = Date.now();
-    this.shake(power * 4);
+    // pastel edition: a click earns style points only — no blood, no shake
     this.style(18 * power);
   },
   drawGore() {
-    // ambient gore on the page edges so the screen never looks clean
-    const s = this.stains.getContext('2d');
-    for (let i = 0; i < 9; i++) {
-      const edge = Math.random() < .5;
-      const x = edge ? (Math.random() < .5 ? Math.random() * 120 : innerWidth - Math.random() * 120) : Math.random() * innerWidth;
-      const y = edge ? Math.random() * innerHeight : (Math.random() < .5 ? Math.random() * 90 : innerHeight - Math.random() * 90);
-      this.splat(s, x, y, 18 + Math.random() * 40, 0.3);
-    }
-    for (let i = 0; i < 14; i++) this.drip(s, Math.random() * innerWidth, 0, 30 + Math.random() * 160);
+    // pastel edition: the screen stays clean — no ambient gore
   },
   shake(px) {
-    const el = document.querySelector('.zm-main');
-    if (!el) return;
-    el.animate([{ transform: `translate(${px}px,${-px / 2}px)` }, { transform: `translate(${-px}px,${px / 2}px)` }, { transform: `translate(${px / 2}px,0)` }, { transform: 'none' }], { duration: 180 });
+    // pastel edition: screen shake removed for comfort; kept as a no-op for callers
   },
   damage() {
+    // soft rose vignette (see #ukFlash in style.css) instead of the damage flash
     const f = document.getElementById('ukFlash');
     f.classList.remove('hit'); void f.offsetWidth; f.classList.add('hit');
-    this.shake(14);
     this.points = Math.max(0, this.points - 240);
-    this.pop('-HURT', '#ff1e1e');
-    for (let i = 0; i < 4; i++) this.splat(this.blood.getContext('2d'), Math.random() * innerWidth, Math.random() * innerHeight, 30 + Math.random() * 40, 0.8);
-    this.bloodAlpha = 1; this.bloodAt = Date.now();
+    this.pop('-HURT', '#ff9d9d');
   },
 
   // ---------- style ----------
@@ -176,13 +128,6 @@ const UK = {
   },
   tick() {
     if (!this.on) return;
-    // fade fresh blood off the top layer
-    // fresh blood hangs for ~2.5 s, then slowly drains away (stains stay on the background)
-    if (this.bloodAlpha > 0 && Date.now() - this.bloodAt > 2500) {
-      const c = this.blood, x = c.getContext('2d');
-      x.save(); x.globalCompositeOperation = 'destination-out'; x.fillStyle = 'rgba(0,0,0,0.035)'; x.fillRect(0, 0, c.width, c.height); x.restore();
-      this.bloodAlpha -= 0.02;
-    }
     // style decays like in the game, never below what the running arsenal earns
     const floor = this.base();
     if (Date.now() - this.last > 1500) this.points = Math.max(floor, this.points - 3);
@@ -193,7 +138,7 @@ const UK = {
     const r = document.getElementById('ukRank'), n = document.getElementById('ukRankName'), bar = document.getElementById('ukBar');
     if (!r) return;
     if (idx !== this.rankIdx) {
-      if (idx > this.rankIdx && this.rankIdx >= 0) { this.pop('RANK UP', col); this.shake(6); }
+      if (idx > this.rankIdx && this.rankIdx >= 0) { this.pop('RANK UP', col); }
       this.rankIdx = idx;
       const slot = 'rank_' + rk.toLowerCase();
       if (this.art[slot]) r.innerHTML = `<img src="/skin/ultrakill/${slot}" alt="${rk}" style="height:56px;vertical-align:bottom">`; else r.textContent = rk;
