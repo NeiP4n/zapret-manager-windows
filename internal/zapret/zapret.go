@@ -393,7 +393,7 @@ func Install(j *app.Job) error {
 	j.Say("==> Скачиваем %s", url)
 	if err := app.Download(ctx, url, zip, 5, j); err != nil {
 		if defenderBlockedErr(err) {
-			return defenderInstallErr("zapret", err)
+			return defenderJobErr(j, "zapret", err)
 		}
 		return fmt.Errorf("не удалось скачать архив — проверьте соединение с GitHub или смените зеркало в «Системе»")
 	}
@@ -422,7 +422,7 @@ func Install(j *app.Job) error {
 	})
 	if err != nil {
 		if defenderBlockedErr(err) {
-			return defenderInstallErr("zapret", err)
+			return defenderJobErr(j, "zapret", err)
 		}
 		return fmt.Errorf("ошибка распаковки: %v", err)
 	}

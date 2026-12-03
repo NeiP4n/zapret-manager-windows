@@ -21,6 +21,7 @@ type Job struct {
 	running bool
 	failed  bool
 	errText string
+	action  string
 	started time.Time
 	ended   time.Time
 }
@@ -44,6 +45,18 @@ func (j *Job) Ctx() context.Context { return j.ctx }
 // Stopped reports whether cancellation was requested.
 func (j *Job) Stopped() bool { return j.ctx.Err() != nil }
 
+// SetAction records a follow-up action the panel offers for this job in the
+// job dialog once the job ends (e.g. "defender:zapret" — the dialog renders
+// the remedy button right in the same window). Set by the job function
+// itself; empty means no offer. The action is part of JobStatus, so it is
+// bound to THIS job's outcome — not to any persistent state that could go
+// stale and offer the action for an unrelated failure.
+func (j *Job) SetAction(a string) {
+	j.mu.Lock()
+	j.action = a
+	j.mu.Unlock()
+}
+
 // Write lets a Job be used as an io.Writer for child process output.
 func (j *Job) Write(p []byte) (int, error) {
 	s := strings.TrimRight(strings.ReplaceAll(string(p), "\r", ""), "\n")
@@ -59,6 +72,7 @@ type JobStatus struct {
 	Running  bool   `json:"running"`
 	Failed   bool   `json:"failed"`
 	Error    string `json:"error,omitempty"`
+	Action   string `json:"action,omitempty"`
 	Exists   bool   `json:"exists"`
 	Started  int64  `json:"started"`
 	Ended    int64  `json:"ended"`
@@ -182,7 +196,7 @@ func JobState(name string) JobStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := JobStatus{Name: name, Label: j.Label, Running: j.running, Failed: j.failed, Error: j.errText,
-		Exists: true, Started: j.started.Unix(), LogLines: len(j.lines)}
+		Action: j.action, Exists: true, Started: j.started.Unix(), LogLines: len(j.lines)}
 	if !j.ended.IsZero() {
 		st.Ended = j.ended.Unix()
 	}

@@ -63,30 +63,68 @@ const ZM = {
     });
   },
 
-  // jobDialog shows a live log of a background job until it ends.
+  // jobDialog shows a live log of a background job until it ends. A job that
+  // ends with a follow-up action (state.action, e.g. "defender:zapret") gets
+  // that action as a button right in this dialog — the error text in the log
+  // names the button, so it must exist in the same window (in 1.2.1 it only
+  // existed in the install card behind the dialog). Pressing it starts the
+  // follow-up job and the dialog tails the new job without closing.
   jobDialog(job, title) {
     return new Promise(res => {
-      const d = this.modal(`<h3><span class="spin" id="jspin"></span> ${esc(title)}</h3><pre class="log" id="jlog"></pre>
-        <div class="zm-actions"><button class="btn dng" data-x="cancel">Прервать</button><button class="btn pri" data-x="close" disabled>Закрыть</button></div>`);
+      const d = this.modal(`<h3><span class="spin" id="jspin"></span> <span id="jtitle">${esc(title)}</span></h3><pre class="log" id="jlog"></pre>
+        <div class="zm-actions"><button class="btn pri" data-x="defallow" style="display:none">Разрешить в Защитнике и повторить</button><button class="btn dng" data-x="cancel">Прервать</button><button class="btn pri" data-x="close" disabled>Закрыть</button></div>`);
       const log = d.querySelector('#jlog');
-      let from = 0, done = false;
+      const spinEl = d.querySelector('#jspin');
+      const titleEl = d.querySelector('#jtitle');
+      const defBtn = d.querySelector('[data-x=defallow]');
+      const cancelBtn = d.querySelector('[data-x=cancel]');
+      const closeBtn = d.querySelector('[data-x=close]');
+      let cur = job, from = 0, done = false, action = '';
+      const follow = (jobName, jobTitle) => {
+        cur = jobName; from = 0; done = false; action = '';
+        if (jobTitle) titleEl.textContent = jobTitle;
+        spinEl.style.display = '';
+        defBtn.style.display = 'none';
+        cancelBtn.disabled = false;
+        closeBtn.disabled = true;
+        tick();
+      };
       d.addEventListener('click', async e => {
         const x = e.target.dataset.x;
-        if (x === 'cancel' && !done) { await this.api('jobs_cancel', { job }).catch(() => {}); }
+        if (x === 'cancel' && !done) { await this.api('jobs_cancel', { job: cur }).catch(() => {}); }
         if (x === 'close' && done) { this.closeModal(); res(); }
+        if (x === 'defallow' && done && action) {
+          const z2 = action === 'defender:zapret2';
+          defBtn.disabled = true;
+          try {
+            const r = await this.api(z2 ? 'z2_action' : 'zapret_action', { action: 'defender_allow' });
+            if (r && r.job) {
+              log.insertAdjacentHTML('beforeend', '\n');
+              follow(r.job, z2 ? 'Исключение Защитника и установка Zapret2' : 'Исключение Защитника и установка Zapret');
+            } else {
+              defBtn.disabled = false;
+            }
+          } catch (err) {
+            log.insertAdjacentHTML('beforeend', `<span class="e">${esc(err.message)}</span>\n`);
+            log.scrollTop = log.scrollHeight;
+            defBtn.disabled = false;
+          }
+        }
       });
       const tick = async () => {
         let r;
-        try { r = await this.api('log_tail', { job, from }); } catch (e) { log.insertAdjacentHTML('beforeend', `<span class="e">${esc(e.message)}</span>\n`); }
+        try { r = await this.api('log_tail', { job: cur, from }); } catch (e) { log.insertAdjacentHTML('beforeend', `<span class="e">${esc(e.message)}</span>\n`); }
         if (r) {
           for (const l of r.lines || []) log.insertAdjacentHTML('beforeend', fmtLog(l) + '\n');
           from += (r.lines || []).length;
           log.scrollTop = log.scrollHeight;
           if (!r.state.running) {
             done = true;
-            d.querySelector('#jspin').remove();
-            d.querySelector('[data-x=cancel]').disabled = true;
-            const c = d.querySelector('[data-x=close]'); c.disabled = false; c.focus();
+            action = r.state.action || '';
+            spinEl.style.display = 'none';
+            cancelBtn.disabled = true;
+            closeBtn.disabled = false; closeBtn.focus();
+            if (action.startsWith('defender:')) defBtn.style.display = '';
             log.insertAdjacentHTML('beforeend', r.state.failed ? `<span class="e">Операция завершилась с ошибкой</span>` : `<span class="k">Готово</span>`);
             log.scrollTop = log.scrollHeight;
             return;

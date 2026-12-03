@@ -81,12 +81,26 @@ func DefenderBlocked2() bool { return defenderFlags().Zapret2 }
 
 // defenderInstallErr records the block and returns the user-facing error for a
 // Defender-blocked install: what happened, that the antivirus stays on, and
-// where the confirmation button is.
+// the confirmation button it names. The text deliberately names the button
+// without locating it in another view: in the panel the error is read in the
+// job dialog, and since 1.2.2 that same dialog carries the button (see
+// defenderJobErr); the install card renders it too (defBlock).
 func defenderInstallErr(which string, err error) error {
 	setDefenderFlag(which, true)
 	return fmt.Errorf("Защитник Windows заблокировал файлы при установке (ошибка 225 — winws принят за вирус или нежелательное ПО; это известное ложное срабатывание).\n"+
-		"Антивирус отключать не нужно: в карточке установки есть кнопка «Разрешить в Защитнике и повторить» — она добавит папку программы в исключения Защитника и повторит установку.\n"+
+		"Антивирус отключать не нужно: нажмите кнопку «Разрешить в Защитнике и повторить» — она добавит папку программы в исключения Защитника и повторит установку.\n"+
 		"Исходная ошибка: %v", err)
+}
+
+// defenderJobErr is defenderInstallErr for a job context: it also marks the
+// job with the follow-up action, so the job dialog shows the very button the
+// error text names — in the same window. In 1.2.1 the text pointed at the
+// install card, but the card sits behind the open job dialog and re-renders
+// only after the dialog closes, so at the moment of the error the promised
+// button was nowhere on screen.
+func defenderJobErr(j *app.Job, which string, err error) error {
+	j.SetAction("defender:" + which)
+	return defenderInstallErr(which, err)
 }
 
 // Exclusion executors — package vars so tests substitute their own.
