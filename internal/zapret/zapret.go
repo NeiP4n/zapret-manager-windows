@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,8 +138,61 @@ func RemovePorts(tcp, udp string) {
 
 var placeholderRx = regexp.MustCompile(`<HOSTLIST(_NOAUTO)?>`)
 
+// MissingFilesError reports strategy file references that do not exist on
+// disk. Setters reject such a strategy before saving it, and Restart refuses
+// to launch winws with it — a missing fake/hostlist file otherwise kills
+// winws instantly with an empty log (the Flowseal sferum case).
+type MissingFilesError struct{ Files []string }
+
+func (e *MissingFilesError) Error() string {
+	return "Не хватает файлов для стратегии: " + strings.Join(e.Files, ", ") +
+		" — движок не запущен. Помогает: скачать стратегии Flowseal на вкладке Zapret или переустановить Zapret"
+}
+
+// missingArgFiles returns the sorted base names of files referenced by args
+// that do not exist. Validator boundary: only absolute paths under app.Base
+// are checked — the buildArgs output carries Base-absolute paths exclusively
+// from file references (FK/LS resolution and <HOSTLIST> substitution), so
+// the boundary is both complete and free of false positives. Paths outside
+// Base are never looked at and never block a start.
+func missingArgFiles(args []string) []string {
+	base := app.Base
+	if !strings.HasSuffix(base, string(filepath.Separator)) {
+		base += string(filepath.Separator)
+	}
+	seen := map[string]bool{}
+	var missing []string
+	for _, a := range args {
+		i := strings.Index(a, "=")
+		if i < 0 {
+			continue
+		}
+		v := strings.TrimPrefix(a[i+1:], "@")
+		if !filepath.IsAbs(v) || !strings.HasPrefix(v, base) {
+			continue
+		}
+		if _, err := os.Stat(v); err != nil && !seen[v] {
+			seen[v] = true
+			missing = append(missing, filepath.Base(v))
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// validateArgs is the single gate both strategy application and engine start
+// run candidates through.
+func validateArgs(args []string) error {
+	if m := missingArgFiles(args); len(m) > 0 {
+		return &MissingFilesError{Files: m}
+	}
+	return nil
+}
+
 // BuildArgs turns settings + strategy into the winws command line.
-func BuildArgs() ([]string, error) {
+func BuildArgs() ([]string, error) { return buildArgs(LoadBody()) }
+
+func buildArgs(body []string) ([]string, error) {
 	s := app.S()
 	var args []string
 	if s.PortsTCP != "" {
@@ -154,7 +208,7 @@ func BuildArgs() ([]string, error) {
 		args = append(args, "--wf-l3=ipv4")
 	}
 	n := 0
-	for _, l := range LoadBody() {
+	for _, l := range body {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
@@ -206,6 +260,12 @@ func Restart() error {
 	args, err := BuildArgs()
 	if err != nil {
 		osx.ProcStop(ProcName)
+		return err
+	}
+	if err := validateArgs(args); err != nil {
+		// Missing strategy files: the process is NOT touched — a running
+		// winws keeps its old (working) strategy, a stopped one stays stopped.
+		app.Logf("winws не запущен: %v", err)
 		return err
 	}
 	err = osx.ProcStart(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true})
@@ -452,19 +512,80 @@ func Install(j *app.Job) error {
 	return nil
 }
 
+// flowFakePair is one Flowseal payload delivery: Src is the file name in the
+// Flowseal repo's bin/ (the FlowsealRaw source), Dst is the name strategies
+// reference on disk in FakeDir. The two differ for the router's aliases —
+// downloading "4pda.bin" from the repo would 404, the repo file is
+// tls_clienthello_4pda_to.bin.
+type flowFakePair struct{ Src, Dst string }
+
+// flowsealPayloadPairs is THE canonical Flowseal payload set, computed from
+// the existing sources (no third hand-written list): identity pairs for
+// flowFakes and for the fsRefreshFakes names, plus the rename pairs the
+// router uses. fsRefreshFakes keeps its own meaning inside DownloadFlowseal
+// (which archive files may be overwritten); it is not a delivery list.
+func flowsealPayloadPairs() []flowFakePair {
+	seen := map[flowFakePair]bool{}
+	var out []flowFakePair
+	add := func(src, dst string) {
+		p := flowFakePair{src, dst}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, f := range flowFakes {
+		add(f, f)
+	}
+	refresh := make([]string, 0, len(fsRefreshFakes))
+	for f := range fsRefreshFakes {
+		refresh = append(refresh, f)
+	}
+	sort.Strings(refresh)
+	for _, f := range refresh {
+		add(f, f)
+	}
+	add("tls_clienthello_4pda_to.bin", "4pda.bin")
+	add("tls_clienthello_max_ru.bin", "tls_clienthello_www_onetrust_com.bin")
+	add("tls_clienthello_max_ru.bin", "tls_clienthello_max_ru.bin")
+	add("tls_clienthello_4pda_to.bin", "tls_clienthello_4pda_to.bin")
+	return out
+}
+
+// flowsealPayloadDst is the on-disk view of the pair set: the names the
+// completeness test checks strategy references against.
+func flowsealPayloadDst() map[string]bool {
+	out := map[string]bool{}
+	for _, p := range flowsealPayloadPairs() {
+		out[p.Dst] = true
+	}
+	return out
+}
+
+// flowsealDeliverable reports whether name is a FakeDir payload this program
+// itself can put on disk: the bol-van core supply (stun.bin and the google
+// payloads — data.go references them as FK, the core install delivers them)
+// or the Flowseal delivery set, MINUS the refresh-only names: an
+// fsRefreshFakes name (e.g. tls_clienthello_www_sferum_ru.bin — the live bug)
+// only lands on disk through an archive refresh, so on per-file installs
+// nothing delivers it — exactly the gap the setter gate exists to catch.
+func flowsealDeliverable(name string) bool {
+	if fsRefreshFakes[name] {
+		return false
+	}
+	switch name {
+	case "stun.bin", "tls_clienthello_www_google_com.bin", "quic_initial_www_google_com.bin":
+		return true
+	}
+	return flowsealPayloadDst()[name]
+}
+
 // AddFlowFakes fetches the extra fake payloads Flowseal strategies reference (do_add_fake_flow),
 // plus the aliases the router uses (4pda.bin, tls_clienthello_www_onetrust_com.bin).
 func AddFlowFakes(ctx context.Context, j *app.Job) {
-	type item struct{ src, dst string }
-	var items []item
-	for _, f := range flowFakes {
-		items = append(items, item{f, f})
-	}
-	items = append(items, item{"tls_clienthello_4pda_to.bin", "4pda.bin"}, item{"tls_clienthello_max_ru.bin", "tls_clienthello_www_onetrust_com.bin"},
-		item{"tls_clienthello_max_ru.bin", "tls_clienthello_max_ru.bin"}, item{"tls_clienthello_4pda_to.bin", "tls_clienthello_4pda_to.bin"})
 	said := false
-	for _, it := range items {
-		dst := filepath.Join(app.FakeDir, it.dst)
+	for _, it := range flowsealPayloadPairs() {
+		dst := filepath.Join(app.FakeDir, it.Dst)
 		if app.Exists(dst) {
 			continue
 		}
@@ -472,8 +593,8 @@ func AddFlowFakes(ctx context.Context, j *app.Job) {
 			j.Say("==> Скачиваем дополнительные fake-файлы")
 			said = true
 		}
-		if err := app.Download(ctx, FlowsealRaw+"/"+it.src, dst, 2, nil); err != nil && j != nil {
-			j.Say("!! Не удалось загрузить файл %s", it.src)
+		if err := app.Download(ctx, FlowsealRaw+"/"+it.Src, dst, 2, nil); err != nil && j != nil {
+			j.Say("!! Не удалось загрузить файл %s", it.Src)
 		}
 	}
 }

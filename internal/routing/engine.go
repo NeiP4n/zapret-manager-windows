@@ -197,16 +197,42 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 		c = Load()
 	}
 	var failed []string
+	downloaded := 0
+	pendingSrc := map[string]string{}
+	// srcKey is the ListSrc key for a destination file: its base name minus
+	// the extension (and minus the ".ip" variant suffix), e.g. "sec1_ext0".
+	srcKey := func(dst string) string {
+		k := filepath.Base(dst)
+		k = strings.TrimSuffix(k, ".ip")
+		return strings.TrimSuffix(k, filepath.Ext(k))
+	}
+	// cached reports whether dst may serve from cache: the file (or its .ip
+	// variant) exists AND was fetched from the very same URL. A first-time
+	// file has no recorded source and is always downloaded.
+	cached := func(u, dst string) bool {
+		if c.ListSrc[srcKey(dst)] != u {
+			return false
+		}
+		return app.Exists(dst) || app.Exists(dst+".ip")
+	}
+	noteFetch := func(u, dst string) {
+		sayList(say, "   · %s", u)
+		app.Logf("routing: качаем список %s", u)
+	}
 	fetch := func(u, dst string, conv func(string) string) {
-		if !force && app.Exists(dst) {
+		if !force && app.Exists(dst) && cached(u, dst) {
 			return
 		}
+		noteFetch(u, dst)
 		t, err := app.FetchText(ctx, u, 40*time.Second)
 		if err != nil {
 			failed = append(failed, filepath.Base(dst))
+			app.Logf("routing: не скачался список %s: %v", u, err)
 			return
 		}
 		_ = app.WriteText(dst, conv(t))
+		downloaded++
+		pendingSrc[srcKey(dst)] = u
 	}
 	for _, id := range c.usedServices() {
 		s, _ := serviceByID(id)
@@ -216,11 +242,15 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 		if s.Source != "" && s.Source != "itdoginfo" && s.Subnets == "" {
 			// catalog entry with a single URL: the file may carry domains,
 			// subnets or both — sniff the content like section list URLs do
-			if force || !app.Exists(listFile(id)) {
+			if force || !cached(s.Domains, listFile(id)) {
+				noteFetch(s.Domains, listFile(id))
 				t, err := app.FetchText(ctx, s.Domains, 40*time.Second)
 				if err != nil {
 					failed = append(failed, filepath.Base(listFile(id)))
+					app.Logf("routing: не скачался список %s: %v", s.Domains, err)
 				} else {
+					downloaded++
+					pendingSrc[srcKey(listFile(id))] = s.Domains
 					if d := convertDomains(t); strings.TrimSpace(d) != "" {
 						_ = app.WriteText(listFile(id), d)
 					}
@@ -240,11 +270,17 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 		if !s.Enabled {
 			continue
 		}
+		sayList(say, "   · %s", s.Name)
 		for i, u := range splitList(s.ListURLs) {
 			dst := filepath.Join(rulesDir(), fmt.Sprintf("%s_ext%d.txt", s.ID, i))
+			if !force && cached(u, dst) {
+				continue
+			}
+			noteFetch(u, dst)
 			t, err := app.FetchText(ctx, u, 40*time.Second)
 			if err != nil {
 				failed = append(failed, u)
+				app.Logf("routing: не скачался список секции «%s»: %s: %v", s.Name, u, err)
 				continue
 			}
 			if strings.TrimSpace(convertCIDR(t)) != "" && strings.TrimSpace(convertDomains(t)) == "" {
@@ -254,11 +290,31 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 				_ = app.WriteText(dst, convertDomains(t))
 				app.Remove(dst + ".ip")
 			}
+			downloaded++
+			pendingSrc[srcKey(dst)] = u
 		}
 	}
+	// Stamp discipline: ListsAt moves only on a pass that actually
+	// downloaded something with zero failures (a fully cached pass moves
+	// NO stamp — cache is not an update, and the ">3 days" CheckReport
+	// warning must be able to age honestly). ListsTryAt moves only on
+	// force attempts. ListSrc and the stamps are overlaid onto a freshly
+	// re-read config: the pass may have taken minutes, and the config
+	// loaded at entry must not clobber changes made meanwhile.
 	mu.Lock()
 	c = Load()
-	c.ListsAt = time.Now().Unix()
+	if c.ListSrc == nil {
+		c.ListSrc = map[string]string{}
+	}
+	for k, v := range pendingSrc {
+		c.ListSrc[k] = v
+	}
+	if force {
+		c.ListsTryAt = time.Now().Unix()
+	}
+	if downloaded > 0 && len(failed) == 0 {
+		c.ListsAt = time.Now().Unix()
+	}
 	_ = save(c)
 	mu.Unlock()
 	if len(failed) > 0 {
@@ -781,19 +837,37 @@ func Boot() {
 	}
 }
 
+// sayList says through the job's say func when there is one; the app.Logf
+// visibility for list downloads is unconditional and lives at the call
+// sites — most apply() callers pass say == nil, and a silent multi-minute
+// download is exactly the bug being fixed.
+func sayList(say func(string, ...any), format string, a ...any) {
+	if say != nil {
+		say(format, a...)
+	}
+}
+
 // ---------------- controller API ----------------
 
 func api(method, path string, body any, out any) error {
+	return apiCtx(context.Background(), method, path, body, out)
+}
+
+// apiCtx is api() with a caller context and a short per-call client: one
+// hanging controller call must not eat a whole readiness budget (the
+// shared client's 15 s timeout would). api() keeps its exact behaviour
+// for the existing callers by delegating with a background context.
+func apiCtx(ctx context.Context, method, path string, body any, out any) error {
 	c := Load()
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", c.CtrlPort, path), rd)
+	req, _ := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", c.CtrlPort, path), rd)
 	req.Header.Set("Authorization", "Bearer "+c.Secret)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}).Do(req)
+	resp, err := (&http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}).Do(req)
 	if err != nil {
 		return fmt.Errorf("mihomo не отвечает: %v", err)
 	}
@@ -874,6 +948,10 @@ func Select(group, node string) error {
 	return api("PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
 }
 
+func selectCtx(ctx context.Context, group, node string) error {
+	return apiCtx(ctx, "PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
+}
+
 func TestDelay(group string) (map[string]int, error) {
 	out := map[string]int{}
 	err := api("GET", "/group/"+url.PathEscape(group)+"/delay?url="+url.QueryEscape("https://www.gstatic.com/generate_204")+"&timeout=4000", nil, &out)
@@ -897,12 +975,53 @@ func RefreshProviders() error {
 	return nil
 }
 
-// applyPins restores user-pinned servers after a restart.
+// pinsBudget bounds the whole applyPins run: waiting for the controller
+// plus applying the pins. Variable so tests can shrink it.
+var pinsBudget = 12 * time.Second
+
+// applyPins restores user-pinned servers after a restart. It waits for the
+// controller to answer instead of sleeping a fixed 3 s, and it never
+// swallows a Select error: every failure lands in manager.log. Blowing the
+// budget is logged, not treated as an engine failure — Restart has already
+// succeeded by the time applyPins runs (it is a goroutine).
 func applyPins(c Config) {
-	time.Sleep(3 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), pinsBudget)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for {
+		var v struct {
+			Version string `json:"version"`
+		}
+		if err := apiCtx(ctx, "GET", "/version", nil, &v); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			app.Logf("routing: контроллер не ответил за %s — пины не применены", pinsBudget)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			app.Logf("routing: контроллер не ответил за %s — пины не применены", pinsBudget)
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 	used := map[string]bool{}
 	if c.Steer.Enabled {
 		used["WARP"] = true
+	}
+	pin := func(group, node string) {
+		err := selectCtx(ctx, group, node)
+		if err != nil {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-ctx.Done():
+			}
+			err = selectCtx(ctx, group, node)
+		}
+		if err != nil {
+			app.Logf("routing: пин %s → %s не применён: %v", group, node, err)
+		}
 	}
 	for _, s := range c.Sections {
 		if !s.Enabled {
@@ -910,16 +1029,16 @@ func applyPins(c Config) {
 		}
 		g := groupName(s, used)
 		if s.Pinned != "" {
-			_ = Select(g, s.Pinned)
+			pin(g, s.Pinned)
 		}
 	}
 	if c.VPN.Enabled {
 		// The stored VPN selection wins over mihomo's store-selected
 		// leftovers; with no selection, auto is pinned explicitly.
 		if cfg := activeCfg(c, collectVPN(c)); cfg != "" {
-			_ = Select(vpnGroup, cfg)
+			pin(vpnGroup, cfg)
 		} else {
-			_ = Select(vpnGroup, vpnAutoGroup)
+			pin(vpnGroup, vpnAutoGroup)
 		}
 	}
 }

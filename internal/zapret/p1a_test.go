@@ -19,12 +19,39 @@ func p1aState(t *testing.T) {
 	if os.Getenv("ZM_BASE") == "" {
 		t.Skip("set ZM_BASE")
 	}
-	app.Remove(app.StateDir)
+	app.Remove(app.StateDir, app.FakeDir)
 	_ = os.MkdirAll(app.StateDir, 0o755)
 	resetSettings()
 	_ = os.MkdirAll(filepath.Dir(WinwsExe()), 0o755)
 	_ = os.WriteFile(WinwsExe(), []byte("test"), 0o644)
 	app.Update(func(s *app.Settings) { s.ZapretEnabled = false })
+	seedFakes(t)
+}
+
+// seedFakes lays down placeholder payloads for every fake file the
+// existing tests can reference: the core supply, the Flowseal delivery set
+// and the user-pickable FakeChoices (including names that are also in
+// fsRefreshFakes — a Flowseal archive install refreshes them onto disk, so
+// a real installation has them). The ONE name kept absent on purpose is
+// tls_clienthello_www_sferum_ru.bin: it is in no delivery channel of a
+// per-file install, and the p133 tests use it as the canonical missing file.
+func seedFakes(t *testing.T) {
+	t.Helper()
+	_ = os.MkdirAll(app.FakeDir, 0o755)
+	names := map[string]bool{}
+	for n := range flowsealPayloadDst() {
+		names[n] = true
+	}
+	for _, n := range []string{"stun.bin", "tls_clienthello_www_google_com.bin", "quic_initial_www_google_com.bin"} {
+		names[n] = true
+	}
+	for _, n := range FakeChoices {
+		names[n] = true
+	}
+	delete(names, "tls_clienthello_www_sferum_ru.bin")
+	for n := range names {
+		_ = os.WriteFile(filepath.Join(app.FakeDir, n), []byte("fake"), 0o644)
+	}
 }
 
 func TestExtractInsertCustom(t *testing.T) {

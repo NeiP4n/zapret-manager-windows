@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -60,6 +61,10 @@ func p7State(t *testing.T) {
 	_ = os.MkdirAll(app.BinZapret2, 0o755)
 	_ = os.WriteFile(Winws2Exe(), []byte("test"), 0o644)
 	_ = os.MkdirAll(app.FakeDir, 0o755)
+	// blob_stun resolves to stun.bin; blobHave requires a non-empty file
+	// and checkBlobs2 downloads only what is missing — delete the p1a
+	// seed's placeholder so the stubbed fetch is what lands it.
+	_ = os.Remove(filepath.Join(app.FakeDir, "stun.bin"))
 }
 
 func TestZ2ListSetAndGet(t *testing.T) {

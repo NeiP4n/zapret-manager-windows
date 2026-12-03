@@ -82,6 +82,9 @@ func (p *proc) launch() error {
 	if err == nil {
 		cmd.Stdout, cmd.Stderr = lf, lf
 	} else {
+		// The process output is lost for good — leave a trace in manager.log,
+		// otherwise every failure of this process looks like "empty output".
+		app.Logf("%s: не удалось открыть лог %s (%v) — вывод процесса потерян", p.spec.Name, LogPath(p.spec.Name), err)
 		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	}
 	if err := cmd.Start(); err != nil {

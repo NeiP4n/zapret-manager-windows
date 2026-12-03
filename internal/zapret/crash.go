@@ -86,5 +86,18 @@ func crashErr(label, which, name, exe string) error {
 	if f.ExeGone {
 		setDefenderFlag(which, true)
 	}
-	return errors.New(crashError(label, f))
+	msg := crashError(label, f)
+	if which == "zapret" && len(f.Tail) == 0 && !f.ExeGone {
+		// winws died without a single log line. The file validator names the
+		// likely cause when the current strategy references files that are
+		// not on disk. winws ONLY (which == "zapret"): BuildArgs and the
+		// validator are v1 concepts — winws2 builds its arguments differently
+		// and has its own pre-start checks, so its crash text stays untouched.
+		if args, aerr := BuildArgs(); aerr == nil {
+			if m := missingArgFiles(args); len(m) > 0 {
+				msg += " Не хватает файлов для стратегии: " + strings.Join(m, ", ") + "."
+			}
+		}
+	}
+	return errors.New(msg)
 }

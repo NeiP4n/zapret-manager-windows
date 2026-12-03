@@ -119,12 +119,12 @@ ZM.page('doh', {
       const cur = (val('foChain') || '').split(',').filter(Boolean);
       if (!cur.includes(v) && cur.length < 3) cur.push(v);
       document.getElementById('foChain').value = cur.join(',');
-      this.foSave();
+      this.act.foSave();
     },
     chainDel(b) {
       const cur = (val('foChain') || '').split(',').filter(x => x && x !== b.dataset.u);
       document.getElementById('foChain').value = cur.join(',');
-      this.foSave();
+      this.act.foSave();
     },
     async test(b) {
       const out = document.getElementById('tres'); out.innerHTML = '<span class="spin"></span>';

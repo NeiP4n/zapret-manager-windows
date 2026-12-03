@@ -653,6 +653,23 @@ func nightDue(c Config, now time.Time) bool {
 	return c.ListsAt < tonight.Unix()
 }
 
+// forceRetrySuppression is how long Tick holds off repeating a force list
+// refresh after a failed one.
+const forceRetrySuppression = time.Hour
+
+// forceSuppressed reports whether the last force attempt failed recently
+// enough that Tick must not hammer it again yet. A failed attempt is
+// recognisable without a separate flag: ListsTryAt is newer than ListsAt
+// (a fully successful force pass would have raised ListsAt to its own
+// time). Once the failed attempt is older than the suppression window,
+// retries resume on their own.
+func forceSuppressed(c Config, now time.Time) bool {
+	if c.ListsTryAt <= c.ListsAt || c.ListsTryAt == 0 {
+		return false
+	}
+	return now.Sub(time.Unix(c.ListsTryAt, 0)) < forceRetrySuppression
+}
+
 // Tick refreshes lists by interval and performs the Mixomo daily restart.
 func Tick(ctx context.Context, now time.Time) {
 	vpnTick(ctx, now) // VPN subscription auto-update runs even in mode "off" (repair)
@@ -664,6 +681,9 @@ func Tick(ctx context.Context, now time.Time) {
 	due := iv > 0 && time.Since(time.Unix(c.ListsAt, 0)) > iv
 	if c.ListsIv == "night" {
 		due = nightDue(c, now)
+	}
+	if due && forceSuppressed(c, now) {
+		due = false
 	}
 	if due && c.mode() == "generated" {
 		if UpdateLists(ctx, nil, true) == nil {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -24,6 +25,18 @@ type Job struct {
 	action  string
 	started time.Time
 	ended   time.Time
+	// finished makes finish() a once operation (wrapper, recover and the
+	// watchdog race to it). timedOut marks a watchdog force-finish;
+	// goroutineDone is set by the wrapper when fn actually returns — a
+	// timed-out job's name stays taken until then, so a duplicate install
+	// can never run in parallel with the orphaned goroutine. Go cannot
+	// kill a goroutine that ignores its context; its late Say lines land
+	// in the closed record and never resurrect the job. doneCh is closed
+	// by the winning finish and parks the watchdog.
+	finished      bool
+	timedOut      bool
+	goroutineDone bool
+	doneCh        chan struct{}
 }
 
 // Say appends a line to the job log (also mirrored to logs\jobs.log).
@@ -67,16 +80,18 @@ func (j *Job) Write(p []byte) (int, error) {
 }
 
 type JobStatus struct {
-	Name     string `json:"job"`
-	Label    string `json:"label"`
-	Running  bool   `json:"running"`
-	Failed   bool   `json:"failed"`
-	Error    string `json:"error,omitempty"`
-	Action   string `json:"action,omitempty"`
-	Exists   bool   `json:"exists"`
-	Started  int64  `json:"started"`
-	Ended    int64  `json:"ended"`
-	LogLines int    `json:"lines"`
+	Name        string `json:"job"`
+	Label       string `json:"label"`
+	Running     bool   `json:"running"`
+	Failed      bool   `json:"failed"`
+	Error       string `json:"error,omitempty"`
+	Action      string `json:"action,omitempty"`
+	Exists      bool   `json:"exists"`
+	Started     int64  `json:"started"`
+	Ended       int64  `json:"ended"`
+	LogLines    int    `json:"lines"`
+	Elapsed     int64  `json:"elapsed"` // seconds: running → since start, finished → duration
+	Interrupted bool   `json:"interrupted,omitempty"`
 }
 
 var (
@@ -86,20 +101,60 @@ var (
 
 var ErrBusy = fmt.Errorf("операция уже выполняется")
 
+// Watchdog budgets. Variables so tests can shrink them.
+var (
+	jobLimitDefault = 15 * time.Minute
+	jobLimitLong    = 30 * time.Minute
+	jobWatchGrace   = 60 * time.Second
+)
+
+// jobLimitFor picks the watchdog budget by job name: installs, removals and
+// self-update get the long budget (mihomo installation runs under the plain
+// name "routing", like every other routing job — API names are per command,
+// not per operation, so all routing jobs share the long budget; the
+// watchdog is a last-resort net, not a scheduler).
+func jobLimitFor(name string) time.Duration {
+	for _, p := range []string{"install_", "remove_", "uninstall_", "self_update"} {
+		if strings.HasPrefix(name, p) {
+			return jobLimitLong
+		}
+	}
+	if name == "routing" {
+		return jobLimitLong
+	}
+	return jobLimitDefault
+}
+
 // StartJob runs fn in the background unless a job with the same name is running.
 func StartJob(name, label string, fn func(j *Job) error) error {
 	jobsMu.Lock()
-	if old, ok := jobs[name]; ok && old.isRunning() {
+	if old, ok := jobs[name]; ok && old.busy() {
 		jobsMu.Unlock()
 		return ErrBusy
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{Name: name, Label: label, ctx: ctx, cancel: cancel, running: true, started: time.Now()}
+	j := &Job{Name: name, Label: label, ctx: ctx, cancel: cancel, running: true, started: time.Now(), doneCh: make(chan struct{})}
 	jobs[name] = j
 	jobsMu.Unlock()
 	Event("job", label)
+	j.journalStart()
+	go watchJob(j, jobLimitFor(name))
 	go func() {
 		defer func() {
+			j.mu.Lock()
+			j.goroutineDone = true
+			timedOut := j.timedOut
+			j.mu.Unlock()
+			if timedOut {
+				// The watchdog already closed the record; drop it so the
+				// name is free again. Only if the registry still holds
+				// THIS job — a successor may already be registered.
+				jobsMu.Lock()
+				if jobs[name] == j {
+					delete(jobs, name)
+				}
+				jobsMu.Unlock()
+			}
 			if r := recover(); r != nil {
 				j.Say("ОШИБКА: внутренний сбой: %v", r)
 				j.finish(fmt.Errorf("%v", r))
@@ -112,6 +167,48 @@ func StartJob(name, label string, fn func(j *Job) error) error {
 		j.finish(err)
 	}()
 	return nil
+}
+
+// watchJob is the registry watchdog: at the limit it cancels the job's
+// context; if fn still has not returned after the grace period, it
+// force-finishes the record through the same once path as a normal
+// finish. The panel unblocks (BusyJob looks at running), while the name
+// stays taken until the goroutine actually returns. A job that finishes
+// on its own closes doneCh (in finish), which parks the watchdog.
+func watchJob(j *Job, limit time.Duration) {
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-j.doneCh:
+		return
+	}
+	j.cancel()
+	g := time.NewTimer(jobWatchGrace)
+	defer g.Stop()
+	select {
+	case <-g.C:
+	case <-j.doneCh:
+		return
+	}
+	j.forceTimeout(limit)
+}
+
+func (j *Job) forceTimeout(limit time.Duration) {
+	msg := fmt.Sprintf("превышено время выполнения (%d мин) — операция прервана", int(limit/time.Minute))
+	j.mu.Lock()
+	j.timedOut = true
+	j.mu.Unlock()
+	j.Say("ОШИБКА: %s", msg)
+	j.finish(errors.New(msg))
+}
+
+// busy reports whether the name is taken: the job is running, or it timed
+// out and its goroutine has not returned yet.
+func (j *Job) busy() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.running || (j.timedOut && !j.goroutineDone)
 }
 
 // RunJobSync runs fn as a named job and waits (used by the console menu and scheduled ticks).
@@ -147,8 +244,16 @@ func RunJobSync(name, label string, fn func(j *Job) error, echo func(string)) er
 	}
 }
 
-func (j *Job) finish(err error) {
+// finish completes the job record exactly once: the StartJob wrapper, its
+// recover path and the watchdog race here, the first caller wins and the
+// rest are no-ops. Only the winner emits the event and writes the journal.
+func (j *Job) finish(err error) bool {
 	j.mu.Lock()
+	if j.finished {
+		j.mu.Unlock()
+		return false
+	}
+	j.finished = true
 	j.running = false
 	j.ended = time.Now()
 	if err != nil {
@@ -156,12 +261,15 @@ func (j *Job) finish(err error) {
 		j.errText = err.Error()
 	}
 	j.mu.Unlock()
+	close(j.doneCh)
 	if err != nil {
 		Event("job", j.Label+" — ошибка: "+err.Error())
 	} else {
 		Event("job", j.Label+" — готово")
 	}
+	j.journalFinish()
 	j.cancel()
+	return true
 }
 
 func (j *Job) isRunning() bool {
@@ -191,20 +299,35 @@ func GetJob(name string) *Job {
 func JobState(name string) JobStatus {
 	j := GetJob(name)
 	if j == nil {
+		// Not in memory — the service may have restarted since the job ran;
+		// the disk journal still knows it.
+		if st, ok := journalStatus(name); ok {
+			return st
+		}
 		return JobStatus{Name: name}
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := JobStatus{Name: name, Label: j.Label, Running: j.running, Failed: j.failed, Error: j.errText,
 		Action: j.action, Exists: true, Started: j.started.Unix(), LogLines: len(j.lines)}
-	if !j.ended.IsZero() {
+	if j.running {
+		st.Elapsed = int64(time.Since(j.started) / time.Second)
+	} else if !j.ended.IsZero() {
 		st.Ended = j.ended.Unix()
+		st.Elapsed = int64(j.ended.Sub(j.started) / time.Second)
 	}
 	return st
 }
 
 func JobLog(name string, from int) []string {
-	return GetJob(name).linesFrom(from)
+	j := GetJob(name)
+	if j == nil {
+		if lines, ok := journalLines(name, from); ok {
+			return lines
+		}
+		return nil
+	}
+	return j.linesFrom(from)
 }
 
 func CancelJob(name string) bool {

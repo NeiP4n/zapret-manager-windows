@@ -44,16 +44,40 @@ func mutate(fn func(body []string) ([]string, error)) error {
 	if !Installed() {
 		return ErrNotInstalled
 	}
+	snap := app.S()
 	custom, body := extractCustom(LoadBody())
 	body, err := fn(body)
 	if err != nil {
 		return err
 	}
 	body = insertCustom(syncBlocks(body), custom)
+	if err := checkBody(body); err != nil {
+		restoreSettings(snap)
+		return err
+	}
 	if err := SaveBody(body); err != nil {
 		return err
 	}
 	return Restart()
+}
+
+// checkBody validates the FINAL body (after syncBlocks/insertCustom — the
+// exact text that would be saved) and reports referenced files that do not
+// exist, so a broken strategy is rejected at application time instead of
+// killing winws at start.
+func checkBody(body []string) error {
+	args, err := buildArgs(body)
+	if err != nil {
+		return err
+	}
+	return validateArgs(args)
+}
+
+// restoreSettings rolls Settings back to a snapshot taken at setter entry:
+// a rejected strategy application must leave FlowsealName, YvOff/DvOff,
+// ports and every other knob exactly as they were.
+func restoreSettings(snap app.Settings) {
+	app.Update(func(s *app.Settings) { *s = snap })
 }
 
 // mutateRaw replaces the body wholesale (the raw editor). Like the router's
@@ -64,12 +88,17 @@ func mutateRaw(fn func(body []string) ([]string, error)) error {
 	if !Installed() {
 		return ErrNotInstalled
 	}
+	snap := app.S()
 	body, err := fn(LoadBody())
 	if err != nil {
 		return err
 	}
 	app.Update(func(s *app.Settings) { s.DohOn = dohOn(body) })
 	body = syncBlocks(body)
+	if err := checkBody(body); err != nil {
+		restoreSettings(snap)
+		return err
+	}
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -341,6 +370,7 @@ func SetV(n int) error {
 	if !vKnown(n) {
 		return fmt.Errorf("стратегия v%d не найдена — обновите список стратегий", n)
 	}
+	snap := app.S()
 	k := captureKeep(LoadBody())
 	xtremeUndo(k.body)
 	RemovePorts(PortsGameTCP, PortsGameUDP)
@@ -374,6 +404,10 @@ func SetV(n int) error {
 	body = reapplyOpts(body, k.wss)
 	body = Normalize(body)
 	body = insertCustom(syncBlocks(body), k.custom)
+	if err := checkBody(body); err != nil {
+		restoreSettings(snap)
+		return err
+	}
 	if err := SaveBody(body); err != nil {
 		return err
 	}
@@ -437,6 +471,7 @@ func SetFlowseal(name string) error {
 	if len(block) == 0 {
 		return fmt.Errorf("стратегия не найдена — обновите список Flowseal")
 	}
+	snap := app.S()
 	k := captureKeep(LoadBody())
 	app.Update(func(s *app.Settings) { s.YvOff, s.DvOff = false, false })
 	xtremeUndo(k.body)
@@ -464,6 +499,10 @@ func SetFlowseal(name string) error {
 	}
 	body = reapplyOpts(body, k.wss)
 	body = insertCustom(syncBlocks(body), k.custom)
+	if err := checkBody(body); err != nil {
+		restoreSettings(snap)
+		return err
+	}
 	if err := SaveBody(body); err != nil {
 		return err
 	}

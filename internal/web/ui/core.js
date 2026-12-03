@@ -164,7 +164,7 @@ const ZM = {
             cancelBtn.disabled = true;
             closeBtn.disabled = false; closeBtn.focus();
             if (action.startsWith('defender:')) defBtn.style.display = '';
-            log.insertAdjacentHTML('beforeend', r.state.failed ? `<span class="e">Операция завершилась с ошибкой</span>` : `<span class="k">Готово</span>`);
+            log.insertAdjacentHTML('beforeend', r.state.interrupted ? `<span class="e">Прервано перезапуском службы</span>` : r.state.failed ? `<span class="e">Операция завершилась с ошибкой</span>` : `<span class="k">Готово</span>`);
             log.scrollTop = log.scrollHeight;
             if (mode === 'auto' && !r.state.failed && !action) {
               // Success needs no ceremony: a short beat so «Готово» registers,

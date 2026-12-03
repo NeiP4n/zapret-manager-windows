@@ -150,19 +150,26 @@ type Mixomo struct {
 }
 
 type Config struct {
-	Sections  []Section `json:"sections"`
-	Steer     Steer     `json:"steer"`
-	Mixomo    Mixomo    `json:"mixomo"`
-	VPN       VPNConfig `json:"vpn"`
-	Catalogs  []Catalog `json:"catalogs"`
-	Exclude   string    `json:"exclude"`
-	DNSMode   string    `json:"dns_mode"` // fake-ip | redir-host
-	ListsIv   string    `json:"lists_interval"`
-	Secret    string    `json:"secret"`
-	CtrlPort  int       `json:"controller_port"`
-	Version   string    `json:"version"`
-	ListsAt   int64     `json:"lists_at"`
-	BlockQUIC bool      `json:"block_quic"`
+	Sections   []Section `json:"sections"`
+	Steer      Steer     `json:"steer"`
+	Mixomo     Mixomo    `json:"mixomo"`
+	VPN        VPNConfig `json:"vpn"`
+	Catalogs   []Catalog `json:"catalogs"`
+	Exclude    string    `json:"exclude"`
+	DNSMode    string    `json:"dns_mode"` // fake-ip | redir-host
+	ListsIv    string    `json:"lists_interval"`
+	Secret     string    `json:"secret"`
+	CtrlPort   int       `json:"controller_port"`
+	Version    string    `json:"version"`
+	ListsAt    int64     `json:"lists_at"`
+	ListsTryAt int64     `json:"lists_try_at"`
+	// ListSrc records, per downloaded list file (base name without extension,
+	// e.g. "sec1_ext0" or a service list id), the URL the file on disk was
+	// fetched from. The cache check is "file exists AND its recorded source
+	// is the current URL" — a changed URL in a section re-downloads despite
+	// a live old file.
+	ListSrc   map[string]string `json:"list_src,omitempty"`
+	BlockQUIC bool              `json:"block_quic"`
 }
 
 var (
