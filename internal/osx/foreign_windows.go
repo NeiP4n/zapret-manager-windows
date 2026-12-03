@@ -56,9 +56,13 @@ var uninstallKeys = []string{
 	`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
 }
 
-// InstalledApps enumerates the Uninstall keys (HKLM ×2 views, plus HKCU
-// in console mode only: under the service the HKCU branch would read the
-// service account's hive, which has nothing to do with the user — Р-8).
+// InstalledApps enumerates the Uninstall keys: HKLM (both views) plus
+// the DESKTOP USER's per-user keys. In console/foreground mode that is
+// the process's own HKCU; under the service the process's HKCU is the
+// service account's hive — useless — so the interactive user's hive
+// is read through HKEY_USERS\<SID> instead (1.3.7, H5: in 1.3.6
+// per-user installs — Discord, Telegram, VS Code user setup — simply
+// never appeared in the picker while the panel was service-hosted).
 func InstalledApps() []InstalledApp {
 	var out []InstalledApp
 	seen := map[string]bool{}
@@ -95,7 +99,13 @@ func InstalledApps() []InstalledApp {
 	for _, p := range uninstallKeys {
 		add(registry.LOCAL_MACHINE, p)
 	}
-	if !app.ServiceMode {
+	if app.ServiceMode {
+		if sid := InteractiveUserSID(); sid != "" {
+			for _, p := range uninstallKeys {
+				add(registry.USERS, sid+`\`+p)
+			}
+		}
+	} else {
 		for _, p := range uninstallKeys {
 			add(registry.CURRENT_USER, p)
 		}

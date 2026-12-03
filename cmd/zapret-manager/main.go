@@ -76,12 +76,16 @@ func main() {
 			if osx.ServiceRunning() {
 				spawnTrayCompanion()
 			}
-			osx.OpenURL(web.LoginURL())
+			// PanelURL, not LoginURL: this stub is unelevated and
+			// cannot read the token file — LoginURL would fabricate
+			// a random token and land the user on «Неверный токен»
+			// (1.3.7, H1). The browser's cookie does the auth.
+			osx.OpenURL(web.PanelURL())
 			return
 		}
 		if osx.ConsoleMutexHeld() {
 			if waitPanel(15*time.Second) == nil {
-				osx.OpenURL(web.LoginURL())
+				osx.OpenURL(web.PanelURL())
 				return
 			}
 			// The first host died mid-start: fall through and become it.
@@ -155,10 +159,24 @@ func argAt(i int) string {
 	return ""
 }
 
+// trayMinVersion is the first version whose exe knows the hidden
+// `tray` command (1.3.6). Spawning an OLDER installed copy with an
+// unknown command does not give an icon — the old launcher elevates
+// and prints its usage text instead (a UAC prompt out of nowhere).
+// The spawn is gated on the installed-version record; no record
+// (a pre-1.3.4 install) means no spawn — the service-side spawn and
+// the logon entry cover those installs once they update.
+func trayCompanionSupported(installed string, known bool) bool {
+	return known && !app.NewerVersion("1.3.6", installed)
+}
+
 // spawnTrayCompanion starts the detached, unelevated tray companion
 // from the installed copy. Best-effort: the icon is a convenience, a
 // failure here must never break the launch.
 func spawnTrayCompanion() {
+	if v, ok := app.ReadInstalledVersion(); !trayCompanionSupported(v, ok) {
+		return
+	}
 	exe := app.ExePath()
 	if !app.Exists(exe) {
 		return

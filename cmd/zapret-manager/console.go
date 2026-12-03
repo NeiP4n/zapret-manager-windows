@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
-	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/cli"
 	"github.com/zapretmanager/zmwin/internal/core"
 	"github.com/zapretmanager/zmwin/internal/osx"
@@ -226,10 +225,10 @@ func consoleHost() error {
 // runConsoleSession is the console host proper: core.Run in-process, the
 // panel auto-opened, the menu in front. Every exit path — the menu
 // returning, Ctrl+C, the window's X, logoff, shutdown — converges on
-// finish(), which cancels the core context, waits for the full Shutdown
-// and stops the AmneziaWG tunnels (core.Shutdown deliberately does not
-// own tunnels; the service stops them via the SCM-driven service stop
-// of each tunnel service, the console has no SCM and does it here).
+// finish(), which cancels the core context and waits for the full
+// Shutdown. The AmneziaWG tunnels are stopped by core.Shutdown itself
+// (since 1.3.7, for every host — in 1.3.5/1.3.6 only this console path
+// stopped them, and a service stop left them routing).
 func runConsoleSession() error {
 	osx.SetConsoleTitle(fmt.Sprintf("Zapret Manager %s — закрытие окна останавливает всё", app.Version))
 	fmt.Printf("Zapret Manager %s — режим окна консоли\n", app.Version)
@@ -248,7 +247,6 @@ func runConsoleSession() error {
 		finishOnce.Do(func() {
 			cancel()
 			<-runDone
-			stopConsoleTunnels()
 		})
 	}
 	osx.SetConsoleCtrlHandler(finish)
@@ -265,17 +263,6 @@ func runConsoleSession() error {
 	finish()
 	fmt.Println("Готово — всё остановлено.")
 	return err
-}
-
-func stopConsoleTunnels() {
-	for _, t := range awg.Tunnels() {
-		if t.Running {
-			app.Logf("console exit: останавливаем туннель AmneziaWG %s", t.Name)
-			if err := awg.Stop(t.Name); err != nil {
-				app.Logf("console exit: туннель %s: %v", t.Name, err)
-			}
-		}
-	}
 }
 
 // ---- console → service transition ----

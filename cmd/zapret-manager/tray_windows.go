@@ -132,6 +132,7 @@ var tray struct {
 	deadStreak int
 	transSince time.Time
 	quit       bool
+	iconAdded  bool
 }
 
 // acquireTrayMutex enforces the single tray instance per session.
@@ -193,8 +194,9 @@ func trayNID() *notifyIconData {
 	return nid
 }
 
-func trayNotify(cmd uint32) {
-	procShellNotifyIcon.Call(uintptr(cmd), uintptr(unsafe.Pointer(trayNID())))
+func trayNotify(cmd uint32) bool {
+	r, _, _ := procShellNotifyIcon.Call(uintptr(cmd), uintptr(unsafe.Pointer(trayNID())))
+	return r != 0
 }
 
 func trayQuit() {
@@ -207,6 +209,14 @@ func trayQuit() {
 }
 
 func trayPoll() {
+	// A companion spawned while the shell itself is still coming up
+	// (logon race, or the service-side spawn in 1.3.7) can miss its
+	// first Shell_NotifyIcon ADD — the icon then never appears even
+	// though the process lives. Retry the ADD on the poll until the
+	// shell takes it.
+	if !tray.iconAdded {
+		tray.iconAdded = trayNotify(nimAdd)
+	}
 	svc := osx.ServiceState(app.ServiceName)
 	up := panelUp()
 	class := ctl.SvcAliveClass(svc)
@@ -277,7 +287,11 @@ func trayShowMenu() {
 		tpmReturnCmd|tpmRightBtn, uintptr(pt.X), uintptr(pt.Y), 0, tray.hwnd, 0)
 	switch chosen {
 	case menuOpen:
-		osx.OpenURL(web.LoginURL())
+		// PanelURL, not LoginURL: the companion is unelevated and
+		// cannot read the token file — LoginURL would fabricate a
+		// random token and the panel would answer «Неверный токен»
+		// (1.3.7, H2). The browser's cookie does the auth.
+		osx.OpenURL(web.PanelURL())
 	case menuZapret:
 		if st.ZapretOn {
 			tray.backend.Do(ctl.CmdZapretOff)
@@ -336,7 +350,7 @@ func trayLoop(b trayBackend) {
 	}
 	tray.hwnd = hwnd
 	tray.hicon = trayHIcon()
-	trayNotify(nimAdd)
+	tray.iconAdded = trayNotify(nimAdd)
 	procSetTimer.Call(hwnd, 1, 3000, 0)
 	var m msgStruct
 	for {

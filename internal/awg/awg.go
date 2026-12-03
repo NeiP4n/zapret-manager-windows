@@ -254,6 +254,34 @@ func Stop(name string) error {
 	return err
 }
 
+// RunningTunnelNames selects the tunnels a shutdown must stop. Pure.
+func RunningTunnelNames(ts []Tunnel) []string {
+	var out []string
+	for _, t := range ts {
+		if t.Running {
+			out = append(out, t.Name)
+		}
+	}
+	return out
+}
+
+// StopAllRunning stops every running tunnel and returns the names it
+// stopped (1.3.7, H4). Until 1.3.7 only the console host's exit path
+// stopped tunnels; a service stop — including «Выключить всё» in
+// service mode — left them routing traffic while the user believed
+// everything was off. core.Shutdown owns the stop now, for every
+// host; tunnels are started manually, so nothing restarts them
+// behind the user's back either.
+func StopAllRunning() []string {
+	names := RunningTunnelNames(Tunnels())
+	for _, n := range names {
+		if err := Stop(n); err != nil {
+			app.Logf("shutdown: туннель %s: %v", n, err)
+		}
+	}
+	return names
+}
+
 func Delete(name string) error {
 	if !nameRx.MatchString(name) {
 		return fmt.Errorf("недопустимое имя")

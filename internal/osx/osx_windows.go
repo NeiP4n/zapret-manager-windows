@@ -447,6 +447,61 @@ func SpawnConsole(exe string, args []string) error {
 	return cmd.Start()
 }
 
+// SpawnTrayAsUser starts the tray companion in the ACTIVE CONSOLE
+// session, running as that session's user (1.3.7, D1). The service
+// lives in session 0: a plain CreateProcess from it would put the
+// companion in session 0 too — alive but invisible, which is exactly
+// how 1.3.6 shipped (the icon then appeared only at the next logon,
+// from the Run entry, and never after a self-update or a service
+// start). The honest mechanism is the session's own token:
+// WTSQueryUserToken → DuplicateTokenEx (primary) →
+// CreateProcessAsUser on the interactive desktop, with the user's
+// environment block. Best-effort by contract: callers log the error
+// and move on — the Run entry still raises the companion at logon.
+func SpawnTrayAsUser(exe string) error {
+	session := windows.WTSGetActiveConsoleSessionId()
+	if session == 0 || session == 0xFFFFFFFF {
+		return fmt.Errorf("нет активной пользовательской сессии")
+	}
+	var userTok windows.Token
+	if err := windows.WTSQueryUserToken(session, &userTok); err != nil {
+		return fmt.Errorf("токен сессии %d: %w", session, err)
+	}
+	defer userTok.Close()
+	var primary windows.Token
+	if err := windows.DuplicateTokenEx(userTok, windows.TOKEN_ALL_ACCESS, nil, windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
+		return fmt.Errorf("дубль токена сессии: %w", err)
+	}
+	defer primary.Close()
+	var envBlock *uint16
+	var flags uint32
+	if err := windows.CreateEnvironmentBlock(&envBlock, primary, false); err == nil && envBlock != nil {
+		flags |= windows.CREATE_UNICODE_ENVIRONMENT
+		defer windows.DestroyEnvironmentBlock(envBlock)
+	}
+	desktop, err := windows.UTF16PtrFromString(`winsta0\default`)
+	if err != nil {
+		return err
+	}
+	si := &windows.StartupInfo{Desktop: desktop}
+	si.Cb = uint32(unsafe.Sizeof(*si))
+	cmdline, err := windows.UTF16PtrFromString(`"` + exe + `" tray`)
+	if err != nil {
+		return err
+	}
+	dir, err := windows.UTF16PtrFromString(app.Base)
+	if err != nil {
+		return err
+	}
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(primary, nil, cmdline, nil, nil, false, flags, envBlock, dir, si, &pi); err != nil {
+		return fmt.Errorf("CreateProcessAsUser: %w", err)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	return nil
+}
+
 // ---- the console session mutex ----
 //
 // Local\ZapretManagerConsole marks "a console host lives in this

@@ -28,7 +28,10 @@ var uiFS embed.FS
 
 func tokenPath() string { return app.P("state", "token") }
 
-// Token returns (creating if needed) the panel access token.
+// Token returns (creating if needed) the panel access token. HOST
+// callers only: Token mints a fresh token when the file cannot be
+// read — the right move for the host that owns the file, and a trap
+// for everyone else (see StoredToken).
 func Token() string {
 	t := strings.TrimSpace(app.ReadText(tokenPath()))
 	if len(t) >= 32 {
@@ -39,6 +42,38 @@ func Token() string {
 	t = hex.EncodeToString(b)
 	_ = app.WriteText(tokenPath(), t)
 	return t
+}
+
+// StoredToken returns the persisted panel token WITHOUT creating one:
+// ok is false when the file is missing, implausible, or UNREADABLE —
+// the state ACL (Administrators + SYSTEM) keeps it from every
+// non-elevated process by design. Unelevated callers (the launcher
+// stub, the tray companion) must use it to decide whether they may
+// build a login URL at all: Token() would hand them a random token
+// that was never persisted, and the panel would answer «Неверный
+// токен» — the 2026-12-04 episode, root-caused in the 1.3.7 hunt: a
+// clean self-update never rotates the token (the update swaps only
+// the exe, Token() is unchanged since 1.2.0); the dead-end page came
+// from a token fabricated by a process that could not read the file.
+func StoredToken() (string, bool) {
+	t := strings.TrimSpace(app.ReadText(tokenPath()))
+	if len(t) < 32 {
+		return "", false
+	}
+	return t, true
+}
+
+// PanelURL is the URL an unelevated caller may open: the login URL
+// when the stored token is readable by this process, the bare panel
+// address otherwise. The browser's zm_token cookie (MaxAge a year,
+// set by every successful login) authenticates the bare address; a
+// browser without the cookie lands on the panel's own explanation
+// page — never on the «Неверный токен» dead end.
+func PanelURL() string {
+	if t, ok := StoredToken(); ok {
+		return BaseURL() + "/login?t=" + t
+	}
+	return BaseURL() + "/"
 }
 
 func Port() int { return app.S().Port }
@@ -134,6 +169,19 @@ func Handler() http.Handler {
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
 		if subtle.ConstantTimeCompare([]byte(t), []byte(Token())) != 1 {
+			// A wrong t in an already-authenticated browser is a stale
+			// or fabricated link (an unelevated caller's PanelURL cannot
+			// read the token file), not an attack: the valid cookie
+			// wins and the user lands on the panel instead of the
+			// dead-end error page (1.3.7).
+			if authed(r) {
+				next := r.URL.Query().Get("next")
+				if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsAny(next, "\\\r\n") {
+					next = "/"
+				}
+				http.Redirect(w, r, next, http.StatusFound)
+				return
+			}
 			http.Error(w, "Неверный токен. Откройте панель ярлыком Zapret Manager.", http.StatusForbidden)
 			return
 		}

@@ -27,3 +27,29 @@ func TestShouldInstall(t *testing.T) {
 		}
 	}
 }
+
+// Package 1.3.7 (hunt, H7): the fast path must not spawn the tray
+// companion from an installed copy that predates the `tray` command —
+// a pre-1.3.6 exe answers an unknown command with an elevation prompt
+// and a usage printout, not with an icon.
+func TestTrayCompanionSupported(t *testing.T) {
+	cases := []struct {
+		name      string
+		installed string
+		known     bool
+		want      bool
+	}{
+		{"первый трей — 1.3.6", "1.3.6", true, true},
+		{"новее", "1.3.7", true, true},
+		{"старее — 1.3.5", "1.3.5", true, false},
+		{"старьё — 1.2.0", "1.2.0", true, false},
+		{"записи нет (до-1.3.4 установка)", "", false, false},
+		{"v-префикс", "v1.3.6", true, true},
+	}
+	for _, c := range cases {
+		if got := trayCompanionSupported(c.installed, c.known); got != c.want {
+			t.Errorf("%s: trayCompanionSupported(%q, %v) = %v, want %v",
+				c.name, c.installed, c.known, got, c.want)
+		}
+	}
+}

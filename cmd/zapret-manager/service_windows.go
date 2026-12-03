@@ -10,6 +10,7 @@ import (
 
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/core"
+	"github.com/zapretmanager/zmwin/internal/osx"
 )
 
 func isService() bool {
@@ -27,6 +28,18 @@ func (handler) Execute(_ []string, req <-chan svc.ChangeRequest, st chan<- svc.S
 	done := make(chan error, 1)
 	go func() { done <- core.Run(ctx) }()
 	st <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	// Every service start owes the user session its tray companion
+	// (1.3.7, D1): this single point covers the SCM boot start, the
+	// launcher's start, and the restart-helper's start after a
+	// self-update — the three paths that in 1.3.6 left the current
+	// session without an icon until the next logon. The companion
+	// dedupes itself by mutex, and a session that is not there yet
+	// (boot before logon) is covered by the Run entry instead.
+	go func() {
+		if err := osx.SpawnTrayAsUser(app.ExePath()); err != nil {
+			app.Logf("tray: компаньон не запущен: %v", err)
+		}
+	}()
 	for {
 		select {
 		case c := <-req:

@@ -138,6 +138,13 @@ func Shutdown() {
 	byetube.Shutdown()
 	doh.Shutdown()
 	routing.Stop()
+	// AmneziaWG tunnels are separate services: nothing stops them by
+	// itself when the host goes down. Since 1.3.7 the stop lives here,
+	// for every host — in 1.3.5/1.3.6 only the console exit path did
+	// it, and a service-mode «Выключить всё» left tunnels routing.
+	if names := awg.StopAllRunning(); len(names) > 0 {
+		app.Logf("shutdown: остановлены туннели AmneziaWG: %v", names)
+	}
 	osx.StopAll()
 	app.ClearRunLock()
 }
