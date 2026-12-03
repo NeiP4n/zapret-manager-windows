@@ -139,7 +139,7 @@ const ZM = {
   nav() {
     const groups = [
       ['', ['dash']], ['Обход блокировок', ['zapret', 'zapret2', 'bytetube']],
-      ['VPN и маршрутизация', ['steer', 'forkozz', 'mixomo', 'awg']],
+      ['VPN и маршрутизация', ['vpn', 'steer', 'forkozz', 'mixomo', 'awg']],
       ['Сеть', ['hosts', 'doh', 'tgproxy']], ['', ['system']],
     ];
     let h = '';

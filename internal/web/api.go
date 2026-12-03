@@ -808,6 +808,59 @@ func register() {
 		return M{"delays": d}, err
 	})
 	reg("rt_explain", func(ctx context.Context, a Args) (any, error) { return routing.ExplainRoute(a.S("target")), nil })
+
+	// ---- VPN page (1.3.0): subscriptions, nodes, plain-words routing ----
+	reg("vpn_status", func(ctx context.Context, a Args) (any, error) { return routing.VPNStatus(), nil })
+	reg("vpn_source", func(ctx context.Context, a Args) (any, error) {
+		src, err := routing.VPNSource(a.S("id"))
+		return M{"content": src}, err
+	})
+	reg("vpn_add", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Добавление подписки VPN", func(j *app.Job) error {
+			_, err := routing.VPNAdd(j.Ctx(), a.S("content"), j.Say)
+			return err
+		})
+	})
+	reg("vpn_update", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Обновление подписки VPN", func(j *app.Job) error {
+			return routing.VPNUpdate(j.Ctx(), a.S("id"), j.Say)
+		})
+	})
+	reg("vpn_edit", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Изменение подписки VPN", func(j *app.Job) error {
+			return routing.VPNEdit(j.Ctx(), a.S("id"), a.S("name"), a.S("url"), a.S("content"), j.Say)
+		})
+	})
+	reg("vpn_delete", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.VPNDelete(ctx, a.S("id"))
+	})
+	reg("vpn_sub_toggle", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.VPNSubToggle(ctx, a.S("id"), a.B("on"))
+	})
+	reg("vpn_enable", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Переключение VPN", func(j *app.Job) error {
+			return routing.VPNEnable(j.Ctx(), a.B("on"), j.Say)
+		})
+	})
+	reg("vpn_select", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.VPNSelect(a.S("cfg"))
+	})
+	reg("vpn_ping", func(ctx context.Context, a Args) (any, error) {
+		d, err := routing.VPNPing()
+		return M{"delays": d}, err
+	})
+	reg("vpn_buckets", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Маршрутизация VPN", func(j *app.Job) error {
+			var b routing.VPNBuckets
+			if err := a.Into("buckets", &b); err != nil {
+				return err
+			}
+			return routing.VPNSetBuckets(j.Ctx(), b)
+		})
+	})
+	reg("vpn_auto", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.VPNSetAuto(a.S("value"))
+	})
 }
 
 func argsPreview() string {

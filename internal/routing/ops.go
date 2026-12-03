@@ -293,6 +293,7 @@ func MixomoGenerate(ctx context.Context, m Mixomo, say func(string, ...any)) err
 		return err
 	}
 	c.Mixomo.Enabled = true
+	c.VPN.Enabled = false // one engine mode at a time: Mixomo wins, VPN waits
 	return apply(ctx, c, say)
 }
 
@@ -310,6 +311,9 @@ func MixomoSettings(ctx context.Context, m Mixomo) error {
 		}
 	}
 	c.Mixomo.Enabled, c.Mixomo.AutoRestart = m.Enabled, m.AutoRestart
+	if m.Enabled {
+		c.VPN.Enabled = false // one engine mode at a time: Mixomo wins, VPN waits
+	}
 	return apply(ctx, c, nil)
 }
 
@@ -399,6 +403,21 @@ func ExplainRoute(target string) Explain {
 	if matchCustom(c.Exclude, t, ip) {
 		r.Route, r.Reason = "напрямую", "адрес в исключениях — идёт мимо VPN"
 		return r
+	}
+	if c.VPN.Enabled {
+		// same priority as Generate: VPN bucket, then Zapret, then Direct
+		if matchCustom(c.VPN.Buckets.VPN, t, ip) {
+			r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+			return r
+		}
+		if matchCustom(c.VPN.Buckets.Zapret, t, ip) {
+			r.Route, r.Reason = "Zapret", "список «Через Zapret» на странице VPN — напрямую, а Zapret обрабатывает трафик сам"
+			return r
+		}
+		if matchCustom(c.VPN.Buckets.Direct, t, ip) {
+			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN"
+			return r
+		}
 	}
 	check := func(services []string, domains, subnets string) string {
 		if matchCustom(domains, t, ip) {
@@ -636,6 +655,7 @@ func nightDue(c Config, now time.Time) bool {
 
 // Tick refreshes lists by interval and performs the Mixomo daily restart.
 func Tick(ctx context.Context, now time.Time) {
+	vpnTick(ctx, now) // VPN subscription auto-update runs even in mode "off" (repair)
 	c := Load()
 	if c.mode() == "off" || !Installed() {
 		return

@@ -125,7 +125,7 @@ func InstallUI(j *app.Job) error {
 
 func Remove(j *app.Job) error {
 	osx.ProcStop(procName)
-	app.Remove(Dir(), warpKeysPath())
+	app.Remove(Dir(), warpKeysPath(), vpnDir())
 	mu.Lock()
 	_ = save(Config{})
 	mu.Unlock()
@@ -395,7 +395,6 @@ func Generate(c Config) (M, error) {
 	ruleProv := M{}
 	var groups []M
 	var rules []string
-	used := map[string]bool{}
 
 	addRP := func(name, behavior, path string) {
 		ruleProv[name] = M{"type": "file", "behavior": behavior, "format": "text", "path": path}
@@ -441,6 +440,38 @@ func Generate(c Config) (M, error) {
 	rules = append(rules, "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
 		"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve")
 
+	// VPN page (1.3.0): subscription proxies/groups join the same config,
+	// and the three plain-words buckets become rules right here — after
+	// the global exclusions, before sections and Steer (first match wins,
+	// priority «Через VPN» > «Через Zapret» > «Напрямую»).
+	if c.VPN.Enabled {
+		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
+		proxies = append(proxies, pxs...)
+		groups = append(groups, grps...)
+		targets := []struct {
+			list   string
+			target string
+			on     bool
+		}{
+			{c.VPN.Buckets.VPN, vpnGroup, len(grps) > 0}, // no group → no rule (mihomo -t)
+			{c.VPN.Buckets.Zapret, "DIRECT", true},
+			{c.VPN.Buckets.Direct, "DIRECT", true},
+		}
+		hasProc := false
+		for _, t := range targets {
+			if !t.on {
+				continue
+			}
+			r, hp := bucketRules(t.list, t.target)
+			rules = append(rules, r...)
+			hasProc = hasProc || hp
+		}
+		if hasProc {
+			// PROCESS-NAME rules are inert while find-process-mode is off
+			m["find-process-mode"] = "always"
+		}
+	}
+
 	needWarp := c.Steer.Enabled
 	for _, s := range c.Sections {
 		if s.Enabled && (s.Mode == "warp" || s.Chain == "warp") {
@@ -459,16 +490,10 @@ func Generate(c Config) (M, error) {
 		}
 		groups = append(groups, M{"name": "WARP", "type": "url-test", "proxies": names, "url": "https://www.gstatic.com/generate_204",
 			"interval": 300, "tolerance": 80, "lazy": false})
-		used["WARP"] = true
 	}
 
 	// Group names are fixed up front: exit chains refer to them by section ID.
-	names := map[string]string{}
-	for _, s := range c.Sections {
-		if s.Enabled {
-			names[s.ID] = groupName(s, used)
-		}
-	}
+	names, _ := groupNames(c)
 	// chainTarget resolves a section's exit chain to a group name. mihomo has
 	// no group-level chaining (relay groups are removed, dialer-proxy on a
 	// group is rejected), so the chain is applied per proxy / per provider
@@ -686,6 +711,9 @@ func (c Config) mode() string {
 			return "generated"
 		}
 	}
+	if c.VPN.Enabled && vpnGoodNodes(c) > 0 {
+		return "generated"
+	}
 	return "off"
 }
 
@@ -883,6 +911,15 @@ func applyPins(c Config) {
 		g := groupName(s, used)
 		if s.Pinned != "" {
 			_ = Select(g, s.Pinned)
+		}
+	}
+	if c.VPN.Enabled {
+		// The stored VPN selection wins over mihomo's store-selected
+		// leftovers; with no selection, auto is pinned explicitly.
+		if cfg := activeCfg(c, collectVPN(c)); cfg != "" {
+			_ = Select(vpnGroup, cfg)
+		} else {
+			_ = Select(vpnGroup, vpnAutoGroup)
 		}
 	}
 }

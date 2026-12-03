@@ -153,6 +153,7 @@ type Config struct {
 	Sections  []Section `json:"sections"`
 	Steer     Steer     `json:"steer"`
 	Mixomo    Mixomo    `json:"mixomo"`
+	VPN       VPNConfig `json:"vpn"`
 	Catalogs  []Catalog `json:"catalogs"`
 	Exclude   string    `json:"exclude"`
 	DNSMode   string    `json:"dns_mode"` // fake-ip | redir-host
