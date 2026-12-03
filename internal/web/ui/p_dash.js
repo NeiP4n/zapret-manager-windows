@@ -69,15 +69,15 @@ ZM.page('dash', {
     ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}`;
   },
   act: {
-    direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»' }); },
+    direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»', mode: 'quiet', busy: b }); },
     async zstart() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'start' }, { ok: 'Zapret запущен' }); },
     zstop() { ZM.call('zapret_action', { action: 'stop' }, { ok: 'Zapret остановлен' }); },
     zrestart() { ZM.call('zapret_action', { action: 'restart' }, { ok: 'Zapret перезапущен' }); },
-    async zinstall() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret' }); },
+    async zinstall() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret', mode: 'auto' }); },
     async zfull() {
       if (!await beforeZapret()) return;
       if (await ZM.confirm('Установить и настроить Zapret?', 'Поставим Zapret, применим стратегию v7, добавим популярные блоки в hosts и игровую стратегию Gv1 — как пункт «f» в меню на роутере.'))
-        ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret' });
+        ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret', mode: 'auto' });
     },
     async vers(b) {
       b.disabled = true; b.innerHTML = '<span class="spin"></span>';

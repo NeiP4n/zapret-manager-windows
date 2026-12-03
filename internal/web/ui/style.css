@@ -105,6 +105,7 @@ label.chk { display: inline-flex; align-items: center; gap: 8px; cursor: pointer
 .switch i::after { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: #fff; border-radius: 50%; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: .15s; }
 .switch input:checked + i { background: var(--accent); border-color: var(--accent); }
 .switch input:checked + i::after { left: 18px; }
+.switch input:disabled + i { opacity: .45; cursor: wait; }
 .tog { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .tog:first-of-type { border-top: 0; }
 .tog .t { flex: 1; }
@@ -112,6 +113,16 @@ label.chk { display: inline-flex; align-items: center; gap: 8px; cursor: pointer
 .tog .t small { color: var(--muted); font-size: 12px; }
 
 .grid-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+/* VPN countries as blocks: tiles flow left to right and wrap; the picked
+   tile's servers open in a panel under the row (see p_vpn.js). */
+.vpn-tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+.vpn-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 128px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); cursor: pointer; text-align: left; font: inherit; }
+.vpn-tile:hover { border-color: var(--accent); }
+.vpn-tile.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.vpn-tile .vt-name { font-weight: 600; font-size: 13.5px; }
+.vpn-tile .vt-meta { color: var(--muted); font-size: 12px; }
+.vpn-tile .vt-meta .dead { color: var(--bad, #c0392b); }
+.vpn-tile .vt-flag { font-size: 17px; line-height: 1.1; }
 .tile { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; cursor: pointer; text-decoration: none; color: var(--text); min-width: 0; }
 .tile:hover { background: var(--hover); }
 .tile .tt { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
@@ -154,7 +165,18 @@ pre.log .k { color: var(--ok); }
 .right { margin-left: auto; }
 .nowrap { white-space: nowrap; }
 .empty { color: var(--muted); text-align: center; padding: 24px; }
-.spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sp 0.8s linear infinite; vertical-align: -2px; }
+/* Spinner: a static track ring (painted, not a border) + a rotating
+   conic arc masked to the same ring. No bordered box rotates — on the
+   user's machine a thin "needle" line span out of the old border ring's
+   centre and spun with it (screenshots 2026-12-03); the painted arc has
+   no border path to anchor such an artefact to. */
+.spin { display: inline-block; width: 14px; height: 14px; border-radius: 50%; vertical-align: -2px; position: relative; flex-shrink: 0;
+  background: radial-gradient(farthest-side, transparent calc(100% - 2px), var(--line) calc(100% - 2px)); }
+.spin::before { content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(from 0deg, var(--accent) 0deg 90deg, transparent 90deg 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  animation: sp 0.8s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
 
 #toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 60; max-width: min(420px, calc(100vw - 36px)); }
@@ -280,6 +302,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .zm-row .lbl, :root[data-skin="ultrakill"] .kv span:nth-child(odd), :root[data-skin="ultrakill"] .field > span,
 :root[data-skin="ultrakill"] table.zm th { font-family: var(--hud); text-transform: uppercase; letter-spacing: .08em; font-size: 11.5px; color: var(--muted); }
 :root[data-skin="ultrakill"] .tile { border-radius: 0; background: rgba(10,8,10,.88); border: 1px solid rgba(255,255,255,.18); transition: background .15s, border-color .15s; }
+:root[data-skin="ultrakill"] .vpn-tile { border-radius: 0; background: rgba(10,8,10,.88); border-color: rgba(255,255,255,.18); font-family: var(--hud); }
+:root[data-skin="ultrakill"] .vpn-tile.on { border-color: #ff0000; box-shadow: inset 0 0 0 1px #ff0000; }
 :root[data-skin="ultrakill"] .tile:hover { background: rgba(255,0,0,.12); border-color: #ff0000; transform: none; }
 :root[data-skin="ultrakill"] .tile .tt { font-family: var(--hud); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; }
 :root[data-skin="ultrakill"] .tile .ts { font-family: var(--hud); font-size: 11.5px; }
@@ -327,7 +351,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .toast.ok::before { content: "+ "; color: var(--ok); font-family: var(--hud); }
 :root[data-skin="ultrakill"] .toast.err { border-left-color: var(--bad); }
 :root[data-skin="ultrakill"] .zm-modal { background: rgba(0,0,0,.78); backdrop-filter: blur(2px); }
-:root[data-skin="ultrakill"] .spin { border-color: rgba(255,0,0,.16); border-top-color: #ff0000; }
+:root[data-skin="ultrakill"] .spin { background: radial-gradient(farthest-side, transparent calc(100% - 2px), rgba(255,0,0,.16) calc(100% - 2px)); }
+:root[data-skin="ultrakill"] .spin::before { background: conic-gradient(from 0deg, #ff0000 0deg 90deg, transparent 90deg 360deg); }
 
 /* STYLE meter (dashboard) — canon rank hues, chromatic fringe on the letter */
 .uk-style { position: relative; }

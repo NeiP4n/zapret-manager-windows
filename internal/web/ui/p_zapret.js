@@ -198,10 +198,10 @@ ZM.page('zapret', {
 
   act: {
     tab(b) { this.tab = b.dataset.tab; ZM.refresh(); },
-    async install() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret' }); },
-    defallow() { ZM.call('zapret_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret' }); },
-    async full() { if (!await beforeZapret()) return; if (await ZM.confirm('Переустановить и настроить?', 'Zapret будет удалён и поставлен заново, затем применятся v7, блоки hosts и игровая стратегия Gv1.')) ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret' }); },
-    async remove() { if (await ZM.confirm('Удалить Zapret?', 'Будут удалены winws, стратегии, списки и результаты тестов.', 'Удалить', true)) ZM.call('zapret_action', { action: 'remove' }, { title: 'Удаление Zapret' }); },
+    async install() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret', mode: 'auto' }); },
+    defallow() { ZM.call('zapret_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret', mode: 'auto' }); },
+    async full() { if (!await beforeZapret()) return; if (await ZM.confirm('Переустановить и настроить?', 'Zapret будет удалён и поставлен заново, затем применятся v7, блоки hosts и игровая стратегия Gv1.')) ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret', mode: 'auto' }); },
+    async remove() { if (await ZM.confirm('Удалить Zapret?', 'Будут удалены winws, стратегии, списки и результаты тестов.', 'Удалить', true)) ZM.call('zapret_action', { action: 'remove' }, { title: 'Удаление Zapret', mode: 'auto' }); },
     async start() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'start' }, { ok: 'Zapret запущен' }); },
     stop() { ZM.call('zapret_action', { action: 'stop' }, { ok: 'Zapret остановлен' }); },
     async restart() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'restart' }, { ok: 'Перезапущен' }); },
@@ -209,8 +209,8 @@ ZM.page('zapret', {
     setv(b) { ZM.call('strategy_set', { kind: 'v', id: b.dataset.id }, { ok: 'Стратегия v' + b.dataset.id + ' применена' }); },
     setfs() { ZM.call('strategy_set', { kind: 'flowseal', id: val('fsSel') }, { ok: 'Применена ' + val('fsSel') }); },
     setyt() { ZM.call('strategy_set', { kind: 'youtube', id: val('ytSel') }, { ok: 'Готово' }); },
-    fsload() { ZM.call('strategy_list', { kind: 'flowseal', refresh: true }, { title: 'Загрузка стратегий Flowseal' }); },
-    ytload() { ZM.call('strategy_list', { kind: 'youtube', refresh: true }, { title: 'Загрузка YouTube-стратегий' }); },
+    fsload() { ZM.call('strategy_list', { kind: 'flowseal', refresh: true }, { title: 'Загрузка стратегий Flowseal', mode: 'auto' }); },
+    ytload() { ZM.call('strategy_list', { kind: 'youtube', refresh: true }, { title: 'Загрузка YouTube-стратегий', mode: 'auto' }); },
     quic(b) { ZM.call('youtube_quic_set', { on: b.checked }, { ok: b.checked ? 'QUIC-блок добавлен' : 'QUIC-блок убран' }); },
     rkn(b) { ZM.call('opt_set', { what: 'rkn', val: b.checked ? 'on' : 'off' }, { ok: 'Готово' }); },
     wss(b) { ZM.call('opt_set', { what: 'wssize', val: b.checked ? 'on' : 'off' }, { ok: 'Готово' }); },
@@ -247,7 +247,7 @@ ZM.page('zapret', {
       } else if (this.tmode === 'gvonly' && this.tbase && this.tbase !== 'none') {
         extra = this.tbase + (this.tipid ? ' ipid' : '');
       }
-      ZM.call('test_start', { mode: this.tmode, domains: val('tdoms'), extra }, { title: 'Тест стратегий' });
+      ZM.call('test_start', { mode: this.tmode, domains: val('tdoms'), extra }, { title: 'Тест стратегий', mode: 'auto' });
     },
     tstop() { ZM.call('test_stop', {}, { ok: 'Тест останавливается…' }); },
     tadd() { ZM.call('add_user_domains', { domains: val('tdoms') }, { ok: 'Домены добавлены в свой список' }); },
@@ -260,7 +260,7 @@ ZM.page('zapret', {
     },
     abOn() { ZM.call('autobest_set', { time: val('abTime'), mode: val('abMode') }, { ok: 'Автоподбор включён' }); },
     abOff() { ZM.call('autobest_set', { time: 'off', mode: val('abMode') }, { ok: 'Автоподбор выключен' }); },
-    abRun() { ZM.call('autobest_run', {}, { title: 'Автоподбор стратегии' }); },
+    abRun() { ZM.call('autobest_run', {}, { title: 'Автоподбор стратегии', mode: 'auto' }); },
     async csave() { const r = await ZM.call('test_custom_set', { content: val('custom') }, { reload: false }); if (r) ZM.toast(`Сохранено стратегий: ${r.count}`, 'ok'); },
     osave() { ZM.call('nfqws_opt_set', { content: val('opt') }, { ok: 'Стратегия сохранена, winws перезапущен' }); },
     async export() { const r = await ZM.api('export_router'); ZM.modal(`<h3>Экспорт для роутера</h3><p class="hint">Вставьте в /etc/config/zapret вместо соответствующих опций.</p><pre class="log">${esc(r.text)}</pre><div class="zm-actions"><button class="btn" data-copy="${esc(r.text)}">Копировать</button><button class="btn pri" onclick="ZM.closeModal()">Закрыть</button></div>`); },
@@ -412,9 +412,9 @@ ZM.page('zapret2', {
     </div>`;
   },
   act: {
-    install() { ZM.call('z2_action', { action: 'install' }, { title: 'Установка Zapret2' }); },
-    defallow() { ZM.call('z2_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret2' }); },
-    async remove() { if (await ZM.confirm('Удалить Zapret2?', '', 'Удалить', true)) ZM.call('z2_action', { action: 'remove' }, { title: 'Удаление Zapret2' }); },
+    install() { ZM.call('z2_action', { action: 'install' }, { title: 'Установка Zapret2', mode: 'auto' }); },
+    defallow() { ZM.call('z2_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret2', mode: 'auto' }); },
+    async remove() { if (await ZM.confirm('Удалить Zapret2?', '', 'Удалить', true)) ZM.call('z2_action', { action: 'remove' }, { title: 'Удаление Zapret2', mode: 'auto' }); },
     start() { ZM.call('z2_action', { action: 'start' }, { ok: 'Запущен' }); },
     stop() { ZM.call('z2_action', { action: 'stop' }, { ok: 'Остановлен' }); },
     log() { logViewer('winws2'); },
@@ -452,7 +452,7 @@ ZM.page('zapret2', {
       try { await ZM.api('z2_blob_set', { items }); this.z2b = null; ZM.toast('Блобы сохранены, Zapret2 перезапущен', 'ok'); ZM.refresh(); }
       catch (e) { ZM.toast(e.message, 'err'); }
     },
-    z2bcheck() { ZM.call('z2_blob_check', {}, { title: 'Проверка блобов Zapret2' }); },
+    z2bcheck() { ZM.call('z2_blob_check', {}, { title: 'Проверка блобов Zapret2', mode: 'auto' }); },
     // --- ports ---
     z2psync(b) {
       const p = this.p2info || {};

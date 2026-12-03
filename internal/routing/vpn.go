@@ -233,11 +233,110 @@ func vpnProxiesGroups(c Config, caches map[string][]ParsedNode) (proxies []M, gr
 
 // ---------------- fetch ----------------
 
-// fetchSub downloads a subscription with a clash UA (providers answer
-// Clash YAML to it; those who don't send base64 — the parser takes both)
-// and reads the subscription-userinfo header. Mirrors app.FetchText's
-// guards (HTML rejection, size limit) but needs the headers, so it is
-// local. Only http(s); the URL is the user's own, entered in his panel.
+// maskSubURL renders a subscription URL safe for logs and error texts:
+// the host stays (the user recognises his provider by it), the path and
+// the query — where the personal token lives — are hidden.
+func maskSubURL(rawurl string) string {
+	u, err := url.Parse(rawurl)
+	if err != nil || u.Host == "" {
+		return "ссылка подписки"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
+}
+
+// scrubSubURL removes every trace of a subscription URL (full form, path,
+// query, token) from an error text before it can reach a log or the
+// stored LastError. Transport errors embed the full URL via *url.Error —
+// that is exactly how a token would leak.
+func scrubSubURL(text, rawurl string) string {
+	if rawurl == "" {
+		return text
+	}
+	text = strings.ReplaceAll(text, rawurl, maskSubURL(rawurl))
+	if u, err := url.Parse(rawurl); err == nil {
+		for _, frag := range []string{u.EscapedPath(), u.RawQuery, u.Query().Encode()} {
+			if len(frag) > 3 {
+				text = strings.ReplaceAll(text, frag, "…")
+			}
+		}
+	}
+	return text
+}
+
+// setErr records a subscription failure in LastError with the sub's own
+// URL scrubbed out — LastError is persisted and shown on the sub's card.
+func (s *VPNSub) setErr(err error) {
+	if err == nil {
+		s.LastError = ""
+		return
+	}
+	s.LastError = scrubSubURL(err.Error(), s.URL)
+}
+
+// subUserAgents is the request-identity cascade for subscription fetches.
+// Panels gate on the client string: some answer only clash clients, some
+// cut unknown ones mid-connection (a bare EOF), some serve an HTML page
+// to anything but a browser. One fixed UA (1.3.0) lost to all of those.
+var subUserAgents = []string{
+	"clash.meta",
+	"clash-verge/v2.2.0",
+	"sing-box/1.11.0",
+	"Happ/1.60.0",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+}
+
+// fetchFail is one failed fetchSub attempt; next=true means another
+// identity (or one retry of the same one, for transport failures) may
+// still succeed.
+type fetchFail struct {
+	next bool
+	err  error
+}
+
+func (f *fetchFail) Error() string { return f.err.Error() }
+
+// fetchSubOnce makes a single download attempt with one User-Agent.
+func fetchSubOnce(ctx context.Context, rawurl, ua string) (string, VPNSub, error) {
+	var info VPNSub
+	req, err := http.NewRequestWithContext(ctx, "GET", rawurl, nil)
+	if err != nil {
+		return "", info, &fetchFail{err: err}
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		// *url.Error embeds the full URL — keep only the cause.
+		cause := err
+		if ue, ok := err.(*url.Error); ok {
+			cause = ue.Err
+		}
+		return "", info, &fetchFail{next: true, err: fmt.Errorf("соединение не удалось: %v", cause)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", info, &fetchFail{next: true, err: fmt.Errorf("провайдер подписки ответил HTTP %d", resp.StatusCode)}
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+	if err != nil {
+		return "", info, &fetchFail{next: true, err: fmt.Errorf("сервер оборвал загрузку: %v", err)}
+	}
+	if len(b) > 8<<20 {
+		return "", info, fmt.Errorf("подписка слишком большая (больше 8 МБ)")
+	}
+	head := strings.ToLower(string(b[:min(len(b), 512)]))
+	if strings.Contains(head, "<html") || strings.Contains(head, "<!doctype") {
+		return "", info, &fetchFail{next: true, err: fmt.Errorf("по ссылке пришла веб-страница, а не подписка")}
+	}
+	info.Up, info.Down, info.Total, info.Expire = parseSubInfo(resp.Header.Get("subscription-userinfo"))
+	return strings.ReplaceAll(string(b), "\r", ""), info, nil
+}
+
+// fetchSub downloads a subscription, walking the User-Agent cascade with
+// a retry per identity on transport failures (providers answer Clash
+// YAML to a clash UA; those who don't send base64 — the parser takes
+// both) and reads the subscription-userinfo header. Every error it
+// returns is scrubbed of the URL: the token never reaches a log or
+// LastError. Only http(s); the URL is the user's own, from his panel.
 func fetchSub(ctx context.Context, rawurl string) (string, VPNSub, error) {
 	var info VPNSub
 	u, err := url.Parse(rawurl)
@@ -247,34 +346,36 @@ func fetchSub(ctx context.Context, rawurl string) (string, VPNSub, error) {
 	if app.Offline {
 		return "", info, fmt.Errorf("нет сети (включён offline-режим)")
 	}
-	cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, "GET", rawurl, nil)
-	if err != nil {
-		return "", info, err
+	var last error
+	for _, ua := range subUserAgents {
+		for try := 0; try < 2; try++ {
+			body, got, err := fetchSubOnce(cctx, rawurl, ua)
+			if err == nil {
+				return body, got, nil
+			}
+			last = err
+			ff, ok := err.(*fetchFail)
+			if !ok || !ff.next {
+				return "", info, fmt.Errorf("%s: %v", maskSubURL(rawurl), scrubSubURL(err.Error(), rawurl))
+			}
+			// A server that answered (HTTP status, web page) will not
+			// change its mind for the same identity — move on. A
+			// transport failure (EOF, reset) earns one retry first.
+			if !strings.HasPrefix(ff.err.Error(), "соединение не удалось") && !strings.HasPrefix(ff.err.Error(), "сервер оборвал") {
+				break
+			}
+			if try == 0 {
+				select {
+				case <-cctx.Done():
+					return "", info, fmt.Errorf("не удалось скачать подписку (%s): превышено время ожидания", maskSubURL(rawurl))
+				case <-time.After(600 * time.Millisecond):
+				}
+			}
+		}
 	}
-	req.Header.Set("User-Agent", "clash.meta")
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		return "", info, fmt.Errorf("не удалось скачать подписку: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", info, fmt.Errorf("провайдер подписки ответил HTTP %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
-	if err != nil {
-		return "", info, err
-	}
-	if len(b) > 8<<20 {
-		return "", info, fmt.Errorf("подписка слишком большая (больше 8 МБ)")
-	}
-	head := strings.ToLower(string(b[:min(len(b), 512)]))
-	if strings.Contains(head, "<html") || strings.Contains(head, "<!doctype") {
-		return "", info, fmt.Errorf("по ссылке пришла веб-страница, а не подписка")
-	}
-	info.Up, info.Down, info.Total, info.Expire = parseSubInfo(resp.Header.Get("subscription-userinfo"))
-	return strings.ReplaceAll(string(b), "\r", ""), info, nil
+	return "", info, fmt.Errorf("не удалось скачать подписку (%s): %v", maskSubURL(rawurl), scrubSubURL(last.Error(), rawurl))
 }
 
 // parseSubInfo parses "upload=…; download=…; total=…; expire=…".
@@ -339,12 +440,12 @@ func validateVPNSet(c Config, caches map[string][]ParsedNode) error {
 func stageSub(c Config, sub *VPNSub, body string) (func(), error) {
 	res, err := ParseSubscription(body)
 	if err != nil {
-		sub.LastError = err.Error()
+		sub.setErr(err)
 		return nil, err
 	}
 	if res.Good == 0 {
 		err := fmt.Errorf("в подписке не нашлось ни одного рабочего сервера — оставлен прежний список")
-		sub.LastError = err.Error()
+		sub.setErr(err)
 		return nil, err
 	}
 	vpnMu.Lock()
@@ -353,7 +454,7 @@ func stageSub(c Config, sub *VPNSub, body string) (func(), error) {
 	caches[sub.ID] = res.Nodes
 	if err := validateVPNSet(c, caches); err != nil {
 		vpnMu.Unlock()
-		sub.LastError = err.Error()
+		sub.setErr(err)
 		return nil, err
 	}
 	if err := saveCache(sub.ID, res.Nodes); err != nil {
@@ -488,7 +589,7 @@ func VPNUpdate(ctx context.Context, id string, say func(string, ...any)) error {
 	say("==> Скачиваем подписку «%s»", sub.Name)
 	body, info, err := fetchSub(ctx, sub.URL)
 	if err != nil {
-		sub.LastError = err.Error()
+		sub.setErr(err)
 		mu.Lock()
 		_ = save(c)
 		mu.Unlock()
@@ -866,7 +967,7 @@ func vpnAutoRun(ctx context.Context, now time.Time) {
 		}
 		body, info, err := fetchSub(ctx, sub.URL)
 		if err != nil {
-			sub.LastError = err.Error()
+			sub.setErr(err)
 			continue
 		}
 		sub.Up, sub.Down, sub.Total, sub.Expire = info.Up, info.Down, info.Total, info.Expire

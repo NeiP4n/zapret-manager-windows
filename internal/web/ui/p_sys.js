@@ -91,7 +91,7 @@ ZM.page('system', {
       if (!name) return ZM.toast('Укажите имя профиля стиля', 'err');
       if (await ZM.call('style_preset_save', { name }, { ok: 'Профиль стиля сохранён', reload: false })) ZM.refresh();
     },
-    async papply(b) { await ZM.call('style_preset_apply', { name: b.dataset.name }, { title: 'Применение профиля стиля' }); },
+    async papply(b) { await ZM.call('style_preset_apply', { name: b.dataset.name }, { title: 'Применение профиля стиля', mode: 'auto' }); },
     async pdel(b) {
       if (!await ZM.confirm('Удалить профиль стиля?', 'Профиль «' + b.dataset.name + '» и его копии картинок будут удалены. Текущее оформление не изменится.', 'Удалить', true)) return;
       if (await ZM.call('style_preset_delete', { name: b.dataset.name }, { ok: 'Профиль стиля удалён', reload: false })) ZM.refresh();
@@ -113,7 +113,7 @@ ZM.page('system', {
     async uninstall() {
       if (!await ZM.confirm('Удалить Zapret Manager?', 'Будут остановлены и удалены Zapret, Zapret2, прокси, Mihomo и служба. Настройки сети вернутся к исходным.', 'Удалить всё', true)) return;
       if (!await ZM.confirm('Точно?', 'Отменить это нельзя.', 'Да, удалить', true)) return;
-      ZM.call('uninstall_all', {}, { title: 'Удаление Zapret Manager' });
+      ZM.call('uninstall_all', {}, { title: 'Удаление Zapret Manager', mode: 'auto' });
     },
   },
 });
@@ -156,7 +156,7 @@ function backupPreviewModal(r) {
     ZM.closeModal();
     if (x !== 'yes') return;
     if (!await ZM.confirm('Восстановить настройки?', 'Текущие настройки будут заменены копией, компоненты переприменятся. Автобэкап текущего состояния делается автоматически.', 'Восстановить')) return;
-    await ZM.call('backup_restore', r.id ? { id: r.id } : { name: r._file }, { title: 'Восстановление настроек' });
+    await ZM.call('backup_restore', r.id ? { id: r.id } : { name: r._file }, { title: 'Восстановление настроек', mode: 'auto' });
   });
 }
 

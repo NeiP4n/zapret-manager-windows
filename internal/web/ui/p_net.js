@@ -173,7 +173,7 @@ ZM.page('awg', {
       <p class="hint">Автоподбор по очереди поднимает туннель на каждой точке входа и ждёт рукопожатия.</p>`)}`;
   },
   act: {
-    client(b) { ZM.call('awg_client', { action: b.dataset.a }, { title: 'AmneziaWG' }); },
+    client(b) { ZM.call('awg_client', { action: b.dataset.a }, { title: 'AmneziaWG', mode: 'auto' }); },
     tun(b) { ZM.call('awg_tunnel', { name: b.dataset.n, action: b.dataset.a }, { ok: 'Готово' }); },
     fixset() { ZM.call('awg_fix_set', { mode: val('fixMode') }, { ok: 'Сохранено' }); },
     fixreset() { ZM.call('awg_fix_reset', {}, { ok: 'Попытки сброшены — проверка запущена' }); },
@@ -181,7 +181,7 @@ ZM.page('awg', {
     async del(b) { if (await ZM.confirm('Удалить туннель ' + b.dataset.n + '?', 'Конфигурация будет удалена.', 'Удалить', true)) ZM.call('awg_tunnel', { name: b.dataset.n, action: 'delete' }, { ok: 'Удалён' }); },
     async edit(b) { const r = await ZM.api('awg_conf_get', { name: b.dataset.n }); this.dlg(b.dataset.n, r.content); },
     add() { this.dlg('', ''); },
-    warp() { ZM.call('warp_generate', { opts: { endpoint: val('wEp'), i1: val('wI1'), full: val('wFull'), new_keys: val('wNew') } }, { title: 'WARP' }); },
+    warp() { ZM.call('warp_generate', { opts: { endpoint: val('wEp'), i1: val('wI1'), full: val('wFull'), new_keys: val('wNew') } }, { title: 'WARP', mode: 'auto' }); },
   },
   dlg(name, conf) {
     const d = ZM.modal(`<h3>${name ? 'Туннель ' + esc(name) : 'Новый туннель'}</h3>
@@ -253,8 +253,8 @@ ZM.page('tgproxy', {
       stBadge(true, t.running));
   },
   act: {
-    install(b) { ZM.call('tg_install', { id: b.dataset.id }, { title: 'TG WS Proxy' }); },
-    async remove(b) { if (await ZM.confirm('Удалить прокси?', '', 'Удалить', true)) ZM.call('tg_remove', { id: b.dataset.id }, { title: 'TG WS Proxy' }); },
+    install(b) { ZM.call('tg_install', { id: b.dataset.id }, { title: 'TG WS Proxy', mode: 'auto' }); },
+    async remove(b) { if (await ZM.confirm('Удалить прокси?', '', 'Удалить', true)) ZM.call('tg_remove', { id: b.dataset.id }, { title: 'TG WS Proxy', mode: 'auto' }); },
     act(b) { ZM.call('tg_action', { id: b.dataset.id, action: b.dataset.a }, { ok: 'Готово' }); },
     copy(b) { copy(b.dataset.l); },
     log(b) { logViewer('tg-' + b.dataset.id); },
@@ -336,15 +336,15 @@ ZM.page('bytetube', {
   },
   cfg(opts) { return { port: +val('bPort'), opts: opts || val('bOpts'), default_domains: val('bDef'), custom_domains: val('bCustom'), pac: val('bPac') }; },
   act: {
-    install() { ZM.call('bt_action', { action: 'install' }, { title: 'ByeTube' }); },
-    async remove() { if (await ZM.confirm('Удалить ByeTube?', 'Системный прокси (PAC) будет возвращён.', 'Удалить', true)) ZM.call('bt_action', { action: 'remove' }, { title: 'ByeTube' }); },
+    install() { ZM.call('bt_action', { action: 'install' }, { title: 'ByeTube', mode: 'auto' }); },
+    async remove() { if (await ZM.confirm('Удалить ByeTube?', 'Системный прокси (PAC) будет возвращён.', 'Удалить', true)) ZM.call('bt_action', { action: 'remove' }, { title: 'ByeTube', mode: 'auto' }); },
     start() { ZM.call('bt_action', { action: 'start' }, { ok: 'Запущен' }); },
     stop() { ZM.call('bt_action', { action: 'stop' }, { ok: 'Остановлен' }); },
     log() { logViewer('byedpi'); },
     preset(b) { const p = (this._presets || []).find(x => x.ID === b.value); if (b.value !== 'custom') ZM.api('bt_status').then(s => { const q = s.presets.find(x => x.ID === b.value); if (q) document.getElementById('bOpts').value = q.Opts; }); },
     save() { ZM.call('bt_config', { config: this.cfg() }, { ok: 'Сохранено' }); },
     use(b) { ZM.call('bt_config', { config: this.cfg(b.dataset.o) }, { ok: 'Стратегия применена' }); },
-    test() { ZM.call('bt_test', { extra: val('bExtra') }, { title: 'Подбор стратегии ByeDPI' }); },
+    test() { ZM.call('bt_test', { extra: val('bExtra') }, { title: 'Подбор стратегии ByeDPI', mode: 'auto' }); },
     autoon() { ZM.call('bt_auto', { on: true }, { ok: 'Ежедневный автоподбор включён' }); },
     autooff() { ZM.call('bt_auto', { on: false }, { ok: 'Ежедневный автоподбор выключен' }); },
   },

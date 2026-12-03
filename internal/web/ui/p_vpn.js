@@ -1,8 +1,8 @@
 'use strict';
-// VPN page (1.3.0): subscriptions of any format, servers grouped by
-// country, one-click choice, plain-words routing buckets. Everything
-// technical hides under «Технические детали»; the first screen is meant
-// to be understood without instructions.
+// VPN page (1.3.0): subscriptions of any format, servers by country —
+// country blocks since 1.3.1 — one-click choice, plain-words routing
+// buckets. Everything technical hides under «Технические детали»; the
+// first screen is meant to be understood without instructions.
 
 function vpnMaskURL(u) {
   try { const x = new URL(u); return x.host + '/…'; } catch (e) { return 'ссылка'; }
@@ -57,7 +57,17 @@ function vpnSubsHTML(st) {
     <p class="hint">Программа сама обновляет включённые подписки со ссылкой. Текстовые не обновляются — их меняют вручную.</p>`;
 }
 
-function vpnNodesHTML(st, openGroups) {
+// Countries are blocks (1.3.1): tiles flow left to right and wrap; a
+// click opens that country's servers in a panel under the row. sel:
+// undefined = auto (the active server's country, else the first one),
+// null = collapsed, a country code, or 'bad' for the problems block.
+function vpnPlural(n, forms) { return forms[n % 10 === 1 && n % 100 !== 11 ? 0 : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 1 : 2)]; }
+
+// The selection vpnNodesHTML actually rendered (after auto-resolution),
+// so a click on the auto-opened tile collapses it instead of re-picking it.
+let vpnResolvedSel = null;
+
+function vpnNodesHTML(st, sel) {
   const nodes = st.nodes || [];
   const good = nodes.filter(n => !n.bad), bad = nodes.filter(n => n.bad);
   if (!nodes.length) return '<p class="empty">Серверов пока нет</p>';
@@ -73,25 +83,40 @@ function vpnNodesHTML(st, openGroups) {
     const db = b.pinged && b.delay > 0 ? b.delay : (b.pinged ? 1e9 : 1e8);
     return da - db || a.name.localeCompare(b.name, 'ru');
   };
-  let firstOpen = true;
-  let h = `<div class="zm-row" style="margin-bottom:6px"><button class="btn sm ${!st.active_label ? 'on' : ''}" data-act="vpnAuto">Автовыбор${st.best_delay ? ` · ${st.best_delay} мс` : ''}</button>
+  for (const g of groups) g.list.sort(cmp);
+  if (sel === undefined) {
+    const act = groups.find(g => g.list.some(n => n.active));
+    sel = act ? act.c.code : (groups.length ? groups[0].c.code : (bad.length ? 'bad' : null));
+  }
+  vpnResolvedSel = sel;
+  let h = `<div class="zm-row" style="margin-bottom:8px"><button class="btn sm ${!st.active_label ? 'on' : ''}" data-act="vpnAuto">Автовыбор${st.best_delay ? ` · ${st.best_delay} мс` : ''}</button>
     <span class="muted">${st.active_label ? 'Сейчас выбран сервер вручную' : 'Панель сама держит самый быстрый живой сервер'}</span></div>`;
+  h += '<div class="vpn-tiles">';
   for (const g of groups) {
-    g.list.sort(cmp);
-    const hasActive = g.list.some(n => n.active);
-    const open = openGroups ? openGroups.has(g.c.code) : (hasActive || firstOpen);
-    if (open) firstOpen = false;
-    h += `<details data-cc="${esc(g.c.code)}" ${open ? 'open' : ''} style="margin:6px 0">
-      <summary style="cursor:pointer"><b>${g.c.flag} ${esc(g.c.name)}</b> <span class="muted">· ${g.list.length}</span></summary>
-      <div class="grid-btns" style="margin-top:6px">${g.list.map(n => {
-        let d = '';
-        if (n.pinged) d = n.delay > 0 ? ` <span class="muted">${n.delay} мс</span>` : ' <span style="color:var(--bad,#c0392b)">не отвечает</span>';
-        return `<button class="btn sm ${n.active ? 'on' : ''}" data-act="vpnPick" data-cfg="${esc(n.cfg)}" title="${esc(n.sub)}">${esc(n.name)}${d}</button>`;
-      }).join('')}</div></details>`;
+    const alive = g.list.filter(n => n.pinged && n.delay > 0);
+    const best = alive.length ? Math.min(...alive.map(n => n.delay)) : 0;
+    const anyPinged = g.list.some(n => n.pinged);
+    let meta = `${g.list.length} ${vpnPlural(g.list.length, ['сервер', 'сервера', 'серверов'])}`;
+    if (best) meta += ` · от ${best} мс`;
+    else if (anyPinged) meta += ' · <span class="dead">не отвечает</span>';
+    if (g.list.some(n => n.active)) meta += ' · <b>сейчас этот</b>';
+    h += `<button class="vpn-tile ${sel === g.c.code ? 'on' : ''}" data-act="vpnCountry" data-cc="${esc(g.c.code)}">
+      <span class="vt-flag">${g.c.flag}</span><span class="vt-name">${esc(g.c.name)}</span><span class="vt-meta">${meta}</span></button>`;
   }
   if (bad.length) {
-    h += `<details style="margin:6px 0"><summary style="cursor:pointer"><b>⚠ С проблемами</b> <span class="muted">· ${bad.length} — эти серверы не работают и в список выше не попали</span></summary>
-      <div style="margin-top:6px">${bad.map(n => `<div class="zm-row"><span>${esc(n.country.flag)} ${esc(n.name)} <span class="muted">(${esc(n.sub)})</span></span><span style="color:var(--bad,#c0392b)">${esc(n.bad)}</span></div>`).join('')}</div></details>`;
+    h += `<button class="vpn-tile ${sel === 'bad' ? 'on' : ''}" data-act="vpnCountry" data-cc="bad">
+      <span class="vt-flag">⚠</span><span class="vt-name">С проблемами</span><span class="vt-meta">${bad.length} ${vpnPlural(bad.length, ['сервер', 'сервера', 'серверов'])} не ${vpnPlural(bad.length, ['работает', 'работают', 'работают'])}</span></button>`;
+  }
+  h += '</div>';
+  const g = groups.find(x => x.c.code === sel);
+  if (g) {
+    h += `<div class="grid-btns" style="margin-top:10px">${g.list.map(n => {
+      let d = '';
+      if (n.pinged) d = n.delay > 0 ? ` <span class="muted">${n.delay} мс</span>` : ' <span style="color:var(--bad,#c0392b)">не отвечает</span>';
+      return `<button class="btn sm ${n.active ? 'on' : ''}" data-act="vpnPick" data-cfg="${esc(n.cfg)}" title="${esc(n.sub)}">${esc(n.name)}${d}</button>`;
+    }).join('')}</div>`;
+  } else if (sel === 'bad' && bad.length) {
+    h += `<div style="margin-top:10px">${bad.map(n => `<div class="zm-row"><span>${esc(n.country.flag)} ${esc(n.name)} <span class="muted">(${esc(n.sub)})</span></span><span style="color:var(--bad,#c0392b)">${esc(n.bad)}</span></div>`).join('')}</div>`;
   }
   return h;
 }
@@ -124,14 +149,14 @@ ZM.page('vpn', {
     ? (d.routing.running ? 'ok' : 'bad') : '',
   async render() {
     const st = this.st = await ZM.api('vpn_status');
-    this.openGroups = null;
+    this.selCountry = undefined;
     let h = `<div id="vpnTop">${vpnTopHTML(st)}</div>`;
     h += card('Добавить подписку', `
       <p class="hint">Вставьте ссылку на подписку или её текст целиком — панель сама поймёт формат (Clash, base64 или список ссылок vless / vmess / trojan / ss / hysteria2 / tuic).</p>
       <textarea class="mono" id="vpnNew" style="min-height:64px" placeholder="https://… или текст подписки"></textarea>
       <div class="zm-actions">${btn('vpnAdd', 'Добавить', 'pri')}</div>`);
     h += card('Мои подписки', `<div id="vpnSubs">${vpnSubsHTML(st)}</div>`);
-    h += card('Серверы', `<div id="vpnNodes">${vpnNodesHTML(st, null)}</div>`,
+    h += card('Серверы', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`,
       btn('vpnPing', 'Проверить задержку', 'sm'));
     h += card('Куда что идёт', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`);
     h += explainCard();
@@ -146,18 +171,18 @@ ZM.page('vpn', {
     const set = (id, html) => { const e = document.getElementById(id); if (e) e.innerHTML = html; };
     set('vpnTop', vpnTopHTML(st));
     set('vpnSubs', vpnSubsHTML(st));
-    set('vpnNodes', vpnNodesHTML(st, this.openGroups));
+    set('vpnNodes', vpnNodesHTML(st, this.selCountry));
     const bw = document.getElementById('vpnBuckets');
     if (bw && !bw.contains(document.activeElement)) bw.innerHTML = vpnBucketsHTML(st);
   },
   act: Object.assign({}, rtActs, {
-    vpnOnOff(b) { ZM.call('vpn_enable', { on: b.checked }, { title: 'VPN' }); },
+    vpnOnOff(b) { ZM.call('vpn_enable', { on: b.checked }, { title: 'VPN', mode: 'quiet', busy: b }); },
     vpnAdd() {
       const v = val('vpnNew');
       if (!v.trim()) { ZM.toast('Вставьте ссылку или текст подписки', 'err'); return; }
-      ZM.call('vpn_add', { content: v }, { title: 'Добавление подписки' });
+      ZM.call('vpn_add', { content: v }, { title: 'Добавление подписки', mode: 'auto' });
     },
-    vpnUpd(b) { ZM.call('vpn_update', { id: b.dataset.id }, { title: 'Обновление подписки' }); },
+    vpnUpd(b) { ZM.call('vpn_update', { id: b.dataset.id }, { title: 'Обновление подписки', mode: 'auto' }); },
     async vpnDel(b) {
       const s = (this.st.subs || []).find(x => x.id === b.dataset.id);
       if (await ZM.confirm('Удалить подписку?', '«' + (s ? s.name : '') + '» и её серверы будут удалены.', 'Удалить', true))
@@ -165,6 +190,13 @@ ZM.page('vpn', {
     },
     vpnSubTog(b) { ZM.api('vpn_sub_toggle', { id: b.dataset.id, on: b.checked }).then(() => this.update()).catch(e => ZM.toast(e.message, 'err')); },
     vpnAutoChg(b) { ZM.api('vpn_auto', { value: b.value }).then(() => ZM.toast('Автообновление: ' + (b.value ? 'включено' : 'выключено'), 'ok')).catch(e => ZM.toast(e.message, 'err')); },
+    vpnCountry(b) {
+      const cc = b.dataset.cc;
+      const cur = this.selCountry === undefined ? vpnResolvedSel : this.selCountry;
+      this.selCountry = cur === cc ? null : cc;
+      const e = document.getElementById('vpnNodes');
+      if (e && this.st) e.innerHTML = vpnNodesHTML(this.st, this.selCountry);
+    },
     async vpnEdit(b) {
       const s = (this.st.subs || []).find(x => x.id === b.dataset.id);
       if (!s) return;
@@ -181,7 +213,7 @@ ZM.page('vpn', {
         if (a === 'no') return ZM.closeModal();
         const args = { id: s.id, name: val('eName'), url: s.url ? val('eUrl') : '', content: s.url ? '' : val('eSrc') };
         ZM.closeModal();
-        ZM.call('vpn_edit', args, { title: 'Изменение подписки' });
+        ZM.call('vpn_edit', args, { title: 'Изменение подписки', mode: 'auto' });
       });
     },
     async vpnPing(b) {
@@ -202,17 +234,10 @@ ZM.page('vpn', {
       await this.update();
     },
     vpnBucketsSave() {
-      ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация' });
+      ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация', mode: 'auto' });
     },
   }),
 });
 
-// Track which country groups the user opened, so partial refreshes keep them.
-document.addEventListener('toggle', e => {
-  const d = e.target;
-  if (!d.dataset || !d.dataset.cc) return;
-  const pg = ZM.pages && ZM.pages.vpn;
-  if (!pg) return;
-  pg.openGroups = pg.openGroups || new Set();
-  if (d.open) pg.openGroups.add(d.dataset.cc); else pg.openGroups.delete(d.dataset.cc);
-}, true);
+// The picked country block lives in the page's selCountry (see vpnCountry),
+// so partial refreshes keep the user's place without any DOM tracking.

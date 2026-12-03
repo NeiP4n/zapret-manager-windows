@@ -22,13 +22,13 @@ function engineCard(s, page) {
 }
 
 const rtActs = {
-  rtInstall() { ZM.call('rt_action', { action: 'install' }, { title: 'Установка Mihomo' }); },
-  rtUI() { ZM.call('rt_action', { action: 'ui' }, { title: 'Веб-интерфейс metacubexd' }); },
-  async rtRemove() { if (await ZM.confirm('Удалить Mihomo?', 'Будут удалены движок, списки, ключи WARP Steer и все настройки Steer / Forkozz / Mixomo.', 'Удалить', true)) ZM.call('rt_action', { action: 'remove' }, { title: 'Удаление Mihomo' }); },
+  rtInstall() { ZM.call('rt_action', { action: 'install' }, { title: 'Установка Mihomo', mode: 'auto' }); },
+  rtUI() { ZM.call('rt_action', { action: 'ui' }, { title: 'Веб-интерфейс metacubexd', mode: 'auto' }); },
+  async rtRemove() { if (await ZM.confirm('Удалить Mihomo?', 'Будут удалены движок, списки, ключи WARP Steer и все настройки Steer / Forkozz / Mixomo.', 'Удалить', true)) ZM.call('rt_action', { action: 'remove' }, { title: 'Удаление Mihomo', mode: 'auto' }); },
   rtStart() { ZM.call('rt_action', { action: 'start' }, { ok: 'Запущено' }); },
   rtStop() { ZM.call('rt_action', { action: 'stop' }, { ok: 'Остановлено' }); },
   rtRestart() { ZM.call('rt_action', { action: 'restart' }, { ok: 'Перезапущено' }); },
-  rtLists() { ZM.call('rt_action', { action: 'lists' }, { title: 'Обновление списков' }); },
+  rtLists() { ZM.call('rt_action', { action: 'lists' }, { title: 'Обновление списков', mode: 'auto' }); },
   async rtCheck() {
     const r = await ZM.api('rt_checkall').catch(e => ({ problems: ['ошибка: ' + e.message] }));
     const gb = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' ГБ' : Math.round(b / 1048576) + ' МБ';
@@ -121,8 +121,8 @@ ZM.page('steer', {
   },
   act: Object.assign({}, rtActs, {
     noop() {},
-    save() { ZM.call('rt_steer', { steer: { enabled: val('stOn'), tunnels: +val('stN'), i1: val('stI1'), endpoint: val('stEp'), services: checked('stsvc'), domains: val('stDom') } }, { title: 'Steer' }); },
-    async recreate() { if (await ZM.confirm('Получить новые ключи WARP?', 'Туннели переподключатся. Помогает, если Cloudflare перестал пускать старые ключи.')) ZM.call('rt_warp_recreate', {}, { title: 'Новые ключи WARP' }); },
+    save() { ZM.call('rt_steer', { steer: { enabled: val('stOn'), tunnels: +val('stN'), i1: val('stI1'), endpoint: val('stEp'), services: checked('stsvc'), domains: val('stDom') } }, { title: 'Steer', mode: 'auto' }); },
+    async recreate() { if (await ZM.confirm('Получить новые ключи WARP?', 'Туннели переподключатся. Помогает, если Cloudflare перестал пускать старые ключи.')) ZM.call('rt_warp_recreate', {}, { title: 'Новые ключи WARP', mode: 'auto' }); },
   }),
 });
 
@@ -160,9 +160,9 @@ ZM.page('forkozz', {
     catdel(b) { b.closest('.catrow').remove(); },
     catsave() {
       const cats = Array.from(document.querySelectorAll('.catrow')).map(r => ({ id: r.dataset.id, title: r.querySelector('.catTitle').value, url: r.querySelector('.catUrl').value, enabled: r.querySelector('.catOn').checked }));
-      ZM.call('rt_catalog_set', { catalogs: cats }, { title: 'Каталоги списков' });
+      ZM.call('rt_catalog_set', { catalogs: cats }, { title: 'Каталоги списков', mode: 'auto' });
     },
-    rebuild() { ZM.call('rt_lists_rebuild', {}, { title: 'Пересборка списков' }); },
+    rebuild() { ZM.call('rt_lists_rebuild', {}, { title: 'Пересборка списков', mode: 'auto' }); },
     async move(b) { await ZM.call('rt_section_move', { id: b.dataset.id, dir: +b.dataset.d }, { ok: 'Порядок изменён' }); },
     async del(b) { if (await ZM.confirm('Удалить секцию?', '', 'Удалить', true)) ZM.call('rt_section_delete', { id: b.dataset.id }, { ok: 'Секция удалена' }); },
     globals() { ZM.call('rt_globals', { globals: { exclude: val('gEx'), dns_mode: val('gDns'), lists_interval: val('gIv'), block_quic: val('gQ') } }, { ok: 'Сохранено' }); },
@@ -206,7 +206,7 @@ ZM.page('forkozz', {
           filter: val('sF'), exclude_filter: val('sXF'), iface: val('sIf'), pinned: val('sPin'), services: checked('ssvc'), domains: val('sDom'), subnets: val('sNet'), list_urls: val('sLU'),
           chain: val('sChain'), auto_exclude: val('sAX') };
         ZM.closeModal();
-        await ZM.call('rt_section_save', { section: sec }, { title: 'Применение секции' });
+        await ZM.call('rt_section_save', { section: sec }, { title: 'Применение секции', mode: 'auto' });
       });
     },
   }),
@@ -240,7 +240,7 @@ ZM.page('mixomo', {
     ${serversCard()}`;
   },
   act: Object.assign({}, rtActs, {
-    gen() { ZM.call('rt_mixomo_generate', { mixomo: { sub_url: val('mSub'), filter: val('mF'), list_preset: checked('mpre').join(','), warp_proxy: val('mW') } }, { title: 'Mixomo' }); },
+    gen() { ZM.call('rt_mixomo_generate', { mixomo: { sub_url: val('mSub'), filter: val('mF'), list_preset: checked('mpre').join(','), warp_proxy: val('mW') } }, { title: 'Mixomo', mode: 'auto' }); },
     onoff(b) { ZM.call('rt_mixomo_settings', { mixomo: { enabled: b.checked, auto_restart: val('mAR') } }, { ok: b.checked ? 'Mixomo включён' : 'Mixomo выключен' }); },
     settings() { ZM.call('rt_mixomo_settings', { mixomo: { enabled: val('mOn'), auto_restart: val('mAR') } }, { ok: 'Сохранено' }); },
     subs() { ZM.call('rt_action', { action: 'refresh_subs' }, { ok: 'Подписки обновляются' }); },

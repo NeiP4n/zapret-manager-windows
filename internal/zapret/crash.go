@@ -65,13 +65,26 @@ func crashTail(lines []string) string {
 }
 
 // crashErr собирает факты по мгновенно упавшему демону и возвращает готовую ошибку.
-func crashErr(label, name, exe string) error {
+// which — сторона флага Защитника («zapret»/«zapret2»).
+//
+// Исчезнувший exe: текст crashError обещает кнопку «Разрешить в Защитнике и
+// повторить» в карточке установки, а карточка рисует её только по флагу
+// defender_blocked. Вызывающие пути — Restart/Restart2 — не джобы, пометить
+// их follow-up действием (механизм 1.2.2) некому, поэтому флаг выставляется
+// здесь, в единственной точке рождения этого текста: обещание и флаг
+// неделимы, как в defenderJobErr. Снимается флаг штатно — успешной
+// установкой (файлы на диске).
+func crashErr(label, which, name, exe string) error {
 	st := osx.ProcStatus(name)
-	return errors.New(crashError(label, crashFacts{
+	f := crashFacts{
 		ExitCode: st.ExitCode,
 		LastErr:  st.LastErr,
 		Tail:     osx.TailLog(name, 8),
 		ExeName:  filepath.Base(exe),
 		ExeGone:  !app.Exists(exe),
-	}))
+	}
+	if f.ExeGone {
+		setDefenderFlag(which, true)
+	}
+	return errors.New(crashError(label, f))
 }

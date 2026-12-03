@@ -210,7 +210,7 @@ func Restart2() error {
 	}
 	time.Sleep(700 * time.Millisecond)
 	if st := osx.ProcStatus(Proc2Name); !st.Running && !app.Dev {
-		return crashErr("winws2", Proc2Name, Winws2Exe())
+		return crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
 	}
 	return nil
 }

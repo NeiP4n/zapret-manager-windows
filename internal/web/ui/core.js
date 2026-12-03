@@ -18,15 +18,29 @@ const ZM = {
   },
 
   // call: API + toast on error; returns null on failure. Starts a job dialog if the API returned one.
+  // opts.mode picks how a returned job is presented (see jobDialog): 'modal'
+  // (default), 'auto' (the window closes itself on success), 'quiet' (no
+  // window at all unless the job fails). opts.busy is a control (a toggle)
+  // to hold disabled for the duration of the call.
   async call(cmd, args, opts) {
     opts = opts || {};
+    const busyEl = opts.busy || null;
+    let busyTog = null;
+    if (busyEl) {
+      busyEl.disabled = true;
+      busyTog = busyEl.closest('.tog');
+      if (busyTog) busyTog.classList.add('busy');
+    }
     try {
       const r = await this.api(cmd, args);
-      if (r && r.job) { await this.jobDialog(r.job, opts.title || 'Выполняется операция'); }
+      if (r && r.job) { await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode); }
       else if (opts.ok) this.toast(opts.ok, 'ok');
       if (opts.reload !== false) this.refresh();
       return r;
     } catch (e) { this.toast(e.message, 'err'); return null; }
+    finally {
+      if (busyEl) { busyEl.disabled = false; if (busyTog) busyTog.classList.remove('busy'); }
+    }
   },
 
   toast(msg, kind) {
@@ -63,13 +77,38 @@ const ZM = {
     });
   },
 
-  // jobDialog shows a live log of a background job until it ends. A job that
-  // ends with a follow-up action (state.action, e.g. "defender:zapret") gets
-  // that action as a button right in this dialog — the error text in the log
-  // names the button, so it must exist in the same window (in 1.2.1 it only
-  // existed in the install card behind the dialog). Pressing it starts the
-  // follow-up job and the dialog tails the new job without closing.
-  jobDialog(job, title) {
+  // jobDialog tails a background job. The mode picks how much window the
+  // user gets — a window is a cost, not a default:
+  //  - 'modal' (default): the window is shown and waits for «Закрыть».
+  //  - 'auto': the window is shown while the job runs and closes itself on
+  //    success — nobody should have to click «Закрыть» just to dismiss the
+  //    word «Готово». On failure (or a follow-up action) it stays open.
+  //  - 'quiet': no window at all while the job runs — for toggles and other
+  //    quick switches whose own control shows the resulting state. The
+  //    window opens only if the job failed or asks for a follow-up action;
+  //    a silent failure is not an option.
+  // A job that ends with a follow-up action (state.action, e.g.
+  // "defender:zapret") gets that action as a button right in this dialog —
+  // the error text in the log names the button, so it must exist in the same
+  // window (in 1.2.1 it only existed in the install card behind the dialog).
+  // Pressing it starts the follow-up job and the dialog tails the new job
+  // without closing.
+  jobDialog(job, title, mode) {
+    if (mode === 'quiet') {
+      return new Promise(res => {
+        const poll = async () => {
+          let st = null;
+          try { st = await this.api('job_status', { job }); } catch (e) { /* service hiccup — keep polling */ }
+          if (st && !st.running) {
+            if (st.failed || st.action) { this.jobDialog(job, title, 'modal').then(res); }
+            else res();
+            return;
+          }
+          setTimeout(poll, 700);
+        };
+        poll();
+      });
+    }
     return new Promise(res => {
       const d = this.modal(`<h3><span class="spin" id="jspin"></span> <span id="jtitle">${esc(title)}</span></h3><pre class="log" id="jlog"></pre>
         <div class="zm-actions"><button class="btn pri" data-x="defallow" style="display:none">Разрешить в Защитнике и повторить</button><button class="btn dng" data-x="cancel">Прервать</button><button class="btn pri" data-x="close" disabled>Закрыть</button></div>`);
@@ -127,6 +166,14 @@ const ZM = {
             if (action.startsWith('defender:')) defBtn.style.display = '';
             log.insertAdjacentHTML('beforeend', r.state.failed ? `<span class="e">Операция завершилась с ошибкой</span>` : `<span class="k">Готово</span>`);
             log.scrollTop = log.scrollHeight;
+            if (mode === 'auto' && !r.state.failed && !action) {
+              // Success needs no ceremony: a short beat so «Готово» registers,
+              // then the window goes away by itself.
+              setTimeout(() => {
+                const m = document.getElementById('modal');
+                if (m && m.contains(d)) { this.closeModal(); res(); }
+              }, 900);
+            }
             return;
           }
         }
@@ -355,7 +402,7 @@ function selfBanner() {
 }
 async function updateSelf() {
   if (!await ZM.confirm('Обновить Zapret Manager?', 'Программа скачает новую версию с GitHub, заменит себя и перезапустит службу. Панель переподключится сама; на несколько секунд обход блокировок прервётся.', 'Обновить')) return;
-  await ZM.call('self_update', {}, { title: 'Обновление Zapret Manager', reload: false });
+  await ZM.call('self_update', {}, { title: 'Обновление Zapret Manager', reload: false, mode: 'auto' });
   ZM.toast('Служба перезапускается — подождите…');
   const t0 = Date.now();
   await new Promise(r => setTimeout(r, 4000));
@@ -377,6 +424,6 @@ const UPD_ACTIONS = {
 async function updateComponent(id) {
   if (id === 'self') return updateSelf();
   const a = UPD_ACTIONS[id]; if (!a) return;
-  await ZM.call(a[0], a[1], { title: a[2] });
+  await ZM.call(a[0], a[1], { title: a[2], mode: 'auto' });
   ZM.versCache = null;
 }
