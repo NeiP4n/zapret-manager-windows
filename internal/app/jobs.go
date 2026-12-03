@@ -340,6 +340,31 @@ func CancelJob(name string) bool {
 	return true
 }
 
+// CancelAllJobs cancels the context of every running job and returns how
+// many were cancelled. Job contexts derive from context.Background, NOT
+// from the core context — nothing else ever cancels them, so this is a
+// deliberate step of core.Shutdown (its first one, 1.3.5): a job that
+// outlives the host would keep mutating the system while the teardown
+// restores it. Cancellation is cooperative — a job that ignores its
+// context is still bounded by the watchdog.
+func CancelAllJobs() int {
+	jobsMu.Lock()
+	list := make([]*Job, 0, len(jobs))
+	for _, j := range jobs {
+		list = append(list, j)
+	}
+	jobsMu.Unlock()
+	n := 0
+	for _, j := range list {
+		if j.isRunning() {
+			j.Say("==> Отмена: завершение работы менеджера")
+			j.cancel()
+			n++
+		}
+	}
+	return n
+}
+
 // BusyJob returns the label of any running job (router: _zm_busy_job).
 func BusyJob(except ...string) (string, bool) {
 	jobsMu.Lock()

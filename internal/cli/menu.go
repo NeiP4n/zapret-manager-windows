@@ -196,17 +196,62 @@ func printInfo(r obj) {
 	fmt.Printf("%sИнтернет:%s      %s\n", yellow, nc, onoff(boolv(r, "internet"), "есть", "нет связи"))
 }
 
+// runningJobLabel finds a running job in a status response's jobs list.
+func runningJobLabel(r obj) (string, bool) {
+	items, _ := r["jobs"].([]any)
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok && boolv(m, "running") {
+			return str(m, "label"), true
+		}
+	}
+	return "", false
+}
+
+// printEvents shows the last manager-log lines (the console's «События»
+// block): the night-update notifications and the update lines land
+// there in console mode, where no panel is necessarily open.
+func printEvents() {
+	ev, err := call("proc_log", obj{"name": "manager"})
+	if err != nil {
+		return
+	}
+	ls, _ := ev["lines"].([]any)
+	if len(ls) == 0 {
+		return
+	}
+	if len(ls) > 5 {
+		ls = ls[len(ls)-5:]
+	}
+	fmt.Printf("\n%sСобытия:%s\n", yellow, nc)
+	for _, l := range ls {
+		fmt.Println("  " + fmt.Sprint(l))
+	}
+}
+
 // Menu is the interactive console menu.
 func Menu() error {
 	enableVT()
 	for {
+		// An exit requested from inside the host (a self-update armed
+		// its restart helper, 1.3.5) leaves the menu through the normal
+		// path so the Shutdown that follows is the orderly one.
+		if app.ExitRequested() {
+			return nil
+		}
 		r, err := call("status", nil)
 		if err != nil {
 			return err
 		}
 		clear()
 		fmt.Printf("╔═══════════════════════════════════════╗\n║  %sZapret Manager for Windows %-9s%s  ║\n╚═══════════════════════════════════════╝\n\n", cyan, app.Version, nc)
+		switch str(r, "host") {
+		case "console":
+			fmt.Printf("%sРежим:%s         окно консоли — закрытие окна останавливает всё\n", yellow, nc)
+		case "service":
+			fmt.Printf("%sРежим:%s         служба Windows\n", yellow, nc)
+		}
 		printInfo(r)
+		printEvents()
 		z := r["zapret"].(map[string]any)
 		z2 := r["zapret2"].(map[string]any)
 		z2t := "Установить"
@@ -255,6 +300,16 @@ func Menu() error {
 				do("zapret_action", obj{"action": "start"})
 			}
 		case "":
+			// Leaving the console host stops everything; a running job
+			// is cancelled by the Shutdown, so the exit asks first
+			// (1.3.5) instead of cutting the job silently.
+			if app.ConsoleMode {
+				if label, busy := runningJobLabel(r); busy {
+					if !confirm(fmt.Sprintf("Идёт задача «%s» — выход её прервёт", label)) {
+						continue
+					}
+				}
+			}
 			return nil
 		}
 	}
@@ -308,6 +363,27 @@ func zapretMenu() {
 			return
 		}
 	}
+}
+
+// checkUpdateConsole is the console mode's manual update check (1.3.5).
+// In console mode nothing applies updates unattended (the night update
+// only notifies), so the menu offers the check itself and points at the
+// panel for the apply.
+func checkUpdateConsole() {
+	r, err := call("self_check", obj{"force": true})
+	if err != nil {
+		say(false, err.Error())
+		pause()
+		return
+	}
+	if f := str(r, "failed"); f != "" {
+		fmt.Printf("\nОбновление до %s не применилось — подробности на странице «Система» в панели.\n", f)
+	} else if boolv(r, "newer") {
+		fmt.Printf("\nДоступна версия %s — обновить можно из панели (страница «Система»).\n", str(r, "latest"))
+	} else {
+		fmt.Printf("\nВы на последней версии (%s).\n", str(r, "current"))
+	}
+	pause()
 }
 
 func numMenu(cmd, key, prompt string) {
@@ -526,6 +602,9 @@ func sysMenu() {
 		fmt.Printf("%s3)%s %s Expert mode\n", cyan, nc, map[bool]string{true: "Выключить", false: "Включить"}[boolv(r, "expert_mode")])
 		fmt.Printf("%s4)%s Проверить связь\n%s5)%s Версии компонентов\n%s6)%s Синхронизировать время\n%s9)%s %sУдалить Zapret Manager полностью%s\n",
 			cyan, nc, cyan, nc, cyan, nc, cyan, nc, red, nc)
+		if app.ConsoleMode {
+			fmt.Printf("%s7)%s Проверить обновление\n%s8)%s Работа без окна (служба)\n", cyan, nc, cyan, nc)
+		}
 		switch read("\nEnter) Назад\n\nВыбор: ") {
 		case "1":
 			do("quic_toggle", nil)
@@ -555,6 +634,30 @@ func sysMenu() {
 			pause()
 		case "6":
 			do("time_sync", nil)
+		case "7":
+			if app.ConsoleMode {
+				checkUpdateConsole()
+			}
+		case "8":
+			if app.ConsoleMode {
+				if confirm("Перейти в режим службы? Окно закроется, программа продолжит работать без окна") {
+					switch {
+					case app.ToServiceHook == nil:
+						say(false, "переход недоступен в этом запуске")
+						pause()
+					default:
+						if err := app.ToServiceHook(); err != nil {
+							say(false, err.Error())
+							pause()
+						} else {
+							// The hook armed the helper and requested the
+							// exit; returning ends the menus via the exit
+							// check in Menu.
+							return
+						}
+					}
+				}
+			}
 		case "9":
 			if confirm("Удалить Zapret Manager, все компоненты и вернуть систему как было?") {
 				do("uninstall_all", nil)

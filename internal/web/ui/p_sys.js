@@ -10,7 +10,9 @@ ZM.page('system', {
         <span>Система</span><span>${esc(i.os)} ${esc(i.build)}</span><span>Имя</span><span>${esc(i.host)}</span>
         <span>Время</span><span>${esc(s.time)}</span><span>Работает</span><span>${dur(i.uptime)}</span>
         <span>Папка данных</span><span class="mono">${esc(i.base)}</span><span>Панель</span><span class="mono">http://127.0.0.1:${s.port}</span>
-        <span>Служба</span><span>${s.service ? badge('ok', 'установлена, автозапуск') : badge('warn', 'не установлена')}</span></div>
+        <span>Служба</span><span>${s.service ? badge('ok', 'установлена, автозапуск') : badge('warn', 'не установлена')}</span>
+        <span>Режим работы</span><span>${s.host_mode === 'console' ? 'Окно консоли' : s.host_mode === 'service' ? 'Служба Windows' : '—'}</span></div>
+        <p class="hint">${s.host_mode === 'console' ? 'Программа работает, пока открыто окно консоли. Перейти в режим службы можно из системного меню самой консоли.' : 'Чтобы перейти в режим окна, запустите ZapretManager.exe и выберите переход в консоли.'}</p>
         <div class="zm-actions">${btn('conn', 'Проверить связь')}${btn('time', 'Синхронизировать время')}<span id="connRes" class="muted"></span></div>`)}
       ${card('Сеть и Zapret', `
         ${tog('q', 'Блокировать QUIC (UDP 443 и 80)', 'Браузеры перейдут с QUIC на TCP, который обрабатывает Zapret. Правила «ZM Block…» в брандмауэре Windows', s.quic_blocked, 'quic')}
@@ -31,7 +33,7 @@ ZM.page('system', {
     ${card('Резервная копия настроек', `<div id="bkp">${await backupsHtml()}</div>
       <div class="zm-actions">${btn('bkcreate', 'Создать копию', 'pri')}${btn('bkup', 'Загрузить копию (.zmb)')}<input type="file" id="bkfile" accept=".zmb,.zip" hidden></div>
       <p class="hint">Копия — файл .zmb: настройки, стратегии и конфиги туннелей AmneziaWG. Перед рискованными действиями (восстановление, обновление программы, удаление Zapret) панель делает автобэкап сама; автоматических копий хранится 5. Перед восстановлением видны различия с текущими настройками.</p>`)}
-    ${await updCardHtml()}
+    ${await updCardHtml(s.host_mode)}
     ${card('Журналы', `<div class="grid-btns">${[['manager', 'Zapret Manager'], ['winws', 'winws'], ['winws2', 'winws2'], ['mihomo', 'Mihomo'], ['byedpi', 'ByeDPI'], ['tg-go', 'TG (Go)'], ['tg-rs', 'TG (Rust)']].map(([n, t]) => btn('log', t, '', { n })).join('')}</div>`)}
     ${card('Удаление', `<p>Удалит Zapret Manager и все компоненты, вернёт DNS адаптеров, hosts-блоки останутся, правила брандмауэра и системный прокси будут убраны.</p>
       <div class="zm-actions">${btn('uninstall', 'Удалить Zapret Manager полностью', 'dng')}</div>`)}`;
@@ -160,10 +162,11 @@ function backupPreviewModal(r) {
   });
 }
 
-async function updCardHtml() {
+async function updCardHtml(hostMode) {
   const u = await ZM.api('upd_get').catch(() => null);
   if (!u) return '';
   return card('Обновления по расписанию', `
+    ${hostMode === 'console' ? '<p class="hint">В режиме окна ночное автообновление только уведомляет: строка о доступном обновлении появится в событиях консоли, а применить его можно здесь, вручную.</p>' : ''}
     ${field('Проверка версий', sel('updchk', [[0, 'Только при открытии панели'], [6, 'Каждые 6 часов'], [12, 'Каждые 12 часов'], [24, 'Раз в сутки']], u.check_h))}
     ${tog('updngt', 'Ночные автообновления', 'В заданное время панель обновит компоненты и себя, если вышли новые версии. Каждый шаг пишется в журнал ниже и в события на дашборде; перед обновлением делается автобэкап настроек', u.night, 'updntog')}
     ${field('Время ночного обновления', `<input type="text" id="updtime" value="${esc(u.time || '04:40')}" style="width:90px" placeholder="04:40">`)}

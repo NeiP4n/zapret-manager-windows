@@ -14,6 +14,17 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 )
 
+// SvcStartType is a service's start type, platform-neutral (the mgr
+// package's own type is Windows-only and cannot appear in shared code).
+type SvcStartType int
+
+const (
+	StartTypeUnknown SvcStartType = iota
+	StartTypeAutomatic
+	StartTypeManual
+	StartTypeDisabled
+)
+
 // Run executes a console program without a window and returns combined output.
 func Run(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
 	if ctx == nil {

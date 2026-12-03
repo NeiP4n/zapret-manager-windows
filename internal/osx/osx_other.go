@@ -63,3 +63,27 @@ func ServiceDisable(name string) error { return nil }
 func KillPID(pid int)                  {}
 
 func Detach(cmd *exec.Cmd) {}
+
+// Console host primitives (1.3.5) — dev stand-ins.
+func ServiceStartType(name string) (SvcStartType, error) {
+	if devSvc {
+		return StartTypeAutomatic, nil
+	}
+	return StartTypeUnknown, nil
+}
+func ServiceSetAutomatic(name string) error { return nil }
+func ProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+func SetConsoleTitle(string)       {}
+func SetConsoleCtrlHandler(func()) {}
+func SpawnConsole(exe string, args []string) error {
+	app.Logf("[dev] spawn console: %s %v", exe, args)
+	return nil
+}
+func TryConsoleMutex() (bool, bool) { return true, false }
+func ReleaseConsoleMutex()          {}
+func ConsoleMutexHeld() bool        { return false }

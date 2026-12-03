@@ -115,6 +115,7 @@ type Status struct {
 	Port        int    `json:"port"`
 	Theme       string `json:"theme"`
 	Time        string `json:"time"`
+	HostMode    string `json:"host_mode"` // 1.3.5: "console" | "service" | "" — who hosts this process
 }
 
 func GetStatus() Status {
@@ -125,9 +126,15 @@ func GetStatus() Status {
 			m = x.ID
 		}
 	}
+	host := ""
+	if app.ConsoleMode {
+		host = "console"
+	} else if app.ServiceMode {
+		host = "service"
+	}
 	return Status{QuicBlocked: osx.FirewallRuleExists(fwQuic443), IPv6: !s.DisableIPv6, Expert: s.Expert, Mirror: m,
 		Mirrors: app.Mirrors, Service: osx.ServiceInstalled(), Port: s.Port, Theme: s.Theme,
-		Time: time.Now().Format("02.01.2006 15:04:05 MST")}
+		Time: time.Now().Format("02.01.2006 15:04:05 MST"), HostMode: host}
 }
 
 // ToggleQuic blocks/unblocks outbound UDP 443/80 so browsers fall back from QUIC to TCP

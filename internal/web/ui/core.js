@@ -395,7 +395,11 @@ async function beforeZapret() {
 // ---------- updates ----------
 function selfBanner() {
   const s = ZM.self;
-  if (!s || !s.newer) return '';
+  if (!s) return '';
+  if (s.failed) return `<div class="notice warn" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <span>Обновление до версии <b>${esc(s.failed)}</b> не применилось — служба продолжает работать на ${esc(s.current)}. Можно повторить обновление.</span>
+    <button class="btn pri" data-selfupd="1">Повторить обновление</button></div>`;
+  if (!s.newer) return '';
   return `<div class="notice info" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
     <span>Доступна новая версия Zapret Manager: <b>${esc(s.latest)}</b> (у вас ${esc(s.current)}).</span>
     <button class="btn pri" data-selfupd="1">Обновить</button><a href="${esc(s.url)}" target="_blank" class="hint">что нового</a></div>`;

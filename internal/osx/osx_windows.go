@@ -158,7 +158,8 @@ func ServiceInstall(exe string) error {
 	}
 	defer m.Disconnect()
 	if s, err := m.OpenService(app.ServiceName); err == nil {
-		s.Close()
+		defer s.Close()
+		fixServiceBinPath(s, exe)
 		return nil
 	}
 	s, err := m.CreateService(app.ServiceName, exe, mgr.Config{
@@ -177,6 +178,30 @@ func ServiceInstall(exe string) error {
 		{Type: mgr.ServiceRestart, Delay: 60 * time.Second},
 	}, 86400)
 	return nil
+}
+
+// fixServiceBinPath repairs the registered BinaryPathName when it no
+// longer points at exe (e.g. the service was once registered from another
+// folder): a stale path would start the wrong binary after every reboot.
+// The stored value is EscapeArg(exe) + " service", so it is parsed with
+// SplitBinPath, and the repair rewrites the whole Config with only the
+// path changed (UpdateConfig writes every field).
+func fixServiceBinPath(s *mgr.Service, exe string) {
+	cfg, err := s.Config()
+	if err != nil {
+		app.Logf("service binPath: чтение конфига: %v", err)
+		return
+	}
+	if got, args := SplitBinPath(cfg.BinaryPathName); strings.EqualFold(got, exe) && len(args) == 1 && args[0] == "service" {
+		return
+	}
+	old := cfg.BinaryPathName
+	cfg.BinaryPathName = syscall.EscapeArg(exe) + " " + syscall.EscapeArg("service")
+	if err := s.UpdateConfig(cfg); err != nil {
+		app.Logf("service binPath: исправление не удалось: %v", err)
+		return
+	}
+	app.Logf("service binPath исправлен: %q → %q", old, cfg.BinaryPathName)
 }
 
 func ServiceStart() error {
@@ -298,6 +323,182 @@ func ServiceDisable(name string) error {
 
 // KillPID terminates a foreign process tree.
 func KillPID(pid int) { killTree(pid) }
+
+// ---- console host primitives (1.3.5) ----
+
+// ServiceStartType reads a service's configured start type.
+func ServiceStartType(name string) (SvcStartType, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return StartTypeUnknown, err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return StartTypeUnknown, err
+	}
+	defer s.Close()
+	cfg, err := s.Config()
+	if err != nil {
+		return StartTypeUnknown, err
+	}
+	switch cfg.StartType {
+	case mgr.StartAutomatic:
+		return StartTypeAutomatic, nil
+	case mgr.StartManual:
+		return StartTypeManual, nil
+	case mgr.StartDisabled:
+		return StartTypeDisabled, nil
+	}
+	return StartTypeUnknown, nil
+}
+
+// ServiceSetAutomatic returns a service to automatic start. ServiceInstall
+// alone does not do this for an existing service (it only repairs the
+// binary path), so the console → service transition calls it explicitly:
+// a service left on Manual would silently never start after a reboot
+// while the mode already says "service".
+func ServiceSetAutomatic(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	cfg, err := s.Config()
+	if err != nil {
+		return err
+	}
+	if cfg.StartType == mgr.StartAutomatic {
+		return nil
+	}
+	cfg.StartType = mgr.StartAutomatic
+	return s.UpdateConfig(cfg)
+}
+
+// ProcessAlive reports whether a process with this pid exists.
+func ProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	windows.CloseHandle(h)
+	return true
+}
+
+var kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+
+// SetConsoleTitle sets the console window's title (the console host uses
+// it to say, in the title itself, that closing the window stops
+// everything).
+func SetConsoleTitle(title string) {
+	p, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	_, _, _ = kernel32.NewProc("SetConsoleTitleW").Call(uintptr(unsafe.Pointer(p)))
+}
+
+// SetConsoleCtrlHandler registers fn for the console events Go signals
+// do not cover: CTRL_CLOSE_EVENT (the window's X), CTRL_LOGOFF_EVENT and
+// CTRL_SHUTDOWN_EVENT. fn runs on an OS thread and is expected to cancel
+// the host and wait for its shutdown; the handler then reports FALSE so
+// the OS terminates the process. Other events (Ctrl+C, Ctrl+Break) pass
+// through untouched — Ctrl+C is delivered by the Go runtime as
+// os.Interrupt as usual.
+var (
+	ctrlCallback uintptr
+	ctrlFn       func()
+)
+
+func SetConsoleCtrlHandler(fn func()) {
+	ctrlFn = fn
+	ctrlCallback = syscall.NewCallback(func(ctrlType uint32) uintptr {
+		switch ctrlType {
+		case 2, 5, 6: // CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+			if ctrlFn != nil {
+				ctrlFn()
+			}
+		}
+		return 0 // FALSE: default handling continues / the OS ends the process
+	})
+	_, _, _ = kernel32.NewProc("SetConsoleCtrlHandler").Call(ctrlCallback, 1)
+}
+
+// SpawnConsole starts a detached process in a NEW console window
+// (CREATE_NEW_CONSOLE + breakaway from the job object). It is how the
+// console host respawns itself from the installed copy and how the
+// update helper raises the new console after an update: Detach cannot
+// be used here — its CREATE_NO_WINDOW would lose the window, which is
+// the whole point of the console mode.
+func SpawnConsole(exe string, args []string) error {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = app.Base
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_CONSOLE | windows.CREATE_NEW_PROCESS_GROUP | 0x01000000, // CREATE_BREAKAWAY_FROM_JOB
+	}
+	return cmd.Start()
+}
+
+// ---- the console session mutex ----
+//
+// Local\ZapretManagerConsole marks "a console host lives in this
+// session". The mutex is per-session on purpose: another Windows
+// session's host is caught by the panel-port guard instead (11.9).
+
+var consoleMutex windows.Handle
+
+// TryConsoleMutex attempts to take the console mutex without waiting.
+// acquired=false means a live host in this session holds it. abandoned
+// reports that the previous owner died without releasing (a hard kill) —
+// the mutex is ours, and the dirty-exit healing is driven by
+// running.lock, not by this flag.
+func TryConsoleMutex() (acquired, abandoned bool) {
+	name, _ := windows.UTF16PtrFromString(`Local\ZapretManagerConsole`)
+	h, _ := windows.CreateMutex(nil, false, name)
+	if h == 0 {
+		return false, false
+	}
+	ev, _ := windows.WaitForSingleObject(h, 0)
+	switch ev {
+	case windows.WAIT_OBJECT_0:
+		consoleMutex = h
+		return true, false
+	case windows.WAIT_ABANDONED:
+		consoleMutex = h
+		return true, true
+	}
+	windows.CloseHandle(h)
+	return false, false
+}
+
+// ReleaseConsoleMutex releases a mutex taken by TryConsoleMutex.
+func ReleaseConsoleMutex() {
+	if consoleMutex != 0 {
+		windows.ReleaseMutex(consoleMutex)
+		windows.CloseHandle(consoleMutex)
+		consoleMutex = 0
+	}
+}
+
+// ConsoleMutexHeld reports whether another process in this session
+// holds the console mutex (it acquires and immediately releases it
+// otherwise, so it never blocks a real host starting a moment later).
+func ConsoleMutexHeld() bool {
+	acquired, _ := TryConsoleMutex()
+	if acquired {
+		ReleaseConsoleMutex()
+		return false
+	}
+	return true
+}
 
 // Detach makes a helper process independent of the service (survives its stop).
 func Detach(cmd *exec.Cmd) {

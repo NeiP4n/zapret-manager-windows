@@ -21,23 +21,9 @@ const (
 	SelfAsset = "ZapretManager.exe"
 )
 
-// newerVersion reports a > b for dotted versions ("1.10.0" > "1.9.3").
-func newerVersion(a, b string) bool {
-	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		var x, y int
-		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
-		}
-		if x != y {
-			return x > y
-		}
-	}
-	return false
-}
+// newerVersion reports a > b for dotted versions; the implementation lives
+// in app (app.NewerVersion) so the launcher's downgrade gate shares it.
+func newerVersion(a, b string) bool { return app.NewerVersion(a, b) }
 
 type SelfInfo struct {
 	Current string `json:"current"`
@@ -45,6 +31,10 @@ type SelfInfo struct {
 	Newer   bool   `json:"newer"`
 	URL     string `json:"url"`
 	Checked int64  `json:"checked"`
+	// Failed is the target version of a self-update that did not take
+	// effect ("" when every update applied). Read fresh from the update
+	// marker on every SelfCheck — it must not ride the release cache.
+	Failed string `json:"failed"`
 }
 
 var (
@@ -55,14 +45,91 @@ var (
 func SelfCheck(force bool) SelfInfo {
 	selfMu.Lock()
 	defer selfMu.Unlock()
-	if !force && selfCache.Checked > 0 && time.Since(time.Unix(selfCache.Checked, 0)) < 3*time.Hour {
-		return selfCache
+	if force || selfCache.Checked == 0 || time.Since(time.Unix(selfCache.Checked, 0)) >= 3*time.Hour {
+		tag := app.LatestTag(nil, SelfRepo)
+		selfCache = SelfInfo{Current: app.Version, Latest: strings.TrimPrefix(tag, "v"), Checked: time.Now().Unix(),
+			URL: app.GHMain + "/" + SelfRepo + "/releases/latest"}
+		selfCache.Newer = tag != "" && newerVersion(tag, app.Version)
 	}
-	tag := app.LatestTag(nil, SelfRepo)
-	selfCache = SelfInfo{Current: app.Version, Latest: strings.TrimPrefix(tag, "v"), Checked: time.Now().Unix(),
-		URL: app.GHMain + "/" + SelfRepo + "/releases/latest"}
-	selfCache.Newer = tag != "" && newerVersion(tag, app.Version)
-	return selfCache
+	info := selfCache
+	info.Failed = updateFailedTarget()
+	return info
+}
+
+// ---- the self-update result marker (state/selfupdate.json) ----
+//
+// SelfUpdate writes the marker after the exe swap, before the restart; the
+// NEW service process settles it at boot (CheckUpdateMarker). A failed
+// update stays visible in the panel (SelfInfo.Failed) instead of looping
+// the "update available" banner at a user whose update never applied.
+
+type updateMarker struct {
+	Target string `json:"target"`
+	From   string `json:"from"`
+	Ts     int64  `json:"ts"`
+	Status string `json:"status"` // pending | failed (applied clears the file)
+	Helper string `json:"helper,omitempty"`
+}
+
+var updateKV = app.NewKV("selfupdate")
+
+func loadUpdateMarker() (updateMarker, bool) {
+	if !app.Exists(app.P("state", "selfupdate.json")) {
+		return updateMarker{}, false
+	}
+	var m updateMarker
+	updateKV.Load(&m)
+	return m, m.Target != ""
+}
+
+func clearUpdateMarker() { _ = os.Remove(app.P("state", "selfupdate.json")) }
+
+func markUpdatePending(target string) {
+	_ = updateKV.Save(updateMarker{Target: target, From: app.Version, Ts: time.Now().Unix(), Status: "pending"})
+}
+
+// NoteUpdateHelper records the restart helper's outcome in the marker.
+func NoteUpdateHelper(result string) {
+	m, ok := loadUpdateMarker()
+	if !ok {
+		return
+	}
+	m.Helper = result
+	_ = updateKV.Save(m)
+}
+
+// CheckUpdateMarker settles a pending marker against the version this
+// process actually runs. Called by core at service boot (service mode
+// only): applied — the marker is cleared; anything else — the update did
+// not take effect and the marker stays "failed" for the panel to show.
+func CheckUpdateMarker() {
+	m, ok := loadUpdateMarker()
+	if !ok || m.Status != "pending" {
+		return
+	}
+	if app.Version == m.Target {
+		app.Logf("self-update: %s → %s — обновление применилось", m.From, m.Target)
+		clearUpdateMarker()
+		return
+	}
+	m.Status = "failed"
+	_ = updateKV.Save(m)
+	app.Logf("self-update: обновление до %s не применилось — служба работает на %s (помощник перезапуска: %s)", m.Target, app.Version, m.Helper)
+}
+
+// updateFailedTarget returns the target of a failed update for the panel,
+// clearing the marker if the running version has caught up with the target
+// meanwhile (e.g. a manual file upgrade finished the job).
+func updateFailedTarget() string {
+	m, ok := loadUpdateMarker()
+	if !ok || m.Status != "failed" {
+		return ""
+	}
+	if app.Version == m.Target {
+		clearUpdateMarker()
+		return ""
+	}
+	return m.Target
 }
 
 // SelfUpdate downloads the latest ZapretManager.exe, swaps it in and restarts the service.
@@ -112,19 +179,65 @@ func SelfUpdate(j *app.Job) error {
 		return fmt.Errorf("не удалось заменить программу: %v", err)
 	}
 	MarkUpdated(app.Version, info.Latest) // «Что нового» after the restart (П11)
-	j.Say("==> Перезапускаем службу — панель переподключится через несколько секунд")
-	restartServiceDetached()
-	return nil
+	markUpdatePending(info.Latest)
+	switch {
+	case app.ServiceMode:
+		j.Say("==> Файл заменён — перезапускаем службу, панель переподключится через несколько секунд")
+	case app.ConsoleMode:
+		j.Say("==> Обновлено до %s — окно сейчас перезапустится", info.Latest)
+	default:
+		j.Say("==> Файл заменён — перезапускаем программу, панель переподключится через несколько секунд")
+	}
+	return restartViaHelper()
 }
 
-// restartServiceDetached stops and starts the service from a helper that outlives this process.
-func restartServiceDetached() {
-	script := fmt.Sprintf("ping -n 3 127.0.0.1 >nul & sc.exe stop %s & ping -n 6 127.0.0.1 >nul & sc.exe start %s", app.ServiceName, app.ServiceName)
-	cmd := exec.Command("cmd.exe", "/c", script)
+// restartViaHelper hands the restart after a self-update to a detached
+// copy of the (already swapped-in) binary. Which helper runs is chosen
+// by the HOST FACT, not by the configured mode (1.3.5): in service mode
+// the "restart-helper" stops the service, waits for the stopped state
+// and starts it again with retries; in any foreground host (the console
+// window, a `run`) there is no service to restart, so the
+// "console-restart-helper" waits for this process to exit and raises a
+// fresh console from the installed copy. Both record the outcome in the
+// update marker. The old cmd script with ping pauses verified nothing
+// and reported nothing.
+func restartViaHelper() error {
+	if !app.ServiceMode {
+		return restartViaConsoleHelper()
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("не удалось определить путь программы для перезапуска: %v", err)
+	}
+	cmd := exec.Command(self, "restart-helper")
 	cmd.Dir = filepath.Dir(app.ExePath())
 	osx.Detach(cmd)
 	if err := cmd.Start(); err != nil {
-		app.Logf("self-update restart: %v", err)
-		go func() { time.Sleep(2 * time.Second); os.Exit(1) }() // SCM recovery restarts the service
+		app.Logf("self-update restart-helper: %v", err)
+		NoteUpdateHelper("не удалось запустить помощника перезапуска: " + err.Error())
+		return fmt.Errorf("файл обновлён, но перезапуск службы не запустился (%v) — перезапустите службу вручную: sc start %s", err, app.ServiceName)
 	}
+	return nil
+}
+
+// restartViaConsoleHelper arms the console restart after a self-update
+// (1.3.5): the helper gets this process's pid and waits for it to die;
+// in console mode the menu is asked to exit through the normal path
+// (app.RequestExit), so the death the helper waits for is the orderly
+// Shutdown. A foreground `run` gets the same helper — its console has
+// no menu loop to ask, and the helper's grace period covers a manual
+// close.
+func restartViaConsoleHelper() error {
+	cmd := exec.Command(app.ExePath(), "console-restart-helper", strconv.Itoa(os.Getpid()))
+	cmd.Dir = filepath.Dir(app.ExePath())
+	osx.Detach(cmd)
+	if err := cmd.Start(); err != nil {
+		app.Logf("self-update console-restart-helper: %v", err)
+		NoteUpdateHelper("не удалось запустить помощника перезапуска: " + err.Error())
+		return fmt.Errorf("файл обновлён, но перезапуск не запустился (%v) — закройте окно и запустите программу снова", err)
+	}
+	if app.ConsoleMode {
+		app.RequestExit()
+	}
+	return nil
 }

@@ -888,6 +888,7 @@ type DashInfo struct {
 	Theme    string             `json:"theme"`
 	Quic     bool               `json:"quic_blocked"`
 	Direct   bool               `json:"direct"` // «Всё напрямую» (П11)
+	Host     string             `json:"host"`   // 1.3.5: "console" | "service" | "" — who hosts this process
 }
 
 var (
@@ -895,6 +896,19 @@ var (
 	inetOK bool
 	inetAt time.Time
 )
+
+// HostKind names the host of this process for display: "console" when
+// the console window hosts (1.3.5), "service" under the SCM, "" for a
+// foreground/debug run.
+func HostKind() string {
+	if app.ConsoleMode {
+		return "console"
+	}
+	if app.ServiceMode {
+		return "service"
+	}
+	return ""
+}
 
 func Dashboard() DashInfo {
 	inetMu.Lock()
@@ -911,7 +925,8 @@ func Dashboard() DashInfo {
 	inetMu.Unlock()
 	d := DashInfo{Sys: sysinfo.Get(), Zapret: zapret.GetStatus(), Zapret2: zapret.GetStatus2(), DoH: doh.Status(false),
 		TG: tg.Status(), AWG: awg.Tunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
-		Jobs: app.RunningJobs(), Theme: app.S().Theme, Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll}
+		Jobs: app.RunningJobs(), Theme: app.S().Theme, Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
+		Host: HostKind()}
 	for _, it := range hosts.Status().Items {
 		if it.Enabled {
 			d.Hosts++

@@ -8,6 +8,10 @@
 //	ZapretManager.exe uninstall  remove everything
 //	ZapretManager.exe run        run in the foreground (debug)
 //	ZapretManager.exe service    entry point used by the Windows service
+//	ZapretManager.exe restart-helper  (hidden) detached second half of a self-update
+//	ZapretManager.exe console    (hidden) console host entry (respawn from the installed copy)
+//	ZapretManager.exe console-restart-helper <pid>  (hidden) raise a fresh console after a self-update
+//	ZapretManager.exe to-service-helper <pid>       (hidden) finish the console → service transition
 package main
 
 import (
@@ -32,6 +36,15 @@ func main() {
 	if len(os.Args) > 1 {
 		cmd = strings.ToLower(strings.TrimLeft(os.Args[1], "-/"))
 	}
+	if cmd == "restart-helper" {
+		os.Exit(restartHelper())
+	}
+	if cmd == "console-restart-helper" {
+		os.Exit(consoleRestartHelper(argAt(2)))
+	}
+	if cmd == "to-service-helper" {
+		os.Exit(toServiceHelper(argAt(2)))
+	}
 	if isService() || cmd == "service" {
 		runService()
 		return
@@ -43,6 +56,23 @@ func main() {
 	case "help", "h", "?":
 		fmt.Println(usage)
 		return
+	}
+	// Fast path for a plain launch (1.3.5): a host already answers, or a
+	// console in this session is starting — just open the panel, with no
+	// elevation and no second host. The mode does not matter here: the
+	// panel is the panel whoever hosts it.
+	if cmd == "" || cmd == "open" {
+		if panelUp() {
+			osx.OpenURL(web.LoginURL())
+			return
+		}
+		if osx.ConsoleMutexHeld() {
+			if waitPanel(15*time.Second) == nil {
+				osx.OpenURL(web.LoginURL())
+				return
+			}
+			// The first host died mid-start: fall through and become it.
+		}
 	}
 	if !osx.IsAdmin() {
 		if err := osx.Elevate(os.Args[1:]); err != nil {
@@ -57,10 +87,18 @@ func main() {
 		err = launch()
 	case "open":
 		err = openPanel()
+	case "console":
+		// The respawn handoff from the installed copy: be the host,
+		// skipping the launch fork (the launch already decided).
+		err = consoleHost()
 	case "install", "update":
 		err = install()
 		if err == nil {
-			fmt.Println("Готово. Панель:", web.BaseURL())
+			if hostMode() == "console" {
+				fmt.Println("Готово. Режим — окно консоли: программа работает, пока открыто её окно.")
+			} else {
+				fmt.Println("Готово. Панель:", web.BaseURL())
+			}
 		}
 	case "uninstall":
 		err = uninstall()
@@ -95,6 +133,15 @@ func pause() {
 	_, _ = fmt.Scanln()
 }
 
+// argAt returns os.Args[i] or "" — the hidden helpers take their target
+// pid as the second argument.
+func argAt(i int) string {
+	if len(os.Args) > i {
+		return os.Args[i]
+	}
+	return ""
+}
+
 func runForeground() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -120,20 +167,50 @@ func install() error {
 		}
 	}
 	if !same {
-		fmt.Println("==> Копируем программу в", app.Base)
-		if osx.ServiceRunning() {
-			_ = osx.ServiceStop()
-			time.Sleep(time.Second)
+		// The downgrade gate lives here, in the single funnel every path
+		// goes through (launch, open on a stopped service, the install
+		// command): an older exe started by hand must not reinstall itself
+		// over a newer installed copy — that was the self-update loop.
+		if v, ok := app.ReadInstalledVersion(); ok && !shouldInstall(app.Version, v, osx.ServiceInstalled()) {
+			fmt.Printf("==> Запущена версия %s, а установлена новее (%s) — копирование пропущено, чтобы не откатить обновление\n", app.Version, v)
+		} else {
+			fmt.Println("==> Копируем программу в", app.Base)
+			if osx.ServiceRunning() {
+				_ = osx.ServiceStop()
+				time.Sleep(time.Second)
+			}
+			if err := copyFile(self, dst); err != nil {
+				return fmt.Errorf("не удалось скопировать: %v", err)
+			}
 		}
-		if err := copyFile(self, dst); err != nil {
-			return fmt.Errorf("не удалось скопировать: %v", err)
+	}
+	if hostMode() == "console" {
+		// Console mode (1.3.5): no service is registered or started. A
+		// service left over from a service-mode era is stopped and put
+		// to manual start, so a reboot cannot raise an invisible second
+		// host behind the console's back.
+		if osx.ServiceInstalled() {
+			fmt.Println("==> Режим окна: служба переводится в ручной запуск")
+			if err := osx.ServiceDisable(app.ServiceName); err != nil {
+				return err
+			}
 		}
+		createShortcuts(dst, false)
+		return nil
 	}
 	if !osx.ServiceInstalled() {
 		fmt.Println("==> Регистрируем службу", app.ServiceName)
-		if err := osx.ServiceInstall(dst); err != nil {
-			return err
-		}
+	}
+	// Called unconditionally: for an existing service ServiceInstall
+	// verifies (and repairs) the registered binary path.
+	if err := osx.ServiceInstall(dst); err != nil {
+		return err
+	}
+	// A service that spent time in console mode sits on manual start:
+	// service mode means automatic, so restore it (ServiceInstall alone
+	// does not touch an existing service's start type).
+	if err := osx.ServiceSetAutomatic(app.ServiceName); err != nil {
+		return err
 	}
 	if !osx.ServiceRunning() {
 		fmt.Println("==> Запускаем службу")
@@ -141,7 +218,7 @@ func install() error {
 			return err
 		}
 	}
-	createShortcuts(dst)
+	createShortcuts(dst, true)
 	return waitPanel(20 * time.Second)
 }
 
@@ -163,9 +240,18 @@ func copyFile(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
-func createShortcuts(target string) {
+// createShortcuts writes the desktop / start-menu shortcuts. Their
+// argument follows the mode (1.3.5): in service mode the shortcut only
+// opens the panel ('open'); in console mode it carries NO argument —
+// clicking it must raise the console window itself, and 'open' semantics
+// (panel only) would silently do nothing visible while no host runs.
+func createShortcuts(target string, withOpen bool) {
+	args := ""
+	if withOpen {
+		args = "open"
+	}
 	ps := `$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))){ ` +
-		`$s=$w.CreateShortcut((Join-Path $d 'Zapret Manager.lnk')); $s.TargetPath=` + osx.PSQuote(target) + `; $s.Arguments='open'; ` +
+		`$s=$w.CreateShortcut((Join-Path $d 'Zapret Manager.lnk')); $s.TargetPath=` + osx.PSQuote(target) + `; $s.Arguments=` + osx.PSQuote(args) + `; ` +
 		`$s.WorkingDirectory=` + osx.PSQuote(app.Base) + `; $s.IconLocation=` + osx.PSQuote(target+",0") + `; $s.Description='Zapret Manager — обход DPI'; $s.Save() }`
 	_, _ = osx.PS(nil, 30*time.Second, ps)
 }
@@ -185,6 +271,9 @@ func waitPanel(d time.Duration) error {
 
 func launch() error {
 	fmt.Println("Zapret Manager for Windows", app.Version)
+	if hostMode() == "console" {
+		return launchConsole()
+	}
 	self, _ := os.Executable()
 	needUpdate := !osx.ServiceInstalled() || !sameFile(self, app.ExePath())
 	if needUpdate || !osx.ServiceRunning() {
@@ -193,6 +282,17 @@ func launch() error {
 		}
 	}
 	return openPanel()
+}
+
+// shouldInstall decides whether the launched exe may replace the installed
+// copy. A launched file is a legitimate upgrade channel, so a NEWER file
+// installs — but an OLDER one must never silently roll the installation
+// back. Equal versions install (a same-version reinstall is a repair).
+func shouldInstall(launched, installed string, serviceExists bool) bool {
+	if !serviceExists || installed == "" {
+		return true
+	}
+	return !app.NewerVersion(installed, launched)
 }
 
 func sameFile(a, b string) bool {
@@ -208,6 +308,15 @@ func sameFile(a, b string) bool {
 }
 
 func openPanel() error {
+	// In console mode `open` is the launch itself (1.3.5): there is no
+	// service to start behind the user's back, and with no host running
+	// "open the panel" can only mean "become the host". A service that
+	// IS running keeps the classic path even when the derived mode says
+	// console (a manual-start service someone launched by hand) — the
+	// fork's Enter answer lands here and must not ask twice.
+	if hostMode() == "console" && !osx.ServiceRunning() {
+		return launchConsole()
+	}
 	if !osx.ServiceRunning() && !app.Dev {
 		if err := install(); err != nil {
 			return err

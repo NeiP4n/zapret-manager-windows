@@ -20,17 +20,29 @@ import (
 	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
+// bootDoneCh is closed when the asynchronous boot sequence finishes.
+// Shutdown waits on it: teardown racing a half-finished boot would make
+// restore and apply fight over the same system settings. Set by Run.
+var bootDoneCh chan struct{}
+
 // Run starts the panel and all components; it blocks until ctx is cancelled.
 func Run(ctx context.Context) error {
 	app.EnsureDirs()
 	secureState()
 	_ = web.Token()
 	app.Logf("Zapret Manager %s starting (base %s)", app.Version, app.Base)
+	healPreviousExit()
+	settleHostBooks()
 
 	errc := make(chan error, 1)
 	go func() { errc <- web.Serve(ctx) }()
 
-	go boot()
+	bootDone := make(chan struct{})
+	bootDoneCh = bootDone
+	go func() {
+		defer close(bootDone)
+		boot()
+	}()
 	go scheduler(ctx)
 
 	select {
@@ -72,13 +84,60 @@ func boot() {
 	routing.Boot()
 }
 
+// settleHostBooks performs the boot accounting of a real host process.
+// The host (the service, or the console window since 1.3.5) IS the
+// installation — it runs from the installed copy — so it records the
+// version actually serving (the 1.3.4 update gate reads it) and settles
+// a pending self-update marker. A foreground/debug run is not the
+// installation and must not pose as it.
+func settleHostBooks() {
+	if app.ServiceMode || app.ConsoleMode {
+		app.NoteInstalledVersion()
+		web.CheckUpdateMarker()
+	}
+}
+
+// healPreviousExit detects a previous host that died without a clean
+// Shutdown (task kill, power loss, a window close the handler could not
+// finish) via running.lock and puts the system back BEFORE this boot
+// applies anything of its own. The healing is exactly the two restore
+// halves of a clean Shutdown — the DoH restore and the PAC removal —
+// and nothing wider: they restore precisely what a dirty exit leaves
+// behind (a replaced system DNS, an enabled PAC), each from its own
+// persisted state, and both are no-ops when nothing was applied.
+func healPreviousExit() {
+	if rec, ok := app.ReadRunLock(); ok && rec.PID != os.Getpid() && !osx.ProcessAlive(rec.PID) {
+		app.Logf("прошлый выход был аварийным (хост pid %d не завершил работу) — возвращаем настройки сети до старта", rec.PID)
+		doh.Shutdown()
+		byetube.Shutdown()
+	}
+	app.WriteRunLock()
+}
+
 // Shutdown stops helpers and restores DNS / proxy settings so the PC keeps working without us.
+//
+// The first step cancels every running job (1.3.5, variant (a)): job
+// contexts derive from context.Background, not from the core context,
+// so without an explicit cancellation a job (a lists update, an engine
+// restart) would keep mutating the system while the teardown restores
+// it. The teardown then waits for the asynchronous boot to finish —
+// restoring settings a half-finished boot is still applying is a race
+// with no winner — and only then restores. The running.lock is removed
+// last: its presence with a dead owner is how the next boot detects
+// this exit was dirty.
 func Shutdown() {
+	if n := app.CancelAllJobs(); n > 0 {
+		app.Logf("shutdown: отменено фоновых задач: %d", n)
+	}
+	if bootDoneCh != nil {
+		<-bootDoneCh
+	}
 	app.Logf("shutdown")
 	byetube.Shutdown()
 	doh.Shutdown()
 	routing.Stop()
 	osx.StopAll()
+	app.ClearRunLock()
 }
 
 // scheduler replaces the router's crontab entries.

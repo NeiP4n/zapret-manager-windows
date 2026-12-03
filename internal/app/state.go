@@ -47,6 +47,7 @@ type Settings struct {
 
 	// Platform (П11)
 	DirectAll    bool   `json:"direct_all"`     // global «Всё напрямую» kill-switch (router 5.071)
+	HostMode     string `json:"host_mode"`      // 1.3.5: "console" | "service" | "" (derived from the service state)
 	UpdCheckH    int    `json:"upd_check_h"`    // version check interval in hours: 0 = only on panel open, else 6|12|24 (router 4.68)
 	NightUpd     bool   `json:"night_upd"`      // nightly auto-update of panel + components with a journal (router 4.61)
 	NightUpdTime string `json:"night_upd_time"` // HH:MM

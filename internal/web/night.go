@@ -62,12 +62,23 @@ func SchedTick(now time.Time) {
 	if checkDue(s.UpdCheckH, time.Unix(st.LastCheck, 0), now) {
 		st.LastCheck = now.Unix()
 		changed = true
-		go versionCheck()
+		// In console mode the check also writes to the manager log: the
+		// console's «События» block is how the user learns an update
+		// exists (1.3.5).
+		go versionCheckMode(app.ConsoleMode)
 	}
 	if s.NightUpd && nightDue(s.NightUpdTime, st.LastNight, now) {
 		st.LastNight = now.Format("2006-01-02")
 		changed = true
-		if err := app.StartJob("night_update", "Ночное обновление компонентов", NightUpdate); err != nil {
+		if app.ConsoleMode {
+			// 1.3.5: in console mode the night update only NOTIFIES. The
+			// console is not an unattended host — a 03:00 apply would
+			// replace components while nobody watches the window, and
+			// closing the window mid-apply would cut it off. The check
+			// line lands in the log (the console «События» block) and in
+			// the update journal; applying stays a deliberate click.
+			go versionCheckMode(true)
+		} else if err := app.StartJob("night_update", "Ночное обновление компонентов", NightUpdate); err != nil {
 			updJournal("ночное обновление не запустилось: %v", err)
 		}
 	}
@@ -76,7 +87,9 @@ func SchedTick(now time.Time) {
 	}
 }
 
-func versionCheck() {
+func versionCheck() { versionCheckMode(false) }
+
+func versionCheckMode(consoleNotify bool) {
 	defer func() { _ = recover() }()
 	items, _ := Versions(true)["items"].([]VerItem)
 	var newer []string
@@ -87,6 +100,9 @@ func versionCheck() {
 	}
 	if len(newer) > 0 {
 		updJournal("проверка версий: есть обновления — %s", strings.Join(newer, ", "))
+		if consoleNotify {
+			app.Logf("доступно обновление: %s — в режиме окна обновление применяется вручную из панели", strings.Join(newer, ", "))
+		}
 	}
 }
 

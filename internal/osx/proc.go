@@ -224,6 +224,12 @@ func ProcStatus(name string) ProcState {
 
 func ProcRunning(name string) bool { return ProcStatus(name).Running }
 
+// StopAll stops every supervised process in parallel (1.3.5): the
+// sequential version spent up to 3 s per process inside Shutdown, which
+// matters for the console host whose window-close budget is ~5 s. The
+// order of stops never mattered — each ProcStop is independent. The
+// elapsed time is logged so the shutdown budget is measurable on a live
+// machine instead of guessed.
 func StopAll() {
 	procMu.Lock()
 	var names []string
@@ -231,8 +237,18 @@ func StopAll() {
 		names = append(names, n)
 	}
 	procMu.Unlock()
+	start := time.Now()
+	var wg sync.WaitGroup
 	for _, n := range names {
-		ProcStop(n)
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			ProcStop(name)
+		}(n)
+	}
+	wg.Wait()
+	if len(names) > 0 {
+		app.Logf("stop all: %d процессов остановлено за %s", len(names), time.Since(start).Round(time.Millisecond))
 	}
 }
 

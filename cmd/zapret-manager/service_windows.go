@@ -20,6 +20,7 @@ func isService() bool {
 type handler struct{}
 
 func (handler) Execute(_ []string, req <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
+	app.ServiceMode = true // this process IS the installed service
 	st <- svc.Status{State: svc.StartPending}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
