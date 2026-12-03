@@ -200,8 +200,8 @@ async function artSlots() {
     <p class="hint">Официальные арты игры скачиваются на этот ПК из Steam (или берутся из вашей библиотеки), можно загрузить и свои. В программу и репозиторий они не входят.</p>
     <div class="zm-actions" style="margin-top:6px">${btn('cdn', 'Скачать арты игры из Steam', 'pri')}${btn('steam', 'Взять из установленного Steam')}</div>
     <p class="hint">Без картинок скин использует встроенные оригинальные арты Zapret Manager.</p>
-    <div class="tiles" style="margin-top:12px">${r.slots.map(sl => `<div class="tile" style="cursor:default">
+    <div class="tiles" style="margin-top:12px">${r.slots.map(sl => `<div class="tile slot" style="cursor:default">
       <span class="tt">${esc(sl.label || sl.id)}</span>
-      ${r.have[sl.id] ? `<div style="height:70px;background:url('/skin/ultrakill/${sl.id}?v=${v}') center/contain no-repeat"></div>` : '<span class="ts">не задано</span>'}
-      <span>${btn('pick', r.have[sl.id] ? 'Заменить' : 'Загрузить', 'sm', { slot: sl.id })}${r.have[sl.id] ? btn('unart', '✕', 'sm dng', { slot: sl.id }) : ''}</span></div>`).join('')}</div>`;
+      ${r.have[sl.id] ? `<div class="tp" style="background:url('/skin/ultrakill/${sl.id}?v=${v}') center/contain no-repeat"></div>` : '<div class="tp"><span class="ts">не задано</span></div>'}
+      <span class="ta">${btn('pick', r.have[sl.id] ? 'Заменить' : 'Загрузить', 'sm', { slot: sl.id })}${r.have[sl.id] ? btn('unart', '✕', 'sm dng', { slot: sl.id }) : ''}</span></div>`).join('')}</div>`;
 }

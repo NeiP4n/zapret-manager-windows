@@ -131,20 +131,22 @@ func Ports2Info() PortsInfo {
 }
 
 type Status2 struct {
-	Installed bool          `json:"installed"`
-	Running   bool          `json:"running"`
-	Enabled   bool          `json:"enabled"`
-	Version   string        `json:"version"`
-	Zapret    bool          `json:"zapret_installed"`
-	Expert    bool          `json:"expert"`
-	Ports     Ports2        `json:"ports"`
-	Proc      osx.ProcState `json:"proc"`
+	Installed       bool          `json:"installed"`
+	Running         bool          `json:"running"`
+	Enabled         bool          `json:"enabled"`
+	Version         string        `json:"version"`
+	DefenderBlocked bool          `json:"defender_blocked"`
+	Zapret          bool          `json:"zapret_installed"`
+	Expert          bool          `json:"expert"`
+	Ports           Ports2        `json:"ports"`
+	Proc            osx.ProcState `json:"proc"`
 }
 
 func GetStatus2() Status2 {
 	s := app.S()
 	st := Status2{Installed: Installed2(), Enabled: s.Zapret2Enabled, Version: s.Zapret2Version,
-		Zapret: Installed(), Expert: s.Expert, Ports: GetPorts2(), Proc: osx.ProcStatus(Proc2Name)}
+		Zapret: Installed(), Expert: s.Expert, Ports: GetPorts2(), Proc: osx.ProcStatus(Proc2Name),
+		DefenderBlocked: DefenderBlocked2()}
 	st.Running = st.Proc.Running
 	return st
 }
@@ -153,11 +155,14 @@ func build2Args() ([]string, error) {
 	p := GetPorts2()
 	lua := filepath.Join(app.BinZapret2, "lua")
 	args := []string{}
+	// winws2 (zapret2) has no nfqws1-style --wf-tcp/--wf-udp: the bare names
+	// are ambiguous abbreviations (wf-tcp-in/-out/-empty) and winws2 exits at
+	// once with "ambiguous option -- wf-tcp". Proven live on v1.0.8.
 	if p.TCP != "" {
-		args = append(args, "--wf-tcp="+p.TCP)
+		args = append(args, "--wf-tcp-out="+p.TCP)
 	}
 	if p.UDP != "" {
-		args = append(args, "--wf-udp="+p.UDP)
+		args = append(args, "--wf-udp-out="+p.UDP)
 	}
 	if app.S().DisableIPv6 {
 		args = append(args, "--wf-l3=ipv4")
@@ -205,7 +210,7 @@ func Restart2() error {
 	}
 	time.Sleep(700 * time.Millisecond)
 	if st := osx.ProcStatus(Proc2Name); !st.Running && !app.Dev {
-		return fmt.Errorf("winws2 завершился сразу после запуска: %s", strings.Join(osx.TailLog(Proc2Name, 4), " / "))
+		return crashErr("winws2", Proc2Name, Winws2Exe())
 	}
 	return nil
 }
@@ -305,6 +310,9 @@ func Install2(j *app.Job) error {
 	zp := filepath.Join(app.TmpDir, "zapret2.zip")
 	j.Say("==> Скачиваем %s", url)
 	if err := app.Download(ctx, url, zp, 5, j); err != nil {
+		if defenderBlockedErr(err) {
+			return defenderInstallErr("zapret2", err)
+		}
 		return fmt.Errorf("не удалось скачать архив Zapret2")
 	}
 	defer os.Remove(zp)
@@ -330,8 +338,12 @@ func Install2(j *app.Job) error {
 		return ""
 	})
 	if err != nil {
+		if defenderBlockedErr(err) {
+			return defenderInstallErr("zapret2", err)
+		}
 		return fmt.Errorf("ошибка распаковки: %v", err)
 	}
+	setDefenderFlag("zapret2", false) // файлы на диске — блокировка установки позади
 	j.Say("   ✓ Файлов: %d", n)
 	_ = os.MkdirAll(app.ListsDir, 0o755)
 	if !app.Exists(ListPath(ExcludeList)) {

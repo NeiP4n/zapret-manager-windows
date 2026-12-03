@@ -1,6 +1,7 @@
 package osx
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,6 +32,8 @@ type proc struct {
 	started  time.Time
 	restarts int
 	lastErr  string
+	exitCode int
+	exited   bool
 	pid      int
 	stopCh   chan struct{}
 }
@@ -90,6 +93,7 @@ func (p *proc) launch() error {
 	attachKillOnClose(cmd)
 	procMu.Lock()
 	p.cmd, p.running, p.started, p.pid = cmd, true, time.Now(), cmd.Process.Pid
+	p.exited, p.exitCode = false, 0
 	procMu.Unlock()
 	go func() {
 		err := cmd.Wait()
@@ -98,8 +102,18 @@ func (p *proc) launch() error {
 		}
 		procMu.Lock()
 		p.running = false
-		if err != nil && !p.stopping {
-			p.lastErr = err.Error()
+		p.exited = true
+		p.exitCode = 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				p.exitCode = ee.ExitCode()
+			} else {
+				p.exitCode = -1
+			}
+			if !p.stopping {
+				p.lastErr = err.Error()
+			}
 		}
 		procMu.Unlock()
 	}()
@@ -183,6 +197,7 @@ type ProcState struct {
 	Uptime   int64  `json:"uptime"`
 	Restarts int    `json:"restarts"`
 	LastErr  string `json:"last_error,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
 	Managed  bool   `json:"managed"`
 }
 
@@ -196,6 +211,10 @@ func ProcStatus(name string) ProcState {
 	st := ProcState{Running: p.running, PID: p.pid, Restarts: p.restarts, LastErr: p.lastErr, Managed: true}
 	if p.running {
 		st.Uptime = int64(time.Since(p.started).Seconds())
+	}
+	if p.exited {
+		ec := p.exitCode
+		st.ExitCode = &ec
 	}
 	return st
 }

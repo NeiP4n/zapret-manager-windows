@@ -32,6 +32,7 @@ ZM.page('zapret', {
     const z = this.z = await ZM.api('zapret_status');
     let head = '';
     head += conflictsBlock(z.conflicts);
+    if (z.defender_blocked) head += defBlock('defallow');
     if (!z.installed) {
       return head + card('Zapret не установлен', `
         <p>Zapret — это <b>winws.exe</b> из проекта bol-van/zapret с драйвером WinDivert. Он меняет первые пакеты соединений так, что DPI провайдера не узнаёт заблокированный сайт. Устанавливается последняя версия с GitHub.</p>
@@ -198,6 +199,7 @@ ZM.page('zapret', {
   act: {
     tab(b) { this.tab = b.dataset.tab; ZM.refresh(); },
     async install() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret' }); },
+    defallow() { ZM.call('zapret_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret' }); },
     async full() { if (!await beforeZapret()) return; if (await ZM.confirm('Переустановить и настроить?', 'Zapret будет удалён и поставлен заново, затем применятся v7, блоки hosts и игровая стратегия Gv1.')) ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret' }); },
     async remove() { if (await ZM.confirm('Удалить Zapret?', 'Будут удалены winws, стратегии, списки и результаты тестов.', 'Удалить', true)) ZM.call('zapret_action', { action: 'remove' }, { title: 'Удаление Zapret' }); },
     async start() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'start' }, { ok: 'Zapret запущен' }); },
@@ -338,7 +340,7 @@ ZM.page('zapret2', {
   dot: d => d && d.zapret2.installed ? (d.zapret2.running ? 'ok' : 'bad') : '',
   async render() {
     const s = await ZM.api('z2_status');
-    if (!s.installed) return card('Zapret2', `
+    if (!s.installed) return (s.defender_blocked ? defBlock('defallow') : '') + card('Zapret2', `
       <p><b>winws2</b> — новое поколение zapret: стратегии описываются lua-программами (<span class="mono">--lua-desync</span>). Несовместим с основным Zapret: оба перехватывают один и тот же трафик.</p>
       ${s.zapret_installed && !s.expert ? notice('warn', 'Стоит Zapret — он несовместим с Zapret2. Удалите Zapret или включите Expert mode в «Системе».') : ''}
       <div class="zm-actions">${btn('install', 'Установить Zapret2', 'pri')}</div>`, badge('off', 'не установлен'));
@@ -397,7 +399,7 @@ ZM.page('zapret2', {
       <div class="zm-actions">${btn('z2pdrop', 'Убрать лишние')}</div>` : ''}
       ${!p.miss_tcp && !p.miss_udp && !p.extra_tcp && !p.extra_udp && p.opt ? `<p class="hint">✓ Порты совпадают со стратегией.</p>` : ''}`}
       <div class="zm-actions">${btn('z2ports', 'Сохранить и применить', 'pri')}</div>`);
-    return `${card('Zapret2 ' + esc(s.version), `${row('Процесс', procInfo(s.proc) || '—')}
+    return `${s.defender_blocked ? defBlock('defallow') : ''}${card('Zapret2 ' + esc(s.version), `${row('Процесс', procInfo(s.proc) || '—')}
       <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
     <div class="zm-cards c2">
       ${listCard}
@@ -411,6 +413,7 @@ ZM.page('zapret2', {
   },
   act: {
     install() { ZM.call('z2_action', { action: 'install' }, { title: 'Установка Zapret2' }); },
+    defallow() { ZM.call('z2_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret2' }); },
     async remove() { if (await ZM.confirm('Удалить Zapret2?', '', 'Удалить', true)) ZM.call('z2_action', { action: 'remove' }, { title: 'Удаление Zapret2' }); },
     start() { ZM.call('z2_action', { action: 'start' }, { ok: 'Запущен' }); },
     stop() { ZM.call('z2_action', { action: 'stop' }, { ok: 'Остановлен' }); },

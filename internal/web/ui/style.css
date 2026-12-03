@@ -116,6 +116,10 @@ label.chk { display: inline-flex; align-items: center; gap: 8px; cursor: pointer
 .tile:hover { background: var(--hover); }
 .tile .tt { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
 .tile .ts { color: var(--muted); font-size: 12px; }
+.tile.slot .tp { height: 70px; display: flex; align-items: center; justify-content: center; }
+.tile.slot .ta { margin-top: auto; display: flex; gap: 6px; align-items: stretch; }
+.tile.slot .ta .btn { height: 28px; justify-content: center; }
+.tile.slot .ta .btn.dng { min-width: 28px; padding-left: 0; padding-right: 0; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
 .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 14px; }
 
@@ -217,7 +221,11 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
   color-scheme: dark;
 }
 :root[data-skin="ultrakill"] .uk-only { display: block; }
-:root[data-skin="ultrakill"] body {
+:root[data-skin="ultrakill"] body { background: #050405; }
+:root[data-skin="ultrakill"] body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  /* the scene lives on its own fixed layer: the compositor moves it for free,
+     instead of repainting 8 background layers on every scroll frame (weak GPUs) */
   background:
     url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22180%22%20height%3D%22180%22%3E%3Cfilter%20id%3D%22n%22%3E%3CfeTurbulence%20type%3D%22fractalNoise%22%20baseFrequency%3D%220.85%22%20numOctaves%3D%222%22%20stitchTiles%3D%22stitch%22%2F%3E%3CfeColorMatrix%20type%3D%22matrix%22%20values%3D%220%200%200%200%201%200%200%200%200%201%200%200%200%200%201%200%200%200%200.05%200%22%2F%3E%3C%2Ffilter%3E%3Crect%20width%3D%22180%22%20height%3D%22180%22%20filter%3D%22url%28%23n%29%22%2F%3E%3C%2Fsvg%3E"),
     repeating-linear-gradient(0deg, rgba(255,255,255,.028) 0, rgba(255,255,255,.028) 1px, transparent 1px, transparent 90px),
@@ -227,7 +235,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
     linear-gradient(180deg, rgba(4,2,4,.62), rgba(4,2,4,.80) 55%, rgba(4,2,4,.90)),
     var(--uk-bg) center top / cover no-repeat,
     #050405;
-  background-attachment: fixed;
 }
 /* VHS scanlines over everything, faint */
 :root[data-skin="ultrakill"] body::after {
@@ -320,7 +327,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .toast.ok::before { content: "+ "; color: var(--ok); font-family: var(--hud); }
 :root[data-skin="ultrakill"] .toast.err { border-left-color: var(--bad); }
 :root[data-skin="ultrakill"] .zm-modal { background: rgba(0,0,0,.78); backdrop-filter: blur(2px); }
-:root[data-skin="ultrakill"] .spin { border-color: rgba(255,255,255,.22); border-top-color: #ff0000; }
+:root[data-skin="ultrakill"] .spin { border-color: rgba(255,0,0,.16); border-top-color: #ff0000; }
 
 /* STYLE meter (dashboard) — canon rank hues, chromatic fringe on the letter */
 .uk-style { position: relative; }
@@ -340,7 +347,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 /* ---------- art slots, red damage vignette, HUD ---------- */
 #ukStains, #ukBlood, #ukFlash { display: none; }
 :root[data-skin="ultrakill"] .zm-shell { position: relative; z-index: 1; }
-:root[data-skin="ultrakill"].uk-has-bg body {
+:root[data-skin="ultrakill"].uk-has-bg body::before {
   background:
     url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22180%22%20height%3D%22180%22%3E%3Cfilter%20id%3D%22n%22%3E%3CfeTurbulence%20type%3D%22fractalNoise%22%20baseFrequency%3D%220.85%22%20numOctaves%3D%222%22%20stitchTiles%3D%22stitch%22%2F%3E%3CfeColorMatrix%20type%3D%22matrix%22%20values%3D%220%200%200%200%201%200%200%200%200%201%200%200%200%200%201%200%200%200%200.05%200%22%2F%3E%3C%2Ffilter%3E%3Crect%20width%3D%22180%22%20height%3D%22180%22%20filter%3D%22url%28%23n%29%22%2F%3E%3C%2Fsvg%3E"),
     repeating-linear-gradient(0deg, rgba(255,255,255,.028) 0, rgba(255,255,255,.028) 1px, transparent 1px, transparent 90px),
@@ -350,7 +357,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
     linear-gradient(180deg, rgba(4,2,4,.5), rgba(4,2,4,.68) 55%, rgba(4,2,4,.84)),
     var(--uk-bg) center top / cover no-repeat,
     #050405;
-  background-attachment: fixed;
 }
 :root[data-skin="ultrakill"].uk-has-portrait .uk-portrait {
   display: block; height: 170px; margin: 6px 12px 10px; background: var(--uk-portrait) center 18% / cover no-repeat;

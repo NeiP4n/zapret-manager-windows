@@ -124,6 +124,8 @@ func register() {
 		switch a.S("action") {
 		case "install", "update":
 			return job("install_zapret", "Установка Zapret", zapret.Install)
+		case "defender_allow":
+			return job("defender_allow_zapret", "Исключение Защитника и установка Zapret", zapret.DefenderAllowAndInstall)
 		case "full":
 			_ = app.AutoBackup("перед полной переустановкой Zapret") // П11: автобэкап перед рискованным действием
 			return job("install_zapret", "Полная переустановка Zapret", FullReinstall)
@@ -363,6 +365,8 @@ func register() {
 		switch a.S("action") {
 		case "install", "update":
 			return job("install_zapret2", "Установка Zapret2", zapret.Install2)
+		case "defender_allow":
+			return job("defender_allow_zapret2", "Исключение Защитника и установка Zapret2", zapret.DefenderAllowAndInstall2)
 		case "remove":
 			_ = app.AutoBackup("перед удалением Zapret2")
 			return job("remove_zapret2", "Удаление Zapret2", zapret.Remove2)

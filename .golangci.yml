@@ -1,0 +1,18 @@
+# golangci-lint v2 config for Zapret Manager (added 2026-12-01, MCP toolkit setup).
+# NOT committed yet: untracked, waits for the next package to adopt it.
+version: "2"
+run:
+  timeout: 10m
+linters:
+  enable:
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - goconst
+  # typecheck is built into golangci-lint v2 and always runs; it is not a
+  # separately enable-able linter anymore.
+output:
+  formats:
+    json:
+      path: stdout

@@ -33,7 +33,7 @@ const (
 	// the fallback source (FlowsealZip).
 	FlowsealZipMain = "https://github.com/StressOzz/Zapret-Manager/raw/refs/heads/main/files/Flowseal_str.zip"
 	FlowsealZipAlt  = "https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Flowseal_str.zip"
-	RknURL        = "https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
+	RknURL          = "https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
 )
 
 // Mu serialises every change of the strategy / ports (the router relies on one rpcd call at a time).
@@ -212,7 +212,7 @@ func Restart() error {
 	if err == nil {
 		time.Sleep(700 * time.Millisecond)
 		if st := osx.ProcStatus(ProcName); !st.Running && !app.Dev {
-			return fmt.Errorf("winws завершился сразу после запуска: %s", strings.Join(osx.TailLog(ProcName, 4), " / "))
+			return crashErr("winws", ProcName, WinwsExe())
 		}
 	}
 	return err
@@ -232,34 +232,35 @@ func SetEnabled(on bool) error {
 // ---------------- status ----------------
 
 type Status struct {
-	Installed bool          `json:"installed"`
-	Running   bool          `json:"running"`
-	Enabled   bool          `json:"enabled"`
-	Version   string        `json:"version"`
-	Strategy  string        `json:"strategy"`
-	Flowseal  string        `json:"flowseal"`
-	YvOff     bool          `json:"yv_off"`
-	DvOff     bool          `json:"dv_off"`
-	QuicYT    bool          `json:"quic_yt"`
-	Expert    bool          `json:"expert"`
-	Rkn       bool          `json:"rkn"`
-	RknOn     bool          `json:"rkn_on"`
-	RknFits   bool          `json:"rkn_fits"`
-	RknCount  int           `json:"rkn_count"`
-	Wssize    bool          `json:"wssize"`
-	Gv        string        `json:"gv"`       // googlevideo block in the body: "7" or ""
-	GvWant    string        `json:"gv_want"`  // selected gVideo number (Settings), "" = off
-	GvList    string        `json:"gv_list"`  // available gVideo numbers, space-separated
-	Ipid      bool          `json:"ipid"`      // YouTube profile in the body carries --ip-id=zero
-	IpidWant  string        `json:"ipid_want"` // standing ipid selection (Settings): "", "on" or "off"
-	Nochange  bool          `json:"nochange"`
-	PortsTCP  string        `json:"ports_tcp"`
-	PortsUDP  string        `json:"ports_udp"`
-	IPv6      bool          `json:"ipv6"`
-	TsWarning bool          `json:"ts_warning"`
-	Proc      osx.ProcState `json:"proc"`
-	Conflicts []Conflict    `json:"conflicts"`
-	Zapret2   bool          `json:"zapret2_installed"`
+	Installed       bool          `json:"installed"`
+	Running         bool          `json:"running"`
+	Enabled         bool          `json:"enabled"`
+	Version         string        `json:"version"`
+	DefenderBlocked bool          `json:"defender_blocked"`
+	Strategy        string        `json:"strategy"`
+	Flowseal        string        `json:"flowseal"`
+	YvOff           bool          `json:"yv_off"`
+	DvOff           bool          `json:"dv_off"`
+	QuicYT          bool          `json:"quic_yt"`
+	Expert          bool          `json:"expert"`
+	Rkn             bool          `json:"rkn"`
+	RknOn           bool          `json:"rkn_on"`
+	RknFits         bool          `json:"rkn_fits"`
+	RknCount        int           `json:"rkn_count"`
+	Wssize          bool          `json:"wssize"`
+	Gv              string        `json:"gv"`        // googlevideo block in the body: "7" or ""
+	GvWant          string        `json:"gv_want"`   // selected gVideo number (Settings), "" = off
+	GvList          string        `json:"gv_list"`   // available gVideo numbers, space-separated
+	Ipid            bool          `json:"ipid"`      // YouTube profile in the body carries --ip-id=zero
+	IpidWant        string        `json:"ipid_want"` // standing ipid selection (Settings): "", "on" or "off"
+	Nochange        bool          `json:"nochange"`
+	PortsTCP        string        `json:"ports_tcp"`
+	PortsUDP        string        `json:"ports_udp"`
+	IPv6            bool          `json:"ipv6"`
+	TsWarning       bool          `json:"ts_warning"`
+	Proc            osx.ProcState `json:"proc"`
+	Conflicts       []Conflict    `json:"conflicts"`
+	Zapret2         bool          `json:"zapret2_installed"`
 }
 
 func GetStatus() Status {
@@ -273,6 +274,7 @@ func GetStatus() Status {
 		RknOn: rknOn(body), Wssize: hasLine(body, wssLine), Nochange: Nochange(text),
 		PortsTCP: s.PortsTCP, PortsUDP: s.PortsUDP, IPv6: !s.DisableIPv6,
 		TsWarning: strings.Contains(text, "=ts"), Proc: osx.ProcStatus(ProcName),
+		DefenderBlocked: DefenderBlocked(),
 	}
 	if n := gvideoCur(body); n > 0 {
 		st.Gv = strconv.Itoa(n)
@@ -390,6 +392,9 @@ func Install(j *app.Job) error {
 	zip := filepath.Join(app.TmpDir, "zapret.zip")
 	j.Say("==> Скачиваем %s", url)
 	if err := app.Download(ctx, url, zip, 5, j); err != nil {
+		if defenderBlockedErr(err) {
+			return defenderInstallErr("zapret", err)
+		}
 		return fmt.Errorf("не удалось скачать архив — проверьте соединение с GitHub или смените зеркало в «Системе»")
 	}
 	defer os.Remove(zip)
@@ -416,8 +421,12 @@ func Install(j *app.Job) error {
 		return ""
 	})
 	if err != nil {
+		if defenderBlockedErr(err) {
+			return defenderInstallErr("zapret", err)
+		}
 		return fmt.Errorf("ошибка распаковки: %v", err)
 	}
+	setDefenderFlag("zapret", false) // файлы на диске — блокировка установки позади
 	if !app.Exists(WinwsExe()) && !app.Dev {
 		return fmt.Errorf("в архиве нет winws.exe (распаковано файлов: %d)", n)
 	}
