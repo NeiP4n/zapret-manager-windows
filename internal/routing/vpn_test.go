@@ -175,6 +175,114 @@ func TestValidateBuckets(t *testing.T) {
 	}
 }
 
+// The user's live case (1.3.1): the subscription downloaded fine — its
+// card counts 75 servers — but the master VPN switch was never turned
+// on, and the Servers section answered «Серверов пока нет». The list is
+// built by the same collector that feeds config generation, and that
+// collector returned nothing while VPN was off. The servers must be
+// listed and selectable from the subscription data regardless of the
+// switch; the generated config must stay free of them while off.
+func TestVPNStatusShowsNodesWhileOff(t *testing.T) {
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("нужен ZM_BASE: тест пишет кэши подписок и конфиг")
+	}
+	var nodes []ParsedNode
+	for i := 0; i < 30; i++ {
+		nodes = append(nodes, goodNode(fmt.Sprintf("🇩🇪 Франкфурт %02d", i)))
+	}
+	for i := 0; i < 20; i++ {
+		nodes = append(nodes, goodNode(fmt.Sprintf("🇳🇱 Амстердам %02d", i)))
+	}
+	for i := 0; i < 24; i++ {
+		nodes = append(nodes, goodNode(fmt.Sprintf("🇫🇮 Хельсинки %02d", i)))
+	}
+	nodes = append(nodes, ParsedNode{Name: "⚠ битая", Bad: "неподдерживаемый протокол"})
+	if len(nodes) != 75 {
+		t.Fatalf("fixture = %d nodes, want 75", len(nodes))
+	}
+	mu.Lock()
+	c := Load()
+	c.VPN = VPNConfig{Enabled: false, Subs: []VPNSub{
+		{ID: "u1", Name: "Провайдер", Enabled: true, Nodes: 74, Skipped: 1},
+	}}
+	_ = save(c)
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		_ = save(Config{})
+		mu.Unlock()
+	}()
+	if err := saveCache("u1", nodes); err != nil {
+		t.Fatal(err)
+	}
+
+	st := VPNStatus()
+	if len(st.Nodes) != 75 {
+		t.Fatalf("VPN выключен: статус отдал %d серверов, подписка содержит 75", len(st.Nodes))
+	}
+	good := 0
+	var someCfg string
+	for _, n := range st.Nodes {
+		if n.Bad == "" {
+			good++
+			if someCfg == "" {
+				someCfg = n.Cfg
+			}
+		}
+	}
+	if good != 74 || someCfg == "" {
+		t.Fatalf("рабочих серверов %d, cfg-имя %q", good, someCfg)
+	}
+
+	// the choice is accepted and stored while the switch is off
+	if err := VPNSelect(someCfg); err != nil {
+		t.Fatalf("выбор сервера при выключенном VPN: %v", err)
+	}
+	got := Load()
+	if got.VPN.ActiveSub != "u1" || got.VPN.ActiveName == "" {
+		t.Fatalf("выбор не сохранился: %+v", got.VPN)
+	}
+	st = VPNStatus()
+	activeSeen := false
+	for _, n := range st.Nodes {
+		if n.Active {
+			activeSeen = true
+		}
+	}
+	if !activeSeen {
+		t.Fatal("выбранный сервер не помечен активным в статусе")
+	}
+
+	// generation stays clean while off: no VPN proxies, no VPN group
+	m, err := Generate(Load())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px, _ := m["proxies"].([]M); len(px) != 0 {
+		t.Fatalf("при выключенном VPN в конфиг попало %d прокси", len(px))
+	}
+	groups, _ := m["proxy-groups"].([]M)
+	for _, g := range groups {
+		if g["name"] == "VPN" || g["name"] == "VPN · авто" {
+			t.Fatalf("при выключенном VPN в конфиге группа %v", g["name"])
+		}
+	}
+
+	// regression: with the switch on the same data reaches the config
+	mu.Lock()
+	c = Load()
+	c.VPN.Enabled = true
+	_ = save(c)
+	mu.Unlock()
+	m, err = Generate(Load())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if px, _ := m["proxies"].([]M); len(px) != 74 {
+		t.Fatalf("при включённом VPN в конфиге %d прокси, want 74", len(px))
+	}
+}
+
 // Auto-update: a due URL subscription refreshes its cache by itself; a
 // broken one keeps the old cache and records the error.
 func TestVPNAutoUpdate(t *testing.T) {

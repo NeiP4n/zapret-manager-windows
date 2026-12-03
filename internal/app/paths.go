@@ -9,7 +9,7 @@ import (
 )
 
 // Version is overridable at build time: -ldflags "-X github.com/zapretmanager/zmwin/internal/app.Version=1.2.3"
-var Version = "1.3.1"
+var Version = "1.3.2"
 
 const (
 	ServiceName = "ZapretManager"

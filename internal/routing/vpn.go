@@ -145,10 +145,13 @@ type vpnNodeRef struct {
 
 // collectFrom assigns unique config names to all good nodes of enabled
 // subscriptions. Single source used by Generate, Status and Select.
+// It deliberately does NOT check the master VPN switch: the page must
+// list the subscription's servers and accept a choice while VPN is off
+// (1.3.1 showed «Серверов пока нет» for a downloaded subscription until
+// the switch was flipped). Every caller that feeds the generated config
+// — Generate, applyPins — checks c.VPN.Enabled itself, so nothing leaks
+// into a live config from here.
 func collectFrom(c Config, caches map[string][]ParsedNode) []vpnNodeRef {
-	if !c.VPN.Enabled {
-		return nil
-	}
 	_, used := groupNames(c)
 	var out []vpnNodeRef
 	good := 0
@@ -179,7 +182,8 @@ func collectVPN(c Config) []vpnNodeRef {
 	return collectFrom(c, loadAllCaches(c))
 }
 
-// vpnGoodNodes counts nodes that would land in the generated config.
+// vpnGoodNodes counts good nodes of enabled subscriptions. The single
+// caller checks the master VPN switch before asking.
 func vpnGoodNodes(c Config) int {
 	n := 0
 	for _, r := range collectVPN(c) {
@@ -750,7 +754,7 @@ func VPNSelect(cfgName string) error {
 			return err
 		}
 		mu.Unlock()
-		if Status().Running {
+		if c.VPN.Enabled && Status().Running {
 			_ = Select(vpnGroup, vpnAutoGroup)
 		}
 		return nil
@@ -764,7 +768,10 @@ func VPNSelect(cfgName string) error {
 			if err != nil {
 				return err
 			}
-			if Status().Running {
+			// While the switch is off the stored pair is enough: it is
+			// applied when VPN is enabled, and a running engine may be
+			// serving a Mixomo config with no VPN group to select in.
+			if c.VPN.Enabled && Status().Running {
 				return Select(vpnGroup, cfgName)
 			}
 			return nil

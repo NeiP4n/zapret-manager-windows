@@ -127,6 +127,8 @@ label.chk { display: inline-flex; align-items: center; gap: 8px; cursor: pointer
 .tile:hover { background: var(--hover); }
 .tile .tt { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
 .tile .ts { color: var(--muted); font-size: 12px; }
+.tile .sub-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .tt .right { flex: none; }
 .tile.slot .tp { height: 70px; display: flex; align-items: center; justify-content: center; }
 .tile.slot .ta { margin-top: auto; display: flex; gap: 6px; align-items: stretch; }
 .tile.slot .ta .btn { height: 28px; justify-content: center; }

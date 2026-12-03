@@ -44,9 +44,10 @@ function vpnSubsHTML(st) {
     const expired = s.expire && s.expire * 1000 < Date.now();
     return `<div class="tile" style="cursor:default">
       <span class="tt"><label class="chk" style="margin:0"><input type="checkbox" data-chg="vpnSubTog" data-id="${esc(s.id)}" ${s.enabled ? 'checked' : ''}></label>
-        ${esc(s.name)} <span class="muted" style="font-weight:400">· ${s.url ? esc(vpnMaskURL(s.url)) : 'текст'} · серверов: ${s.nodes}${s.skipped ? ` · с проблемами: ${s.skipped} ⚠` : ''}</span>
+        <span class="sub-name" title="${esc(s.name)}">${esc(s.name)}</span>
         ${expired ? badge('bad', 'срок истёк') : ''}
         <span class="right">${s.url ? btn('vpnUpd', 'Обновить', 'sm', { id: s.id }) : ''}${btn('vpnEdit', 'Изменить', 'sm', { id: s.id })}${btn('vpnDel', '✕', 'sm dng', { id: s.id })}</span></span>
+      <span class="ts">${s.url ? esc(vpnMaskURL(s.url)) : 'текстовая подписка'} · серверов: ${s.nodes}${s.skipped ? ` · с проблемами: ${s.skipped} ⚠` : ''}</span>
       <span class="ts">обновлено: ${when(s.updated_at)}${vpnSubInfo(s) ? ' · ' + esc(vpnSubInfo(s)) : ''}</span>
       ${s.last_error ? `<span class="ts" style="color:var(--bad,#c0392b)">⚠ ${esc(s.last_error)}</span>` : ''}
     </div>`;
