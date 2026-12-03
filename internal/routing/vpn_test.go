@@ -149,6 +149,21 @@ func TestExplainBuckets(t *testing.T) {
 		_ = save(Config{})
 		mu.Unlock()
 	}()
+	// No subscription nodes: the VPN group does not exist and Generate
+	// emits no rule for the VPN bucket — the mirror must say exactly
+	// that (Р-7), not promise "VPN".
+	if r := ExplainRoute("youtube.com"); r.Route != "напрямую" || !strings.Contains(r.Reason, "серверов нет") {
+		t.Errorf("youtube.com без серверов → %q (%s), want напрямую + «серверов нет»", r.Route, r.Reason)
+	}
+	// With a live node the same bucket line routes to VPN.
+	c.VPN.Subs = []VPNSub{{ID: "vx", Name: "X", Enabled: true}}
+	mu.Lock()
+	_ = save(c)
+	mu.Unlock()
+	if err := saveCache("vx", []ParsedNode{goodNode("NL")}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(vpnCachePath("vx")) }()
 	if r := ExplainRoute("youtube.com"); r.Route != "VPN" {
 		t.Errorf("youtube.com → %q, want VPN (%s)", r.Route, r.Reason)
 	}

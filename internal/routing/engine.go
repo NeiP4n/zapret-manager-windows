@@ -496,6 +496,25 @@ func Generate(c Config) (M, error) {
 	rules = append(rules, "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
 		"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve")
 
+	// Foreign VPNs (1.3.6, B2/B3а): the detected clients' own traffic
+	// always goes direct — never into our tunnel (no VPN-over-VPN loop)
+	// — and their servers' addresses are excluded from the TUN route.
+	// Generate runs only on the generated-TUN path (Restart), so the
+	// rules and find-process-mode exist only when the TUN really rises
+	// (вариант (в), Р-0); in Mixomo nothing is inserted anywhere.
+	procRules := false
+	if !c.ForeignVPNOff && c.Foreign != nil {
+		for _, exe := range c.Foreign.Exes {
+			rules = append(rules, "PROCESS-NAME,"+exe+",DIRECT")
+			procRules = true
+		}
+		if len(c.Foreign.Endpoints) > 0 {
+			if tun, ok := m["tun"].(M); ok {
+				tun["route-exclude-address"] = append([]string{}, c.Foreign.Endpoints...)
+			}
+		}
+	}
+
 	// VPN page (1.3.0): subscription proxies/groups join the same config,
 	// and the three plain-words buckets become rules right here — after
 	// the global exclusions, before sections and Steer (first match wins,
@@ -522,10 +541,11 @@ func Generate(c Config) (M, error) {
 			rules = append(rules, r...)
 			hasProc = hasProc || hp
 		}
-		if hasProc {
-			// PROCESS-NAME rules are inert while find-process-mode is off
-			m["find-process-mode"] = "always"
-		}
+		procRules = procRules || hasProc
+	}
+	if procRules {
+		// PROCESS-NAME rules are inert while find-process-mode is off
+		m["find-process-mode"] = "always"
 	}
 
 	needWarp := c.Steer.Enabled
@@ -775,6 +795,11 @@ func (c Config) mode() string {
 
 // Restart regenerates the config and (re)starts mihomo, or stops it when nothing is enabled.
 func Restart() error {
+	// Foreign-VPN detection snapshot (1.3.6, Р-4): taken on every apply
+	// path, before anything else — in "off" mode the status and the
+	// winws ipset-exclude file still need it (Р-0). Generate consumes
+	// it via Config.Foreign below.
+	snap := RefreshForeign()
 	if app.S().DirectAll { // «Всё напрямую» (П11)
 		osx.ProcStop(procName)
 		return nil
@@ -782,6 +807,7 @@ func Restart() error {
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
+	c.Foreign = &snap
 	mode := c.mode()
 	if mode == "off" || !Installed() {
 		osx.ProcStop(procName)

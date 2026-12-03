@@ -208,17 +208,19 @@ func buildArgs(body []string) ([]string, error) {
 		args = append(args, "--wf-l3=ipv4")
 	}
 	n := 0
+	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
 	for _, l := range body {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
 		t = placeholderRx.ReplaceAllString(t, "--hostlist="+UserList+" --hostlist-exclude="+ExcludeList)
+		var fields []string
 		for _, f := range strings.Fields(t) {
-			f = strings.ReplaceAll(f, `"`, "")
-			args = append(args, absPathArg(f))
+			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
 			n++
 		}
+		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия пуста — выберите стратегию")

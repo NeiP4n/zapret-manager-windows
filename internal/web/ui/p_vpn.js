@@ -34,6 +34,7 @@ function vpnTopHTML(st) {
   let h = '';
   if (st.mixomo_on && !st.enabled) h += notice('warn', 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN выключит Mixomo (его настройки и файл конфигурации останутся на месте).');
   if (st.direct_all) h += notice('warn', 'Включён режим «Всё напрямую»: VPN не запустится, пока режим не снят на странице Zapret.');
+  if (st.foreign && st.foreign.foreign_tun && st.mode === 'generated') h += notice('warn', 'На компьютере работает другой VPN со своим туннелем, и наш туннель включён одновременно. Два туннеля могут мешать друг другу — если сеть ведёт себя странно, выключите один из них.');
   h += tog('vpnOn', 'VPN включён', 'При включении и изменениях движок перезапускается — это занимает несколько секунд', st.enabled, 'vpnOnOff');
   h += `<p style="margin:8px 0 0">${vpnStatusLine(st)}</p>`;
   return card('VPN', h, st.enabled ? stBadge(true, st.running) : badge('off', 'выключено'));
@@ -127,12 +128,54 @@ function vpnBucketsHTML(st) {
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
   h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Всё, что не попало ни в один список, идёт <b>напрямую</b>. При сохранении движок перезапустится на несколько секунд.</p>
     <div class="zm-cards c3" style="display:grid;gap:10px">
-      ${field('Через VPN', `<textarea class="mono" id="bkV" style="min-height:110px" placeholder="youtube.com&#10;openai.com">${esc(st.buckets.vpn)}</textarea>`)}
-      ${field('Напрямую', `<textarea class="mono" id="bkD" style="min-height:110px" placeholder="sberbank.ru&#10;gosuslugi.ru">${esc(st.buckets.direct)}</textarea>`)}
-      ${field('Через Zapret', `<textarea class="mono" id="bkZ" style="min-height:110px" placeholder="rutracker.org&#10;spotify.exe">${esc(st.buckets.zapret)}</textarea>`)}
+      <div>${field('Через VPN', `<textarea class="mono" id="bkV" style="min-height:110px" placeholder="youtube.com&#10;openai.com">${esc(st.buckets.vpn)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'vpn' })}</div></div>
+      <div>${field('Напрямую', `<textarea class="mono" id="bkD" style="min-height:110px" placeholder="sberbank.ru&#10;gosuslugi.ru">${esc(st.buckets.direct)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'direct' })}</div></div>
+      <div>${field('Через Zapret', `<textarea class="mono" id="bkZ" style="min-height:110px" placeholder="rutracker.org&#10;spotify.exe">${esc(st.buckets.zapret)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'zapret' })}</div></div>
     </div>
+    <div id="appPicker"></div>
     <div class="zm-actions">${btn('vpnBucketsSave', 'Сохранить и применить', 'pri')}</div>`;
+  const fn = (st.foreign && st.foreign.names) || [];
+  if (fn.length) h += `<p class="hint">Другие VPN на этом компьютере — всегда напрямую (автоматически): ${fn.map(esc).join(', ')}. Их трафик не попадает в наш туннель.</p>`;
+  h += tog('vpnForeignOff', 'Не исключать другие VPN автоматически', 'Выключите, только если другой VPN должен ходить через наш туннель', st.foreign_off, 'vpnForeignOffChg');
   return h;
+}
+
+// ---- app picker (1.3.6): one shared panel under the buckets ---------
+// A click toggles the program's exe line in the target bucket's
+// textarea and saves through the same vpn_buckets call as typing.
+
+const vpnBucketNames = { vpn: 'Через VPN', direct: 'Напрямую', zapret: 'Через Zapret' };
+const vpnBucketIDs = { vpn: 'bkV', direct: 'bkD', zapret: 'bkZ' };
+let vpnAppsCache = null, vpnPickerBucket = null;
+
+function vpnBucketLines(id) {
+  const e = document.getElementById(id);
+  return e ? e.value.split('\n').map(s => s.trim()).filter(Boolean) : [];
+}
+
+function appPickerHTML() {
+  if (!vpnPickerBucket || !vpnAppsCache) return '';
+  const target = vpnPickerBucket;
+  const inBucket = {};
+  for (const b of Object.keys(vpnBucketIDs)) {
+    for (const l of vpnBucketLines(vpnBucketIDs[b])) inBucket[l.toLowerCase()] = b;
+  }
+  const rowHTML = (exe, title, sub, running) => {
+    const here = inBucket[exe.toLowerCase()] === target;
+    const other = inBucket[exe.toLowerCase()] && !here ? inBucket[exe.toLowerCase()] : '';
+    return `<div class="zm-row app-row" data-search="${esc((title + ' ' + exe).toLowerCase())}">
+      <span>${running ? '🟢 ' : ''}<b>${esc(title)}</b> <span class="muted mono">${esc(exe)}</span>${sub ? `<div class="muted" style="font-size:12px">${esc(sub)}</div>` : ''}</span>
+      <span class="right">${other ? `<span class="muted">уже в списке «${vpnBucketNames[other]}»</span>` : ''} ${exe
+        ? btn('vpnAppToggle', here ? '✓ В списке' : 'Добавить', here ? 'sm on' : 'sm', { exe, bucket: target })
+        : '<span class="muted">путь не найден</span>'}</span></div>`;
+  };
+  const run = (vpnAppsCache.running || []).map(a => rowHTML(a.exe, a.exe, a.path || '', true)).join('');
+  const inst = (vpnAppsCache.installed || []).map(a => rowHTML(a.exe || '', a.name, '', false)).join('');
+  return `<div class="card" style="margin-top:10px"><div class="zm-row"><b>Программа → «${vpnBucketNames[target]}»</b><span class="right">${btn('vpnPickClose', 'Закрыть', 'sm')}</span></div>
+    <input type="text" id="appSearch" placeholder="Поиск программы…" style="width:100%;margin:8px 0">
+    <b>Сейчас запущены</b><div>${run || '<p class="empty">Ничего не найдено</p>'}</div>
+    <b>Установленные</b><div>${inst || '<p class="empty">Ничего не найдено</p>'}</div>
+    <p class="hint">Правило работает по имени программы (telegram.exe), без пути — поэтому переживает обновления программ.</p></div>`;
 }
 
 function vpnTechHTML(st) {
@@ -236,6 +279,42 @@ ZM.page('vpn', {
     },
     vpnBucketsSave() {
       ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация', mode: 'auto' });
+    },
+    async vpnPickApp(b) {
+      vpnPickerBucket = b.dataset.bucket;
+      if (!vpnAppsCache) {
+        vpnAppsCache = await ZM.api('vpn_apps').catch(() => ({ running: [], installed: [] }));
+      }
+      const e = document.getElementById('appPicker');
+      if (e) {
+        e.innerHTML = appPickerHTML();
+        const s = document.getElementById('appSearch');
+        if (s) s.addEventListener('input', () => {
+          const q = s.value.trim().toLowerCase();
+          e.querySelectorAll('.app-row').forEach(r => { r.style.display = !q || r.dataset.search.includes(q) ? '' : 'none'; });
+        });
+      }
+    },
+    vpnPickClose() {
+      vpnPickerBucket = null;
+      const e = document.getElementById('appPicker');
+      if (e) e.innerHTML = '';
+    },
+    vpnAppToggle(b) {
+      const id = vpnBucketIDs[b.dataset.bucket];
+      const ta = document.getElementById(id);
+      if (!ta) return;
+      const exe = b.dataset.exe;
+      let lines = ta.value.split('\n').map(s => s.trim()).filter(Boolean);
+      if (lines.some(l => l.toLowerCase() === exe.toLowerCase())) lines = lines.filter(l => l.toLowerCase() !== exe.toLowerCase());
+      else lines.push(exe);
+      ta.value = lines.join('\n');
+      ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация', mode: 'quiet' });
+      const e = document.getElementById('appPicker');
+      if (e) e.innerHTML = appPickerHTML();
+    },
+    vpnForeignOffChg(b) {
+      ZM.api('vpn_foreign_off', { off: b.checked }).then(() => this.update()).catch(e => ZM.toast(e.message, 'err'));
     },
   }),
 });

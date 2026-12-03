@@ -172,6 +172,7 @@ func build2Args() ([]string, error) {
 	}
 	args = append(args, blobArgs()...)
 	n := 0
+	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
 	for _, l := range Lines(Opt2Get()) {
 		t := strings.TrimSpace(l)
 		if strings.HasPrefix(t, "#") {
@@ -179,10 +180,12 @@ func build2Args() ([]string, error) {
 		}
 		t = strings.ReplaceAll(t, "<HOSTLIST_NOAUTO>", "--hostlist-exclude="+ExcludeList)
 		t = strings.ReplaceAll(t, "<HOSTLIST>", "--hostlist-exclude="+ExcludeList)
+		var fields []string
 		for _, f := range strings.Fields(t) {
-			args = append(args, absPathArg(strings.ReplaceAll(f, `"`, "")))
+			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
 			n++
 		}
+		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия Zapret2 пуста")

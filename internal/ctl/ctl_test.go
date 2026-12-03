@@ -1,0 +1,87 @@
+package ctl
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPickZapretTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		z1On, z2On, z1Run, z2Run, z2Inst bool
+		want                             string
+	}{
+		{"только zapret2 включён", false, true, false, false, true, "zapret2"},
+		{"только zapret включён", true, false, false, false, true, "zapret"},
+		{"оба флага, работает zapret", true, true, true, false, true, "zapret"},
+		{"оба флага, работает zapret2", true, true, false, true, true, "zapret2"},
+		{"оба флага, работает оба — ничья в пользу zapret2", true, true, true, true, true, "zapret2"},
+		{"оба флага, не работает ни один — zapret2", true, true, false, false, true, "zapret2"},
+		{"всё выключено, zapret2 установлен", false, false, false, false, true, "zapret2"},
+		{"всё выключено, zapret2 нет", false, false, false, false, false, "zapret"},
+	} {
+		if got := PickZapretTarget(tc.z1On, tc.z2On, tc.z1Run, tc.z2Run, tc.z2Inst); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSvcAliveClass(t *testing.T) {
+	for state, want := range map[string]int{
+		"running": 1, "2": 1, // running + StartPending = alive (НМ1)
+		"3": 2, "5": 2, "6": 2, // transitional
+		"stopped": 0, "": 0, "7": 0, "unknown": 0, "4": 0,
+	} {
+		if got := SvcAliveClass(state); got != want {
+			t.Errorf("SvcAliveClass(%q) = %d, want %d", state, got, want)
+		}
+	}
+}
+
+func TestCompanionShouldExit(t *testing.T) {
+	old := 2 * time.Minute
+	for _, tc := range []struct {
+		name       string
+		facts      HostFacts
+		age, trans time.Duration
+		streak     int
+		want       bool
+	}{
+		{"grace: мёртвый хост, но прошло 30 c", HostFacts{ServiceState: "stopped"}, 30 * time.Second, 0, 5, false},
+		{"служба работает", HostFacts{ServiceState: "running"}, old, 0, 5, false},
+		{"StartPending = жив (НМ1)", HostFacts{ServiceState: "2"}, old, 0, 5, false},
+		{"панель отвечает — хост жив (консоль)", HostFacts{ServiceState: "", PanelUp: true}, old, 0, 5, false},
+		{"переходное состояние в пределах капа", HostFacts{ServiceState: "3"}, old, time.Minute, 5, false},
+		{"переходное состояние дольше капа = мёртв", HostFacts{ServiceState: "3"}, old, 6 * time.Minute, 2, true},
+		{"мёртв, одна проверка — ещё не выход", HostFacts{ServiceState: "stopped"}, old, 0, 1, false},
+		{"мёртв, две проверки подряд — выход", HostFacts{ServiceState: "stopped"}, old, 0, 2, true},
+		{"службы нет и панели нет — выход", HostFacts{ServiceState: ""}, old, 0, 3, true},
+	} {
+		if got := CompanionShouldExit(tc.facts, tc.age, tc.trans, tc.streak); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMenuModel(t *testing.T) {
+	st := Status{ZapretName: "Zapret2", ZapretOn: true, VPNOn: false, Label: "Zapret2: включён · VPN: выключен"}
+	items := MenuModel(st, true)
+	if len(items) != 5 {
+		t.Fatalf("items = %d, want 5", len(items))
+	}
+	if items[2].Label != "Zapret2: включён" || !items[2].Checked {
+		t.Errorf("zapret item = %+v", items[2])
+	}
+	if items[3].Label != "VPN: выключен" || items[3].Checked {
+		t.Errorf("vpn item = %+v", items[3])
+	}
+	deg := MenuModel(st, false)
+	if deg[1].ID != "open" || !deg[1].Enabled {
+		t.Errorf("degraded: open must stay enabled: %+v", deg[1])
+	}
+	for _, it := range deg {
+		if it.ID != "open" && it.Enabled {
+			t.Errorf("degraded: item %s must be disabled", it.ID)
+		}
+	}
+}

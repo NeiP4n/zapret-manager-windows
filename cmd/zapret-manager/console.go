@@ -237,6 +237,7 @@ func runConsoleSession() error {
 
 	app.ConsoleMode = true
 	app.ToServiceHook = toServiceFromConsole
+	startHostTray() // the console hosts its own tray icon (1.3.6, part D)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

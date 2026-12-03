@@ -37,6 +37,9 @@ ZM.page('dash', {
     const tgOn = (d.tg || []).filter(x => x.running);
     const awgOn = (d.awg || []).filter(x => x.running);
     const rt = d.routing;
+    const fNames = (rt.foreign && rt.foreign.names) || [];
+    if (fNames.length) warn += notice('info', `Обнаружен другой VPN: ${fNames.map(esc).join(', ')} — его трафик идёт напрямую и в наш туннель не попадает.`);
+    if (rt.foreign && rt.foreign.foreign_tun && rt.mode === 'generated') warn += notice('warn', 'Другой VPN поднял свой туннель одновременно с нашим. Два туннеля могут мешать друг другу.');
     const rtSub = !rt.installed ? 'движок не установлен' : rt.mode === 'off' ? 'выключено' : (rt.running ? 'работает: ' : 'остановлено: ') + ({ generated: 'Steer / Forkozz', mixomo: 'Mixomo' }[rt.mode] || rt.mode);
     const tiles = [
       t('zapret2', 'Zapret2', d.zapret2.installed ? (d.zapret2.running ? 'ok' : 'bad') : 'off', d.zapret2.installed ? (d.zapret2.running ? 'работает' : 'остановлен') : 'не установлен'),
@@ -66,10 +69,24 @@ ZM.page('dash', {
     </div>
     ${card('Компоненты', `<div class="tiles">${tiles}</div>`)}
     ${card('События', eventsHtml())}
-    ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}`;
+    ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}
+    ${(d.host === 'service' || d.host === 'console') ? card('Выключение', `<div id="shutdownBox">${shutdownBoxHTML()}</div>`) : ''}`;
   },
   act: {
     direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»', mode: 'quiet', busy: b }); },
+    shutdownAsk() {
+      const c = document.getElementById('shutdownBox');
+      if (c) c.innerHTML = `<p>Выключить Zapret Manager полностью? Движки остановятся, панель закроется.</p>
+        <div class="zm-actions"><button class="btn dng" data-act="shutdownYes">Да, выключить</button><button class="btn" data-act="shutdownNo">Отмена</button></div>`;
+    },
+    async shutdownYes() {
+      try { await ZM.api('app_shutdown'); } catch (e) { /* the answer may race the stop — that is fine */ }
+      document.getElementById('page').innerHTML = card('Zapret Manager', '<p><b>Выключено.</b> Чтобы включить — запустите программу (ярлык Zapret Manager).</p>');
+    },
+    shutdownNo() {
+      const c = document.getElementById('shutdownBox');
+      if (c) c.innerHTML = shutdownBoxHTML();
+    },
     async zstart() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'start' }, { ok: 'Zapret запущен' }); },
     zstop() { ZM.call('zapret_action', { action: 'stop' }, { ok: 'Zapret остановлен' }); },
     zrestart() { ZM.call('zapret_action', { action: 'restart' }, { ok: 'Zapret перезапущен' }); },
@@ -90,6 +107,13 @@ ZM.page('dash', {
     },
   },
 });
+
+// Part C (1.3.6): the panel's own off switch — inline confirmation in
+// the same card, no second windows.
+function shutdownBoxHTML() {
+  return `<p class="hint">Останавливает движки и саму программу. Обратно — просто запустите Zapret Manager.</p>
+    <div class="zm-actions">${btn('shutdownAsk', 'Выключить Zapret Manager', 'dng')}</div>`;
+}
 
 // Events card (П11): the last actions of the panel from the events journal.
 function eventsHtml() {

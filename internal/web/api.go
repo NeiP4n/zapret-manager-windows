@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -38,6 +39,12 @@ func registerAll() { once.Do(func() { register(); registerSkin(); registerStyleP
 func register() {
 	// ---------- common ----------
 	reg("status", func(ctx context.Context, a Args) (any, error) { return Dashboard(), nil })
+	// Part C (1.3.6): the panel's own off switch — answers at once, the
+	// host stops in the background (see shutdown.go).
+	reg("app_shutdown", func(ctx context.Context, a Args) (any, error) {
+		ShutdownAll()
+		return M{"ok": true}, nil
+	})
 	reg("sysinfo", func(ctx context.Context, a Args) (any, error) { return sysinfo.Get(), nil })
 	reg("job_status", func(ctx context.Context, a Args) (any, error) { return app.JobState(a.S("job")), nil })
 	reg("log_tail", func(ctx context.Context, a Args) (any, error) {
@@ -431,7 +438,20 @@ func register() {
 	reg("doh_status", func(ctx context.Context, a Args) (any, error) {
 		st := doh.Status(a.B("adapters"))
 		st.HostsExtra = hosts.HasExtra()
-		return st, nil
+		// Foreign VPNs (1.3.6, B5): the network page warns that Force
+		// DNS can break a foreign client's own resolution.
+		snap := routing.LoadForeignSnapshot()
+		b, err := json.Marshal(st)
+		if err != nil {
+			return st, nil
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil {
+			return st, nil
+		}
+		m["foreign_names"] = snap.Names
+		m["foreign_tun"] = snap.ForeignTUN
+		return m, nil
 	})
 	reg("doh_enable", func(ctx context.Context, a Args) (any, error) { return nil, doh.Enable(a.B("on")) })
 	reg("doh_set", func(ctx context.Context, a Args) (any, error) {
@@ -807,7 +827,9 @@ func register() {
 		d, err := routing.TestDelay(a.S("group"))
 		return M{"delays": d}, err
 	})
-	reg("rt_explain", func(ctx context.Context, a Args) (any, error) { return routing.ExplainRoute(a.S("target")), nil })
+	reg("rt_explain", func(ctx context.Context, a Args) (any, error) {
+		return routing.ExplainRouteProg(a.S("target"), a.S("program")), nil
+	})
 
 	// ---- VPN page (1.3.0): subscriptions, nodes, plain-words routing ----
 	reg("vpn_status", func(ctx context.Context, a Args) (any, error) { return routing.VPNStatus(), nil })
@@ -860,6 +882,13 @@ func register() {
 	})
 	reg("vpn_auto", func(ctx context.Context, a Args) (any, error) {
 		return nil, routing.VPNSetAuto(a.S("value"))
+	})
+	// App picker (1.3.6, part A): running + installed programs for the
+	// bucket editor; the pick itself writes through vpn_buckets.
+	reg("vpn_apps", func(ctx context.Context, a Args) (any, error) { return routing.AppsList(), nil })
+	// The foreign-VPN peace opt-out (1.3.6, B): one checkbox.
+	reg("vpn_foreign_off", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.SetForeignOff(a.B("off"))
 	})
 }
 

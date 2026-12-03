@@ -1,0 +1,243 @@
+// Package ctl is the tray control channel (1.3.6, part D): the host
+// serves a fixed command set on a named pipe, the tray companion in the
+// user session sends commands, and every command executes through the
+// SAME internal functions the panel API uses — the tray is a second,
+// tiny front-end over the same core, never a parallel implementation.
+// The pipe (not the panel token) is the channel on purpose: the token
+// opens the whole panel API to any process that reads it, the pipe
+// accepts only the five commands below.
+package ctl
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/routing"
+	"github.com/zapretmanager/zmwin/internal/web"
+	"github.com/zapretmanager/zmwin/internal/zapret"
+)
+
+// Commands — the fixed set, nothing else is accepted.
+const (
+	CmdStatus    = "status"
+	CmdZapretOn  = "zapret_on"
+	CmdZapretOff = "zapret_off"
+	CmdVPNOn     = "vpn_on"
+	CmdVPNOff    = "vpn_off"
+	CmdShutdown  = "shutdown"
+)
+
+// PipeName is the host's control pipe (one host per machine).
+const PipeName = `\\.\pipe\ZapretManagerCtl`
+
+type Request struct {
+	Cmd string `json:"cmd"`
+}
+
+type Response struct {
+	OK     bool    `json:"ok"`
+	Error  string  `json:"error,omitempty"`
+	Status *Status `json:"status,omitempty"`
+}
+
+// Status is what the tray shows: plain words, live facts.
+type Status struct {
+	Host       string `json:"host"` // "service" | "console"
+	ZapretName string `json:"zapret_name"`
+	ZapretOn   bool   `json:"zapret_on"`
+	VPNOn      bool   `json:"vpn_on"`
+	Label      string `json:"label"`
+}
+
+// PickZapretTarget decides which engine the tray's single «Zapret»
+// item drives (НМ2/Р-13): Zapret2Enabled ⇒ Zapret2; else ZapretEnabled
+// ⇒ Zapret; both flags (Expert) ⇒ the one actually running, tie ⇒
+// Zapret2; both off ⇒ Zapret2 when installed, else Zapret. Pure.
+func PickZapretTarget(z1On, z2On, z1Run, z2Run, z2Installed bool) string {
+	switch {
+	case z1On && z2On:
+		if z1Run && !z2Run {
+			return "zapret"
+		}
+		return "zapret2"
+	case z2On:
+		return "zapret2"
+	case z1On:
+		return "zapret"
+	case z2Installed:
+		return "zapret2"
+	default:
+		return "zapret"
+	}
+}
+
+// HostStatus reads the live facts the tray displays. ZapretOn means
+// the target engine's flag is on AND its process is actually running —
+// the checkbox never claims more than the machine does.
+func HostStatus() Status {
+	s := app.S()
+	target := PickZapretTarget(s.ZapretEnabled, s.Zapret2Enabled,
+		osx.ProcRunning(zapret.ProcName), osx.ProcRunning(zapret.Proc2Name),
+		zapret.Installed2())
+	st := Status{Host: "console"}
+	if app.ServiceMode {
+		st.Host = "service"
+	}
+	if target == "zapret2" {
+		st.ZapretName = "Zapret2"
+		st.ZapretOn = s.Zapret2Enabled && osx.ProcRunning(zapret.Proc2Name)
+	} else {
+		st.ZapretName = "Zapret"
+		st.ZapretOn = s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)
+	}
+	st.VPNOn = routing.Load().VPN.Enabled && routing.Status().Running
+	st.Label = st.ZapretName + onOff(st.ZapretOn) + " · VPN" + onOff(st.VPNOn)
+	return st
+}
+
+func onOff(on bool) string {
+	if on {
+		return ": включён"
+	}
+	return ": выключен"
+}
+
+// Execute runs one command through the panel's own functions and
+// returns the fresh status.
+func Execute(cmd string) (Status, error) {
+	switch cmd {
+	case CmdStatus:
+		return HostStatus(), nil
+	case CmdZapretOn, CmdZapretOff:
+		on := cmd == CmdZapretOn
+		s := app.S()
+		target := PickZapretTarget(s.ZapretEnabled, s.Zapret2Enabled,
+			osx.ProcRunning(zapret.ProcName), osx.ProcRunning(zapret.Proc2Name),
+			zapret.Installed2())
+		var err error
+		if target == "zapret2" {
+			err = zapret.SetEnabled2(on)
+		} else {
+			err = zapret.SetEnabled(on)
+		}
+		if err != nil {
+			return HostStatus(), err
+		}
+		return HostStatus(), nil
+	case CmdVPNOn, CmdVPNOff:
+		err := routing.VPNEnable(context.Background(), cmd == CmdVPNOn,
+			func(format string, a ...any) { app.Logf(format, a...) })
+		if err != nil {
+			return HostStatus(), err
+		}
+		return HostStatus(), nil
+	case CmdShutdown:
+		web.ShutdownAll() // answers first, stops in the background (part C)
+		return HostStatus(), nil
+	default:
+		return Status{}, fmt.Errorf("неизвестная команда канала управления")
+	}
+}
+
+// Handle is the pipe server's dispatch: request in, response out.
+func Handle(req Request) Response {
+	st, err := Execute(req.Cmd)
+	resp := Response{OK: err == nil, Status: &st}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp
+}
+
+// ---------------- companion life rules (НМ1/Р-12) ----------------
+
+// SvcAliveClass maps a raw osx.ServiceState value to the companion's
+// view: 1 = alive, 2 = transitional (alive, but capped), 0 = not
+// alive. osx returns names only for Running/Stopped; transitional
+// states arrive as NUMERIC strings of svc.State: "2" StartPending,
+// "3" StopPending, "5" ContinuePending, "6" PausePending, "7" Paused.
+func SvcAliveClass(state string) int {
+	switch strings.TrimSpace(state) {
+	case "running", "2":
+		return 1
+	case "3", "5", "6":
+		return 2
+	default: // "stopped", "", "7", "unknown", anything unexpected
+		return 0
+	}
+}
+
+// HostFacts is one companion poll: the service state plus the panel
+// probe (the panel answering means SOME host is alive — in console
+// mode there is no service at all).
+type HostFacts struct {
+	ServiceState string
+	PanelUp      bool
+}
+
+const (
+	companionGrace      = 90 * time.Second
+	transitionalCap     = 5 * time.Minute
+	companionDeadStreak = 2
+)
+
+// CompanionShouldExit decides whether the tray companion leaves: the
+// host is dead when neither the service nor the panel shows life —
+// but never inside the start grace period (the service may still be
+// rising after logon), never on a single dead reading, and a service
+// stuck in a transitional state for over the cap counts as dead.
+// Pure — the companion feeds it poll results.
+func CompanionShouldExit(f HostFacts, age, transitionalFor time.Duration, deadStreak int) bool {
+	if age <= companionGrace {
+		return false
+	}
+	alive := f.PanelUp
+	switch SvcAliveClass(f.ServiceState) {
+	case 1:
+		alive = true
+	case 2:
+		if transitionalFor <= transitionalCap {
+			alive = true
+		}
+	}
+	if alive {
+		return false
+	}
+	return deadStreak >= companionDeadStreak
+}
+
+// ---------------- tray menu model ----------------
+
+type MenuItem struct {
+	ID      string // status | open | zapret | vpn | shutdown
+	Label   string
+	Checked bool
+	Enabled bool
+}
+
+// MenuModel composes the tray's five items from a status. When the
+// channel is unreachable at a live host (reachable=false, D4) the
+// toggles disable and only «Открыть панель» works — the tray degrades
+// to a shortcut instead of lying about state it cannot read.
+func MenuModel(st Status, reachable bool) []MenuItem {
+	if !reachable {
+		return []MenuItem{
+			{ID: "status", Label: "Состояние неизвестно", Enabled: false},
+			{ID: "open", Label: "Открыть панель", Enabled: true},
+			{ID: "zapret", Label: "Zapret", Enabled: false},
+			{ID: "vpn", Label: "VPN", Enabled: false},
+			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+		}
+	}
+	return []MenuItem{
+		{ID: "status", Label: st.Label, Enabled: false},
+		{ID: "open", Label: "Открыть панель", Enabled: true},
+		{ID: "zapret", Label: st.ZapretName + onOff(st.ZapretOn), Checked: st.ZapretOn, Enabled: true},
+		{ID: "vpn", Label: "VPN" + onOff(st.VPNOn), Checked: st.VPNOn, Enabled: true},
+		{ID: "shutdown", Label: "Выключить всё", Enabled: true},
+	}
+}

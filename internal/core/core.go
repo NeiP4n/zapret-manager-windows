@@ -11,6 +11,7 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/byetube"
+	"github.com/zapretmanager/zmwin/internal/ctl"
 	"github.com/zapretmanager/zmwin/internal/doh"
 	"github.com/zapretmanager/zmwin/internal/hosts"
 	"github.com/zapretmanager/zmwin/internal/osx"
@@ -36,6 +37,7 @@ func Run(ctx context.Context) error {
 
 	errc := make(chan error, 1)
 	go func() { errc <- web.Serve(ctx) }()
+	go ctl.Serve() // tray control channel (1.3.6) — every host serves it
 
 	bootDone := make(chan struct{})
 	bootDoneCh = bootDone

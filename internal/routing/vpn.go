@@ -1029,9 +1029,13 @@ type VPNStatusInfo struct {
 	Nodes          []VPNNodeView `json:"nodes"`
 	BestDelay      int           `json:"best_delay"`
 	PingedAt       int64         `json:"pinged_at"`
+	// Foreign VPNs (1.3.6): detection snapshot + peace flag for the page.
+	Foreign    ForeignSnapshot `json:"foreign"`
+	ForeignOff bool            `json:"foreign_off"`
 }
 
 func VPNStatus() VPNStatusInfo {
+	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
 	c := Load()
 	st := VPNStatusInfo{
 		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
@@ -1039,6 +1043,7 @@ func VPNStatus() VPNStatusInfo {
 		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
 		BucketWarnings: c.VPN.BucketWarnings,
 		Subs:           c.VPN.Subs,
+		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
 	}
 	if st.Subs == nil {
 		st.Subs = []VPNSub{}

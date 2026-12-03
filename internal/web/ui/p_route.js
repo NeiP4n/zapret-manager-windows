@@ -42,9 +42,10 @@ const rtActs = {
   },
   rtLog() { logViewer('mihomo'); },
   async explain() {
-    const t = val('exT'); if (!t) return;
-    const r = await ZM.api('rt_explain', { target: t }).catch(e => ({ route: 'ошибка', reason: e.message }));
-    document.getElementById('exR').innerHTML = `<b>${esc(r.target || t)}</b> → ${badge(r.route === 'напрямую' ? 'off' : 'ok', r.route)} <span class="muted">${esc(r.reason)}</span>`;
+    const t = val('exT'); if (!t && !val('exP')) return;
+    const r = await ZM.api('rt_explain', { target: t, program: val('exP') }).catch(e => ({ route: 'ошибка', reason: e.message }));
+    const what = r.program ? `${esc(r.program)}${t ? ' → ' + esc(r.target || t) : ''}` : esc(r.target || t);
+    document.getElementById('exR').innerHTML = `<b>${what}</b> → ${badge(r.route === 'напрямую' ? 'off' : 'ok', r.route)} <span class="muted">${esc(r.reason)}</span>`;
   },
   async groups() {
     const box = document.getElementById('groups');
@@ -80,8 +81,8 @@ async function catalogsCard() {
 }
 
 function explainCard() {
-  return card('Куда пойдёт сайт', `<p class="hint">Введите сайт или IP — панель покажет, пойдёт он через VPN/WARP или напрямую.</p>
-    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-row"></div>`);
+  return card('Куда пойдёт сайт', `<p class="hint">Введите сайт или IP — панель покажет, пойдёт он через VPN/WARP или напрямую. Программа — необязательно: проверяет правила по имени программы (telegram.exe).</p>
+    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px"><input type="text" id="exP" placeholder="программа (необязательно)" style="flex:1;min-width:160px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-row"></div>`);
 }
 
 function serversCard() {

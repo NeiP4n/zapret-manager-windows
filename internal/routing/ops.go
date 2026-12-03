@@ -27,12 +27,17 @@ type StatusInfo struct {
 	Warp      int           `json:"warp_accounts"`
 	Log       []string      `json:"log"`
 	ListsAt   int64         `json:"lists_at"`
+	// Foreign VPNs (1.3.6): the last detection snapshot and the peace flag.
+	Foreign    ForeignSnapshot `json:"foreign"`
+	ForeignOff bool            `json:"foreign_off"`
 }
 
 func Status() StatusInfo {
+	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
 	c := Load()
 	st := StatusInfo{Installed: Installed(), UI: UIInstalled(), Mode: c.mode(), Proc: osx.ProcStatus(procName),
-		Config: c, Services: allServices(), Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt}
+		Config: c, Services: allServices(), Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt,
+		Foreign: LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff}
 	st.Running = st.Proc.Running
 	st.Config.Secret = ""
 	if st.UI {
@@ -331,9 +336,10 @@ func SetSubscription(ctx context.Context, u string) error {
 // ---------------- explain ----------------
 
 type Explain struct {
-	Target string `json:"target"`
-	Route  string `json:"route"`
-	Reason string `json:"reason"`
+	Target  string `json:"target"`
+	Program string `json:"program,omitempty"`
+	Route   string `json:"route"`
+	Reason  string `json:"reason"`
 }
 
 func fileHas(path, domain string) bool {
@@ -386,12 +392,71 @@ func matchCustom(list, domain string, ip net.IP) bool {
 	return false
 }
 
+// bucketBase strips a path from a program name the way bucketEntry
+// does: only the basename ever reaches a PROCESS-NAME rule.
+func bucketBase(p string) string {
+	p = strings.TrimSpace(p)
+	if i := max(strings.LastIndex(p, `\`), strings.LastIndex(p, "/")); i >= 0 {
+		p = p[i+1:]
+	}
+	return p
+}
+
+// matchBucket reports whether the (site, program) pair hits a bucket,
+// classifying lines with bucketEntry — the same classifier Generate
+// compiles with (Р-7: the mirror must not drift into a second matcher).
+func matchBucket(list, t string, ip net.IP, prog string) bool {
+	for _, l := range splitLines(list) {
+		rule, ok := bucketEntry(l, "DIRECT")
+		if !ok {
+			continue
+		}
+		parts := strings.Split(rule, ",")
+		switch {
+		case strings.HasPrefix(rule, "PROCESS-NAME,"):
+			if prog != "" && strings.EqualFold(parts[1], prog) {
+				return true
+			}
+		case strings.HasPrefix(rule, "DOMAIN-SUFFIX,"):
+			if t != "" && (t == parts[1] || strings.HasSuffix(t, "."+parts[1])) {
+				return true
+			}
+		case strings.HasPrefix(rule, "IP-CIDR"):
+			if ip != nil {
+				if _, n, err := net.ParseCIDR(parts[1]); err == nil && n.Contains(ip) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func bucketHasProg(list, prog string) bool {
+	for _, l := range splitLines(list) {
+		if r, ok := bucketEntry(l, "DIRECT"); ok && strings.HasPrefix(r, "PROCESS-NAME,") &&
+			strings.EqualFold(strings.Split(r, ",")[1], prog) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExplainRoute tells where a site goes — Steer "куда пойдёт сайт" / Forkozz route check.
-func ExplainRoute(target string) Explain {
+func ExplainRoute(target string) Explain { return ExplainRouteProg(target, "") }
+
+// ExplainRouteProg mirrors Generate step for step (Р-7): global
+// exclusions → private ranges → foreign-VPN rules (B2) → buckets by
+// bucketEntry (the VPN bucket only when its group exists) → sections →
+// Steer → MATCH,DIRECT. The program is optional; sections and Steer
+// judge by address only, so a program-only query answers honestly that
+// the rest depends on the destination.
+func ExplainRouteProg(target, program string) Explain {
 	c := Load()
 	t := normDomain(target)
 	ip := net.ParseIP(t)
-	r := Explain{Target: t}
+	prog := bucketBase(program)
+	r := Explain{Target: t, Program: prog}
 	if c.mode() == "off" {
 		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
 		return r
@@ -400,24 +465,51 @@ func ExplainRoute(target string) Explain {
 		r.Route, r.Reason = "по правилам Mixomo", "используется своя конфигурация mihomo — смотрите её правила"
 		return r
 	}
-	if matchCustom(c.Exclude, t, ip) {
+	if t != "" && matchCustom(c.Exclude, t, ip) {
 		r.Route, r.Reason = "напрямую", "адрес в исключениях — идёт мимо VPN"
 		return r
 	}
+	if ip != nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+		r.Route, r.Reason = "напрямую", "приватный диапазон — всегда напрямую"
+		return r
+	}
+	snap := LoadForeignSnapshot()
+	if prog != "" && !c.ForeignVPNOff {
+		for _, exe := range snap.Exes {
+			if strings.EqualFold(exe, prog) {
+				r.Route = "напрямую"
+				r.Reason = "другой VPN (" + foreignName(exe) + ") — всегда напрямую, автоматически"
+				if c.VPN.Enabled && (bucketHasProg(c.VPN.Buckets.VPN, prog) || bucketHasProg(c.VPN.Buckets.Zapret, prog) || bucketHasProg(c.VPN.Buckets.Direct, prog)) {
+					r.Reason += "; ваша строка в списке ниже не сработает — это правило стоит раньше списков"
+				}
+				return r
+			}
+		}
+	}
 	if c.VPN.Enabled {
-		// same priority as Generate: VPN bucket, then Zapret, then Direct
-		if matchCustom(c.VPN.Buckets.VPN, t, ip) {
-			r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+		// same priority as Generate: VPN bucket, then Zapret, then Direct;
+		// the VPN bucket exists only when its group does (len(grps) > 0)
+		_, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
+		if matchBucket(c.VPN.Buckets.VPN, t, ip, prog) {
+			if len(grps) > 0 {
+				r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+			} else {
+				r.Route, r.Reason = "напрямую", "строка есть в списке «Через VPN», но серверов нет — правило сейчас не действует"
+			}
 			return r
 		}
-		if matchCustom(c.VPN.Buckets.Zapret, t, ip) {
+		if matchBucket(c.VPN.Buckets.Zapret, t, ip, prog) {
 			r.Route, r.Reason = "Zapret", "список «Через Zapret» на странице VPN — напрямую, а Zapret обрабатывает трафик сам"
 			return r
 		}
-		if matchCustom(c.VPN.Buckets.Direct, t, ip) {
+		if matchBucket(c.VPN.Buckets.Direct, t, ip, prog) {
 			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN"
 			return r
 		}
+	}
+	if t == "" {
+		r.Route, r.Reason = "напрямую", "программа не попала ни в один список; секции и Steer смотрят на адрес назначения — проверьте конкретный сайт"
+		return r
 	}
 	check := func(services []string, domains, subnets string) string {
 		if matchCustom(domains, t, ip) {
@@ -673,6 +765,7 @@ func forceSuppressed(c Config, now time.Time) bool {
 // Tick refreshes lists by interval and performs the Mixomo daily restart.
 func Tick(ctx context.Context, now time.Time) {
 	vpnTick(ctx, now) // VPN subscription auto-update runs even in mode "off" (repair)
+	foreignTick()     // foreign-VPN re-detection runs in every mode too (Р-9)
 	c := Load()
 	if c.mode() == "off" || !Installed() {
 		return

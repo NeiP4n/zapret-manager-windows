@@ -56,6 +56,7 @@ ZM.page('doh', {
     const ad = (s.adapters || []).map(a => `<tr><td>${esc(a.name)}<div class="muted" style="font-size:12px">${esc(a.desc)}</div></td><td class="mono">${esc(a.current || '—')}</td><td class="muted">${a.static4 || a.static6 ? 'вручную' : 'DHCP'}</td></tr>`).join('');
     return `${s.error ? notice('bad', esc(s.error)) : ''}${s.hosts_extra ? notice('warn', 'В hosts есть свои записи — для этих доменов Windows не спрашивает DNS.') : ''}
     ${s.clock_bad ? notice('warn', `Часы компьютера расходятся с сетевым временем примерно на ${dur(Math.abs(s.clock_skew_sec || 0))} — с неверным временем DoH-серверы не проходят проверку сертификатов. Включите автоматическую синхронизацию времени Windows.`) : ''}
+    ${s.force_dns && s.foreign_names && s.foreign_names.length ? notice('warn', `Включён режим «Принудительно», а на компьютере работает другой VPN (${s.foreign_names.map(esc).join(', ')}). Блокировка обычного DNS может сломать ему определение адресов своих серверов.`) : ''}
     <div class="zm-cards c2">
       ${card('DNS over HTTPS', `
         ${tog('dohOn', 'Шифровать DNS', 'Все запросы Windows идут к выбранному провайдеру по HTTPS — провайдер интернета их не видит и не подменяет', s.installed, 'enable')}

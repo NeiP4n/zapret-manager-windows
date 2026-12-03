@@ -170,6 +170,13 @@ type Config struct {
 	// a live old file.
 	ListSrc   map[string]string `json:"list_src,omitempty"`
 	BlockQUIC bool              `json:"block_quic"`
+	// ForeignVPNOff turns the foreign-VPN peace off (1.3.6, решение №11):
+	// absent/false in old configs = peace ON (the right zero value, Р-6).
+	ForeignVPNOff bool `json:"foreign_vpn_off"`
+	// Foreign is the detection snapshot Generate consumes (Р-4). It is
+	// NOT persisted in the routing KV — Restart fills it from
+	// state/foreignvpn.json; tests construct it by hand.
+	Foreign *ForeignSnapshot `json:"-"`
 }
 
 var (

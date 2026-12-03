@@ -12,6 +12,7 @@
 //	ZapretManager.exe console    (hidden) console host entry (respawn from the installed copy)
 //	ZapretManager.exe console-restart-helper <pid>  (hidden) raise a fresh console after a self-update
 //	ZapretManager.exe to-service-helper <pid>       (hidden) finish the console → service transition
+//	ZapretManager.exe tray                          (hidden) tray companion in the user session (1.3.6)
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -45,6 +47,11 @@ func main() {
 	if cmd == "to-service-helper" {
 		os.Exit(toServiceHelper(argAt(2)))
 	}
+	if cmd == "tray" {
+		// The tray companion (1.3.6): user session, never elevated,
+		// never a host — dispatched before any elevation logic.
+		os.Exit(runTray())
+	}
 	if isService() || cmd == "service" {
 		runService()
 		return
@@ -63,6 +70,12 @@ func main() {
 	// panel is the panel whoever hosts it.
 	if cmd == "" || cmd == "open" {
 		if panelUp() {
+			// A service host is up: make sure the tray companion shows
+			// its icon in this session too (D2а). It dedupes itself by
+			// mutex; in console mode the host carries its own tray.
+			if osx.ServiceRunning() {
+				spawnTrayCompanion()
+			}
 			osx.OpenURL(web.LoginURL())
 			return
 		}
@@ -142,6 +155,19 @@ func argAt(i int) string {
 	return ""
 }
 
+// spawnTrayCompanion starts the detached, unelevated tray companion
+// from the installed copy. Best-effort: the icon is a convenience, a
+// failure here must never break the launch.
+func spawnTrayCompanion() {
+	exe := app.ExePath()
+	if !app.Exists(exe) {
+		return
+	}
+	c := exec.Command(exe, "tray")
+	osx.Detach(c)
+	_ = c.Start()
+}
+
 func runForeground() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -196,6 +222,9 @@ func install() error {
 			}
 		}
 		createShortcuts(dst, false)
+		// Console mode: no logon tray companion (the console hosts its
+		// own tray); drop a Run entry a service era may have left.
+		_ = osx.TrayRunRemove()
 		return nil
 	}
 	if !osx.ServiceInstalled() {
@@ -219,6 +248,12 @@ func install() error {
 		}
 	}
 	createShortcuts(dst, true)
+	// Service mode: the tray companion starts at logon (1.3.6). The
+	// entry goes under the interactive user's hive (Р-14) — install()
+	// runs elevated and its own HKCU may be the UAC confirmer's.
+	if err := osx.TrayRunSet(dst); err != nil {
+		app.Logf("install: запись автозапуска трея не удалась: %v", err)
+	}
 	return waitPanel(20 * time.Second)
 }
 
@@ -344,6 +379,7 @@ func uninstall() error {
 			return nil
 		}
 	}
+	_ = osx.TrayRunRemove()
 	_ = osx.ServiceRemove()
 	web.RemoveShortcut()
 	fmt.Println("Служба удалена. Папку", app.Base, "можно удалить вручную.")
