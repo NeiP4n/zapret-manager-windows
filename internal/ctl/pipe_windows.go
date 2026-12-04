@@ -236,10 +236,15 @@ func Call(req Request) (Response, error) {
 		// Busy: the one instance is serving another call — wait for
 		// the next. Missing: the server is between instances (or
 		// still starting) — a menu opened in that gap used to fail
-		// outright and paint «Состояние неизвестно» (1.3.9).
+		// outright and paint «Состояние неизвестно» (1.3.9). NoProcess
+		// (233): the client caught an instance in the gap between
+		// the server writing its answer and closing the handle —
+		// same retry class, proven live by the 1.3.11 probe (1 of 10
+		// calls failed with exactly this before the retry was added).
 		busy := err == windows.ERROR_PIPE_BUSY
 		missing := err == windows.ERROR_FILE_NOT_FOUND
-		if (!busy && !missing) || time.Now().After(deadline) {
+		gap := err == windows.Errno(233) // ERROR_NO_PROCESS_ON_OTHER_END_PIPE (not in this x/sys)
+		if (!busy && !missing && !gap) || time.Now().After(deadline) {
 			return Response{}, err
 		}
 		if busy {
