@@ -32,6 +32,13 @@ type StatusInfo struct {
 	ForeignOff bool            `json:"foreign_off"`
 }
 
+// EngineRunning reports whether the supervised mihomo process is
+// up — the very fact Status().Running carries, without building the
+// whole panel payload (foreign-VPN detection, the service list, the
+// log tail). The tray control channel reads it on a deadline: its
+// status must never pay for a detection scan (1.3.14).
+func EngineRunning() bool { return osx.ProcStatus(procName).Running }
+
 func Status() StatusInfo {
 	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
 	c := Load()

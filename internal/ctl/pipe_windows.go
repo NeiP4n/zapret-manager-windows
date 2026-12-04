@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -121,11 +122,16 @@ func writeAll(h windows.Handle, b []byte) error {
 
 // serveOne handles ONE connection on h. It does NOT disconnect or
 // close h — serveConn owns the handle's whole lifecycle, so a
-// watchdog can force the handle shut exactly once.
-func serveOne(h windows.Handle) {
+// watchdog can force the handle shut exactly once. onConnect fires
+// the moment a client is attached: Serve uses it to raise the next
+// listening instance at once, and serveConn starts the watchdog
+// there — an instance still waiting for its first client is
+// healthy, not hung, and must never be reaped (1.3.14).
+func serveOne(h windows.Handle, onConnect func()) {
 	if err := windows.ConnectNamedPipe(h, nil); err != nil && err != windows.Errno(535) {
 		return // ERROR_PIPE_CONNECTED (535): the client was already there
 	}
+	onConnect()
 	line, err := readLine(h)
 	if err != nil && line == "" {
 		return
@@ -152,36 +158,57 @@ func serveOne(h windows.Handle) {
 	_ = windows.FlushFileBuffers(h)
 }
 
-// serveConnDeadline bounds one connection's whole service. A
-// client that connects and then never sends (or never reads) used
-// to mute the channel for the host's entire life: Serve is a
-// single loop with one connection at a time (1.3.11).
+// serveConnDeadline bounds one connection's service FROM THE
+// MOMENT A CLIENT CONNECTS. A client that connects and then never
+// sends (or never reads) must not hold its connection forever —
+// but an instance still waiting for its first client is the
+// channel being open, not a hang, and is never reaped (1.3.14:
+// before, the watchdog also timed the idle wait, and one slow
+// connection muted the channel for its whole 45 s because Serve
+// was a single serial loop).
 const serveConnDeadline = 45 * time.Second
 
 // serveConn runs serveOne under the watchdog and then releases
-// the handle. On timeout it disconnects and closes the handle —
-// that fails serveOne's blocked pipe call and frees the loop; a
-// short grace lets the goroutine actually exit before the next
-// instance is created.
-func serveConn(h windows.Handle) {
+// the handle. It closes busy the moment a client attaches (or the
+// instance dies trying) — Serve waits on it before raising the
+// next instance, so a listening instance exists at all times and
+// connections are served CONCURRENTLY: one hung connection burns
+// only its own watchdog now, never the channel (1.3.14). On
+// timeout it disconnects and closes the handle — that fails
+// serveOne's blocked pipe call; a short grace lets the goroutine
+// actually exit.
+func serveConn(h windows.Handle, busy chan struct{}) {
+	var once sync.Once
+	mark := func() { once.Do(func() { close(busy) }) }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveOne(h)
+		serveOne(h, mark)
 	}()
+	served := false
 	select {
 	case <-done:
-	case <-time.After(serveConnDeadline):
-		app.Logf("ctl: соединение канала управления превысило %v — принудительно закрываю", serveConnDeadline)
+		served = true // finished, or died before any client
+	case <-busy:
+		// A client is attached: bound the whole exchange from here.
+		select {
+		case <-done:
+			served = true
+		case <-time.After(serveConnDeadline):
+			app.Logf("ctl: соединение канала управления превысило %v — принудительно закрываю", serveConnDeadline)
+		}
 	}
+	mark() // a pre-connect death must not stall Serve's loop
 	windows.DisconnectNamedPipe(h)
 	windows.CloseHandle(h)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		// serveOne is stuck in Handle itself, not in pipe I/O.
-		// Serve the next connection anyway — a permanently dead
-		// channel is worse than a late, duplicate status answer.
+	if !served {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			// serveOne is stuck in Handle itself, not in pipe I/O.
+			// The channel is already serving other connections —
+			// a late answer into a closed handle just errors out.
+		}
 	}
 }
 
@@ -207,7 +234,9 @@ func Serve() {
 		}
 		failed = false
 		first = false
-		serveConn(h)
+		busy := make(chan struct{})
+		go serveConn(h, busy)
+		<-busy // next instance as soon as this one has a client (or died)
 	}
 }
 

@@ -47,10 +47,62 @@ func TestPipeSlowReaderGetsFullResponse(t *testing.T) {
 	}
 }
 
-// slowCall connects like Call does, writes the request, then reads
-// the response one byte per ReadFile with a 2 ms pause between
-// bytes — the drain pattern that lost the disconnect race.
-func slowCall(t *testing.T, req string) string {
+// TestPipeHungClientDoesNotBlockNext is the 1.3.14 regression
+// test for the serial accept loop: a client that connects and then
+// never sends used to occupy the ONLY pipe instance, so every
+// later call — the companion's status polls included — failed or
+// waited out the 45 s watchdog, and the tray painted «канал
+// управления недоступен» over a healthy host. With concurrent
+// serving, the next call is answered at once.
+func TestPipeHungClientDoesNotBlockNext(t *testing.T) {
+	old := pipeName
+	pipeName = fmt.Sprintf(`\\.\pipe\ZapretManagerCtlTest-hung-%d`, os.Getpid())
+	defer func() { pipeName = old }()
+	go Serve()
+
+	hung := connectTestPipe(t) // connects and then sends nothing
+	defer windows.CloseHandle(hung)
+
+	start := time.Now()
+	resp, err := Call(Request{Cmd: CmdStatus})
+	if err != nil {
+		t.Fatalf("Call behind a hung client failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Call behind a hung client took %v — the channel is still serial", elapsed)
+	}
+	if !resp.OK || resp.Status == nil {
+		t.Fatalf("response not OK: %+v", resp)
+	}
+}
+
+// TestPipeBurstCalls: a burst of quick sequential calls — the
+// companion's poll/retry pattern — must all be answered, starting
+// with the very first one right after Serve starts.
+func TestPipeBurstCalls(t *testing.T) {
+	old := pipeName
+	pipeName = fmt.Sprintf(`\\.\pipe\ZapretManagerCtlTest-burst-%d`, os.Getpid())
+	defer func() { pipeName = old }()
+	go Serve()
+
+	start := time.Now()
+	for i := 0; i < 10; i++ {
+		resp, err := Call(Request{Cmd: CmdStatus})
+		if err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
+		if !resp.OK || resp.Status == nil {
+			t.Fatalf("call %d: response not OK: %+v", i, resp)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("10 calls took %v", elapsed)
+	}
+}
+
+// connectTestPipe dials the test pipe the way Call does (busy
+// instances are waited out) and returns the raw handle.
+func connectTestPipe(t *testing.T) windows.Handle {
 	t.Helper()
 	name, err := windows.UTF16PtrFromString(pipeName)
 	if err != nil {
@@ -62,7 +114,7 @@ func slowCall(t *testing.T, req string) string {
 		h, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
 			0, nil, windows.OPEN_EXISTING, 0, 0)
 		if err == nil {
-			break
+			return h
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("connect: %v", err)
@@ -73,6 +125,14 @@ func slowCall(t *testing.T, req string) string {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+}
+
+// slowCall connects like Call does, writes the request, then reads
+// the response one byte per ReadFile with a 2 ms pause between
+// bytes — the drain pattern that lost the disconnect race.
+func slowCall(t *testing.T, req string) string {
+	t.Helper()
+	h := connectTestPipe(t)
 	defer windows.CloseHandle(h)
 	if err := writeAll(h, []byte(req)); err != nil {
 		t.Fatalf("write: %v", err)

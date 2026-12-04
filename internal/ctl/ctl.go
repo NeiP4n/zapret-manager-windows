@@ -65,6 +65,12 @@ type Status struct {
 	// be read — the menu disables the item instead of guessing.
 	Autostart      bool `json:"autostart"`
 	AutostartKnown bool `json:"autostart_known"`
+	// Light marks a status assembled from cheap facts only, because
+	// the full status did not fit its deadline (1.3.14): the engine
+	// facts are live, but Autostart was not read (AutostartKnown is
+	// false) and the menu offers no actions — a companion that does
+	// not know this field simply shows the facts, which stay true.
+	Light bool `json:"light,omitempty"`
 }
 
 // PickZapretTarget decides which engine the tray's single «Zapret»
@@ -93,6 +99,20 @@ func PickZapretTarget(z1On, z2On, z1Run, z2Run, z2Installed bool) string {
 // the target engine's flag is on AND its process is actually running —
 // the checkbox never claims more than the machine does.
 func HostStatus() Status {
+	st := statusFacts()
+	st.Autostart, st.AutostartKnown = AutostartState()
+	return st
+}
+
+// statusFacts assembles every status field that is cheap to read:
+// the settings copy, the in-memory process table, one config load.
+// Until 1.3.14 HostStatus took VPNOn from routing.Status() — the
+// whole panel payload, which opens with a foreign-VPN detection
+// scan whenever its snapshot is stale (at host start: always), so
+// the tray's first status exchanges drowned in startup work and
+// the serial pipe muted the channel behind them. routing's
+// EngineRunning carries the same fact from the process table.
+func statusFacts() Status {
 	s := app.S()
 	target := PickZapretTarget(s.ZapretEnabled, s.Zapret2Enabled,
 		osx.ProcRunning(zapret.ProcName), osx.ProcRunning(zapret.Proc2Name),
@@ -108,9 +128,19 @@ func HostStatus() Status {
 		st.ZapretName = "Zapret"
 		st.ZapretOn = s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)
 	}
-	st.VPNOn = routing.Load().VPN.Enabled && routing.Status().Running
+	st.VPNOn = routing.Load().VPN.Enabled && routing.EngineRunning()
 	st.Label = st.ZapretName + onOff(st.ZapretOn) + " · VPN" + onOff(st.VPNOn)
-	st.Autostart, st.AutostartKnown = AutostartState()
+	return st
+}
+
+// LightStatus is the deadline fallback for CmdStatus (1.3.14): the
+// cheap facts, honestly marked — the engine states are live, the
+// autostart fact was NOT read (AutostartKnown=false disables that
+// menu item instead of guessing), and MenuModel offers no actions
+// on a status that had to be assembled in a hurry.
+func LightStatus() Status {
+	st := statusFacts()
+	st.Light = true
 	return st
 }
 
@@ -219,14 +249,58 @@ func Execute(cmd string) (Status, error) {
 	}
 }
 
+// executeFn is Execute behind a variable so tests can substitute a
+// wedged executor (the routing package stubs its process lister the
+// same way).
+var executeFn = Execute
+
+// Handle deadlines (1.3.14). A status exchange must be fast: the
+// companion's Call gives the whole exchange 30 s and the pipe's
+// watchdog reaps a connection at 45 s, so a status that wedges in
+// some subsystem (the boot-minute case: detection scans and the SCM
+// competing with the engine restarts) used to outlive the client,
+// answer into a dead handle and — behind the serial accept loop —
+// mute the channel for everyone. Now the status has 5 s to be full;
+// past that, Handle answers the light status (cheap live facts,
+// honestly marked) and the wedged goroutine finishes into a
+// buffered channel nobody reads. Actions legitimately take longer
+// (an engine toggle restarts processes), so they get 25 s — still
+// inside the client's 30 s, so the tray hears an honest «слишком
+// долго» instead of a silent timeout while the command runs on.
+var (
+	statusDeadline = 5 * time.Second
+	actionDeadline = 25 * time.Second
+)
+
 // Handle is the pipe server's dispatch: request in, response out.
 func Handle(req Request) Response {
-	st, err := Execute(req.Cmd)
-	resp := Response{OK: err == nil, Status: &st}
-	if err != nil {
-		resp.Error = err.Error()
+	deadline := actionDeadline
+	if req.Cmd == CmdStatus {
+		deadline = statusDeadline
 	}
-	return resp
+	type result struct {
+		st  Status
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		st, err := executeFn(req.Cmd)
+		ch <- result{st, err}
+	}()
+	select {
+	case r := <-ch:
+		resp := Response{OK: r.err == nil, Status: &r.st}
+		if r.err != nil {
+			resp.Error = r.err.Error()
+		}
+		return resp
+	case <-time.After(deadline):
+		if req.Cmd == CmdStatus {
+			st := LightStatus()
+			return Response{OK: true, Status: &st}
+		}
+		return Response{OK: false, Error: "команда выполняется слишком долго — проверьте результат в панели"}
+	}
 }
 
 // ---------------- companion life rules (НМ1/Р-12) ----------------
@@ -315,6 +389,20 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "zapret", Label: "Zapret", Enabled: false},
 			{ID: "vpn", Label: "VPN", Enabled: false},
 			{ID: "autostart", Label: "Автозапуск", Enabled: false},
+			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+		}
+	}
+	if st.Light {
+		// The facts are live but the full status missed its
+		// deadline (1.3.14): show them, offer no actions — a
+		// channel that just proved slow does not get to flip
+		// engines on a guess. Only the panel opens.
+		return []MenuItem{
+			{ID: "status", Label: st.Label, Enabled: false},
+			{ID: "open", Label: "Открыть панель", Enabled: true},
+			{ID: "zapret", Label: st.ZapretName + onOff(st.ZapretOn), Checked: st.ZapretOn, Enabled: false},
+			{ID: "vpn", Label: "VPN" + onOff(st.VPNOn), Checked: st.VPNOn, Enabled: false},
+			{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: false},
 			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
 		}
 	}

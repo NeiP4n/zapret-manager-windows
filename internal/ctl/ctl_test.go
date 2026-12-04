@@ -81,6 +81,117 @@ func TestHostRunAutostart(t *testing.T) {
 	}
 }
 
+// stubExecutor replaces executeFn and both Handle deadlines for
+// the duration of a test.
+func stubExecutor(t *testing.T, fn func(string) (Status, error)) {
+	t.Helper()
+	oldFn, oldStatus, oldAction := executeFn, statusDeadline, actionDeadline
+	executeFn = fn
+	statusDeadline = 50 * time.Millisecond
+	actionDeadline = 50 * time.Millisecond
+	t.Cleanup(func() {
+		executeFn, statusDeadline, actionDeadline = oldFn, oldStatus, oldAction
+	})
+}
+
+// TestHandleStatusDeadlineLight is the 1.3.14 regression test for
+// the boot-minute hang: the full status wedges in some subsystem
+// (detection scan, the SCM), the exchange must still answer —
+// quickly, with the honestly-marked light status — instead of
+// outliving the client's own timeout and muting the channel.
+func TestHandleStatusDeadlineLight(t *testing.T) {
+	stubExecutor(t, func(string) (Status, error) {
+		time.Sleep(2 * time.Second)
+		return HostStatus(), nil
+	})
+	start := time.Now()
+	resp := Handle(Request{Cmd: CmdStatus})
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Handle(status) took %v — the deadline did not fire", elapsed)
+	}
+	if !resp.OK || resp.Status == nil {
+		t.Fatalf("response not OK: %+v", resp)
+	}
+	if !resp.Status.Light {
+		t.Errorf("status must be marked Light: %+v", resp.Status)
+	}
+	if resp.Status.AutostartKnown {
+		t.Errorf("a light status must not claim the autostart fact: %+v", resp.Status)
+	}
+}
+
+// TestHandleActionDeadline: a wedged action answers an honest
+// «слишком долго» inside the client's timeout instead of hanging
+// the exchange until the client gives up on its own.
+func TestHandleActionDeadline(t *testing.T) {
+	stubExecutor(t, func(string) (Status, error) {
+		time.Sleep(2 * time.Second)
+		return Status{}, nil
+	})
+	start := time.Now()
+	resp := Handle(Request{Cmd: CmdZapretOn})
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Handle(zapret_on) took %v — the deadline did not fire", elapsed)
+	}
+	if resp.OK || resp.Error == "" {
+		t.Fatalf("a wedged action must answer an error: %+v", resp)
+	}
+}
+
+// TestHandleFastPath: a fast executor's answer passes through
+// untouched — no Light mark, no error.
+func TestHandleFastPath(t *testing.T) {
+	want := Status{Host: "service", ZapretName: "Zapret2", ZapretOn: true, Label: "Zapret2: включён · VPN: выключен"}
+	stubExecutor(t, func(string) (Status, error) { return want, nil })
+	resp := Handle(Request{Cmd: CmdStatus})
+	if !resp.OK || resp.Status == nil {
+		t.Fatalf("response not OK: %+v", resp)
+	}
+	if *resp.Status != want {
+		t.Errorf("got %+v, want %+v", *resp.Status, want)
+	}
+}
+
+func TestLightStatusFacts(t *testing.T) {
+	st := LightStatus()
+	if !st.Light {
+		t.Errorf("Light must be set: %+v", st)
+	}
+	if st.AutostartKnown {
+		t.Errorf("a light status never reads the autostart fact: %+v", st)
+	}
+	if st.Host != "console" || st.ZapretName == "" || st.Label == "" {
+		t.Errorf("the cheap facts must be filled: %+v", st)
+	}
+}
+
+func TestMenuModelLight(t *testing.T) {
+	st := Status{Light: true, ZapretName: "Zapret", ZapretOn: true, VPNOn: false,
+		Label: "Zapret: включён · VPN: выключен"}
+	items := MenuModel(st, true, "")
+	if len(items) != 6 {
+		t.Fatalf("items = %d, want 6", len(items))
+	}
+	if items[0].Label != st.Label {
+		t.Errorf("status item = %q, want the facts label %q", items[0].Label, st.Label)
+	}
+	for _, it := range items {
+		if it.ID == "open" {
+			if !it.Enabled {
+				t.Errorf("open must stay enabled: %+v", it)
+			}
+			continue
+		}
+		if it.Enabled {
+			t.Errorf("light status: item %s must be disabled", it.ID)
+		}
+	}
+	// The checks still show the live facts, read-only.
+	if !items[2].Checked {
+		t.Errorf("zapret check must mirror the fact: %+v", items[2])
+	}
+}
+
 func TestMenuModel(t *testing.T) {
 	st := Status{ZapretName: "Zapret2", ZapretOn: true, VPNOn: false, Label: "Zapret2: включён · VPN: выключен",
 		Autostart: true, AutostartKnown: true}
