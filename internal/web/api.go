@@ -897,6 +897,21 @@ func register() {
 	reg("vpn_auto", func(ctx context.Context, a Args) (any, error) {
 		return nil, routing.VPNSetAuto(a.S("value"))
 	})
+	// Traffic mode (1.3.9): one three-way switch for the default
+	// route. The routing half persists the mode and restarts mihomo;
+	// the Zapret half lives here because web owns both packages.
+	reg("vpn_traffic_mode", func(ctx context.Context, a Args) (any, error) {
+		return job("routing", "Режим трафика", func(j *app.Job) error {
+			mode := a.S("mode")
+			if err := routing.CheckTrafficMode(mode); err != nil {
+				return err
+			}
+			if err := zapretForTrafficMode(mode); err != nil {
+				return err
+			}
+			return routing.SetTrafficMode(mode)
+		})
+	})
 	// App picker (1.3.6, part A): running + installed programs for the
 	// bucket editor; the pick itself writes through vpn_buckets.
 	reg("vpn_apps", func(ctx context.Context, a Args) (any, error) { return routing.AppsList(), nil })
@@ -904,6 +919,37 @@ func register() {
 	reg("vpn_foreign_off", func(ctx context.Context, a Args) (any, error) {
 		return nil, routing.SetForeignOff(a.B("off"))
 	})
+}
+
+// zapretForTrafficMode applies the Zapret half of a traffic-mode
+// switch (1.3.9). The three modes are exclusive by design — exactly
+// one path carries the default traffic: «Только Zapret» turns the
+// target engine on (the same ladder the tray uses: Zapret2 when it
+// is installed, else Zapret; an engine already flagged on is left
+// alone), the other two modes turn Zapret off.
+func zapretForTrafficMode(mode string) error {
+	s := app.S()
+	if mode == routing.TrafficModeZapret {
+		switch {
+		case s.ZapretEnabled || s.Zapret2Enabled:
+			return nil
+		case zapret.Installed2():
+			return zapret.SetEnabled2(true)
+		default:
+			return zapret.SetEnabled(true)
+		}
+	}
+	if s.ZapretEnabled {
+		if err := zapret.SetEnabled(false); err != nil {
+			return err
+		}
+	}
+	if s.Zapret2Enabled {
+		if err := zapret.SetEnabled2(false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func argsPreview() string {

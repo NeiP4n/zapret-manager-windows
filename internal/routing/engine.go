@@ -519,8 +519,10 @@ func Generate(c Config) (M, error) {
 	// and the three plain-words buckets become rules right here — after
 	// the global exclusions, before sections and Steer (first match wins,
 	// priority «Через VPN» > «Через Zapret» > «Напрямую»).
+	vpnGroupLive := false
 	if c.VPN.Enabled {
 		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
+		vpnGroupLive = len(grps) > 0
 		proxies = append(proxies, pxs...)
 		groups = append(groups, grps...)
 		targets := []struct {
@@ -688,7 +690,17 @@ func Generate(c Config) (M, error) {
 		svcRules(c.Steer.Services, "WARP")
 		custom(c.Steer.Domains, "", "WARP")
 	}
-	rules = append(rules, "MATCH,DIRECT")
+	// The traffic mode (1.3.9) is the fallthrough: everything the
+	// exclusions, buckets, sections and Steer did not claim. "vpn"
+	// points MATCH at the VPN group — but only while that group
+	// really exists; with no servers the honest fallthrough is
+	// DIRECT, never a dangling group name (mihomo -t would fail)
+	// and never a blackhole.
+	matchTarget := "DIRECT"
+	if c.TrafficMode == TrafficModeVPN && vpnGroupLive {
+		matchTarget = vpnGroup
+	}
+	rules = append(rules, "MATCH,"+matchTarget)
 	if len(proxies) > 0 {
 		m["proxies"] = proxies
 	}

@@ -29,7 +29,11 @@ func ShutdownAction(service, console bool) string {
 }
 
 // ShutdownAll stops engines AND the host itself, in the background.
-func ShutdownAll() {
+// It returns the action taken ("service" | "console" | "none") so a
+// caller can stay honest when this host kind cannot stop itself —
+// a foreground `run` host has no mechanism, and reporting success
+// for it is a lie (bughunt 1.3.9/5).
+func ShutdownAll() string {
 	action := ShutdownAction(app.ServiceMode, app.ConsoleMode)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -40,4 +44,5 @@ func ShutdownAll() {
 			app.RequestExit()
 		}
 	}()
+	return action
 }

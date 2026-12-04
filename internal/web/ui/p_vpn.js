@@ -126,7 +126,7 @@ function vpnNodesHTML(st, sel) {
 function vpnBucketsHTML(st) {
   let h = '';
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
-  h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Всё, что не попало ни в один список, идёт <b>напрямую</b>. При сохранении движок перезапустится на несколько секунд.</p>
+  h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
     <div class="zm-cards c3" style="display:grid;gap:10px">
       <div>${field('Через VPN', `<textarea class="mono" id="bkV" style="min-height:110px" placeholder="youtube.com&#10;openai.com">${esc(st.buckets.vpn)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'vpn' })}</div></div>
       <div>${field('Напрямую', `<textarea class="mono" id="bkD" style="min-height:110px" placeholder="sberbank.ru&#10;gosuslugi.ru">${esc(st.buckets.direct)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'direct' })}</div></div>
@@ -186,6 +186,28 @@ function vpnTechHTML(st) {
     <p class="hint">Серверы подписок встроены в общий конфиг mihomo группами «VPN» и «VPN · авто». Сырой конфиг и журнал движка — на странице Mixomo и в «Серверы и группы» ниже.</p></div></details>`;
 }
 
+// Traffic mode (1.3.9): one three-way switch for everything the
+// bucket lists below do not claim. The tiles say in plain words what
+// each mode does to Zapret, because the switch moves it too.
+function vpnModeHTML(st) {
+  const modes = [
+    ['vpn', 'Только VPN', 'Всё, что не в списках ниже, идёт через выбранный сервер VPN. Zapret при этом выключается.'],
+    ['direct', 'Напрямую', 'Обычный интернет без обработки: ни VPN, ни Zapret.'],
+    ['zapret', 'Только Zapret', 'Без туннеля: всё идёт напрямую, а заблокированные сайты открывает Zapret.'],
+  ];
+  const cur = st.traffic_mode || '';
+  let h = '<div class="vpn-tiles">';
+  for (const [id, name, desc] of modes) {
+    h += `<button class="vpn-tile ${cur === id ? 'on' : ''}" data-act="vpnMode" data-mode="${id}"><span class="vt-name">${name}</span><span class="vt-meta">${desc}</span></button>`;
+  }
+  h += '</div>';
+  if (!cur) h += '<p class="hint">Режим ещё не выбран: сейчас всё, что не в списках ниже, идёт напрямую, а Zapret — как включён на его странице.</p>';
+  else if (cur === 'vpn' && !st.enabled) h += notice('warn', 'Режим «Только VPN» выбран, но VPN сейчас выключен — трафик идёт напрямую.');
+  else if (cur === 'vpn' && !(st.nodes || []).some(n => !n.bad)) h += notice('warn', 'Режим «Только VPN» выбран, но рабочих серверов нет — трафик идёт напрямую, пока не обновите подписку.');
+  else if (cur === 'zapret' && !st.zapret_on) h += notice('warn', 'Режим «Только Zapret» выбран, но Zapret сейчас не работает — проверьте страницу Zapret.');
+  return h;
+}
+
 ZM.page('vpn', {
   title: 'VPN',
   noAutoRefresh: true,
@@ -202,6 +224,7 @@ ZM.page('vpn', {
     h += card('Мои подписки', `<div id="vpnSubs">${vpnSubsHTML(st)}</div>`);
     h += card('Серверы', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`,
       btn('vpnPing', 'Проверить задержку', 'sm'));
+    h += card('Режим трафика', `<div id="vpnMode">${vpnModeHTML(st)}</div>`);
     h += card('Куда что идёт', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`);
     h += explainCard();
     h += card('Технические детали', vpnTechHTML(st));
@@ -214,6 +237,7 @@ ZM.page('vpn', {
     if (!st) return;
     const set = (id, html) => { const e = document.getElementById(id); if (e) e.innerHTML = html; };
     set('vpnTop', vpnTopHTML(st));
+    set('vpnMode', vpnModeHTML(st));
     set('vpnSubs', vpnSubsHTML(st));
     set('vpnNodes', vpnNodesHTML(st, this.selCountry));
     const bw = document.getElementById('vpnBuckets');
@@ -221,6 +245,7 @@ ZM.page('vpn', {
   },
   act: Object.assign({}, rtActs, {
     vpnOnOff(b) { ZM.call('vpn_enable', { on: b.checked }, { title: 'VPN', mode: 'quiet', busy: b }); },
+    vpnMode(b) { ZM.call('vpn_traffic_mode', { mode: b.dataset.mode }, { title: 'Режим трафика', mode: 'auto' }); },
     vpnAdd() {
       const v = val('vpnNew');
       if (!v.trim()) { ZM.toast('Вставьте ссылку или текст подписки', 'err'); return; }

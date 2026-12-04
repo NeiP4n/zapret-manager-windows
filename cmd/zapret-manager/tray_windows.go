@@ -250,9 +250,32 @@ func appendItem(menu uintptr, id uint, flags uintptr, label string) {
 	procAppendMenu.Call(menu, flags, uintptr(id), uintptr(unsafe.Pointer(p)))
 }
 
+// trayDownNote is what the companion can honestly say when the pipe
+// gives no status (1.3.9): the panel answering means the program is
+// alive and only the control channel is down; the service's own
+// state separates «starting» from «not running». A bare «неизвестно»
+// over a live (or a dead) program is not a status.
+func trayDownNote() string {
+	if panelUp() {
+		return "Программа работает, но канал управления недоступен"
+	}
+	switch ctl.SvcAliveClass(osx.ServiceState(app.ServiceName)) {
+	case 1:
+		return "Программа работает, но канал управления недоступен"
+	case 2:
+		return "Программа запускается…"
+	default:
+		return "Программа не запущена"
+	}
+}
+
 func trayShowMenu() {
 	st, reachable := tray.backend.Status()
-	items := ctl.MenuModel(st, reachable)
+	note := ""
+	if !reachable {
+		note = trayDownNote()
+	}
+	items := ctl.MenuModel(st, reachable, note)
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
 		return

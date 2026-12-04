@@ -458,6 +458,10 @@ func ExplainRouteProg(target, program string) Explain {
 	prog := bucketBase(program)
 	r := Explain{Target: t, Program: prog}
 	if c.mode() == "off" {
+		if c.TrafficMode == TrafficModeZapret {
+			r.Route, r.Reason = "Zapret", "выбран режим трафика «Только Zapret» — трафик идёт напрямую, а заблокированное открывает Zapret"
+			return r
+		}
 		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
 		return r
 	}
@@ -486,10 +490,12 @@ func ExplainRouteProg(target, program string) Explain {
 			}
 		}
 	}
+	vpnGroupLive := false
 	if c.VPN.Enabled {
 		// same priority as Generate: VPN bucket, then Zapret, then Direct;
 		// the VPN bucket exists only when its group does (len(grps) > 0)
 		_, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
+		vpnGroupLive = len(grps) > 0
 		if matchBucket(c.VPN.Buckets.VPN, t, ip, prog) {
 			if len(grps) > 0 {
 				r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
@@ -508,7 +514,18 @@ func ExplainRouteProg(target, program string) Explain {
 		}
 	}
 	if t == "" {
-		r.Route, r.Reason = "напрямую", "программа не попала ни в один список; секции и Steer смотрят на адрес назначения — проверьте конкретный сайт"
+		switch {
+		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+			r.Route, r.Reason = "VPN", "программа не попала ни в один список; режим трафика «Только VPN» — остальной трафик идёт через VPN"
+		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
+			r.Route, r.Reason = "напрямую", "программа не попала ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+		case c.TrafficMode == TrafficModeZapret:
+			r.Route, r.Reason = "Zapret", "программа не попала ни в один список; режим трафика «Только Zapret»"
+		case c.TrafficMode == TrafficModeDirect:
+			r.Route, r.Reason = "напрямую", "программа не попала ни в один список; режим трафика «Напрямую»"
+		default:
+			r.Route, r.Reason = "напрямую", "программа не попала ни в один список; секции и Steer смотрят на адрес назначения — проверьте конкретный сайт"
+		}
 		return r
 	}
 	check := func(services []string, domains, subnets string) string {
@@ -544,7 +561,18 @@ func ExplainRouteProg(target, program string) Explain {
 			return r
 		}
 	}
-	r.Route, r.Reason = "напрямую", "не попадает ни в один список"
+	switch {
+	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+		r.Route, r.Reason = "VPN", "не попадает ни в один список; режим трафика «Только VPN» — всё остальное идёт через VPN"
+	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
+		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+	case c.TrafficMode == TrafficModeZapret:
+		r.Route, r.Reason = "Zapret", "не попадает ни в один список; режим трафика «Только Zapret» — напрямую, а Zapret обрабатывает трафик сам"
+	case c.TrafficMode == TrafficModeDirect:
+		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим трафика «Напрямую»"
+	default:
+		r.Route, r.Reason = "напрямую", "не попадает ни в один список"
+	}
 	return r
 }
 

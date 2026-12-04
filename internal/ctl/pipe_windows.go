@@ -3,6 +3,7 @@ package ctl
 import (
 	"encoding/json"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -28,7 +29,18 @@ var (
 )
 
 func pipeSecurityAttributes() (*windows.SecurityAttributes, uintptr, error) {
-	sdStr := "D:(A;;GA;;;SY)"
+	// SY + IU (INTERACTIVE, S-1-5-4: any user logged on at the
+	// console) + the concrete interactive user's SID when it can be
+	// resolved. The IU ACE is load-bearing (1.3.9): the host usually
+	// starts at boot, BEFORE logon, when InteractiveUserSID finds no
+	// explorer.exe and returns "". The old ACL was then SYSTEM-only —
+	// and since an unopenable first instance is never consumed, its
+	// ACL never refreshed: the companion got ACCESS_DENIED for the
+	// host's whole life and the tray showed «Состояние неизвестно»
+	// forever. The pipe executes only the six fixed commands, and an
+	// interactively logged-on user is exactly the trust class the
+	// per-SID ACE always meant to grant.
+	sdStr := "D:(A;;GA;;;SY)(A;;GA;;;IU)"
 	if sid := osx.InteractiveUserSID(); sid != "" {
 		sdStr += "(A;;GA;;;" + sid + ")"
 	}
@@ -115,15 +127,26 @@ func serveOne(h windows.Handle) {
 }
 
 // Serve accepts tray commands until the process ends. Run it in a
-// goroutine from the host entry points.
+// goroutine from the host entry points. A creation failure is NOT
+// fatal (1.3.9): during a self-update the previous host can still
+// own the pipe name for a while, and the old code logged once and
+// exited — the new host then served its whole life without a
+// control channel («Состояние неизвестно» in the tray). Retry
+// until the name frees.
 func Serve() {
 	first := true
+	failed := false
 	for {
 		h, err := createPipe(first)
 		if err != nil {
-			app.Logf("ctl: канал управления не создан (%v) — трей будет работать через панель", err)
-			return
+			if !failed {
+				app.Logf("ctl: канал управления не создан (%v) — повторяю попытки", err)
+				failed = true
+			}
+			time.Sleep(5 * time.Second)
+			continue
 		}
+		failed = false
 		first = false
 		serveOne(h)
 	}
@@ -136,17 +159,27 @@ func Call(req Request) (Response, error) {
 		return Response{}, err
 	}
 	var h windows.Handle
-	for i := 0; ; i++ {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
 		h, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
 			0, nil, windows.OPEN_EXISTING, 0, 0)
 		if err == nil {
 			break
 		}
-		if err == windows.ERROR_PIPE_BUSY && i == 0 {
-			procWaitPipe.Call(uintptr(unsafe.Pointer(name)), 5000)
-			continue
+		// Busy: the one instance is serving another call — wait for
+		// the next. Missing: the server is between instances (or
+		// still starting) — a menu opened in that gap used to fail
+		// outright and paint «Состояние неизвестно» (1.3.9).
+		busy := err == windows.ERROR_PIPE_BUSY
+		missing := err == windows.ERROR_FILE_NOT_FOUND
+		if (!busy && !missing) || time.Now().After(deadline) {
+			return Response{}, err
 		}
-		return Response{}, err
+		if busy {
+			procWaitPipe.Call(uintptr(unsafe.Pointer(name)), 1000)
+		} else {
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
 	defer windows.CloseHandle(h)
 	out, _ := json.Marshal(req)

@@ -170,6 +170,15 @@ type Config struct {
 	// a live old file.
 	ListSrc   map[string]string `json:"list_src,omitempty"`
 	BlockQUIC bool              `json:"block_quic"`
+	// TrafficMode is the default-route category (1.3.9): where traffic
+	// goes when no bucket, section or Steer claims it. "" = not chosen
+	// (legacy behaviour: MATCH,DIRECT, Zapret left as the user set it);
+	// "vpn" | "direct" | "zapret" — the three plain-words options on
+	// the VPN page. Buckets and sections outrank the mode (they are
+	// explicit lists; the mode is only the fallthrough), and Generate
+	// honours "vpn" only while the VPN group really exists — the mode
+	// degrades to DIRECT rather than blackholing traffic.
+	TrafficMode string `json:"traffic_mode"`
 	// ForeignVPNOff turns the foreign-VPN peace off (1.3.6, решение №11):
 	// absent/false in old configs = peace ON (the right zero value, Р-6).
 	ForeignVPNOff bool `json:"foreign_vpn_off"`

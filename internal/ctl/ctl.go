@@ -136,7 +136,14 @@ func Execute(cmd string) (Status, error) {
 		}
 		return HostStatus(), nil
 	case CmdShutdown:
-		web.ShutdownAll() // answers first, stops in the background (part C)
+		if web.ShutdownAll() == "none" {
+			// A foreground `run` host has no self-stop mechanism.
+			// Claiming success made the companion remove its icon
+			// and quit while the program kept running — the user
+			// saw «выключено» over a live system (bughunt 1.3.9/5).
+			return HostStatus(), fmt.Errorf("программа запущена в режиме run — из трея её не выключить, закройте её саму")
+		}
+		// answers first, stops in the background (part C)
 		return HostStatus(), nil
 	default:
 		return Status{}, fmt.Errorf("неизвестная команда канала управления")
@@ -222,11 +229,19 @@ type MenuItem struct {
 // MenuModel composes the tray's five items from a status. When the
 // channel is unreachable at a live host (reachable=false, D4) the
 // toggles disable and only «Открыть панель» works — the tray degrades
-// to a shortcut instead of lying about state it cannot read.
-func MenuModel(st Status, reachable bool) []MenuItem {
+// to a shortcut instead of lying about state it cannot read. downNote
+// is what the companion itself knows about the host (the panel
+// answering, the service's state): «неизвестно» alone as a permanent
+// status is a defect (1.3.9) — the user must see whether the program
+// is down or only the control channel is.
+func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 	if !reachable {
+		label := downNote
+		if label == "" {
+			label = "Состояние неизвестно"
+		}
 		return []MenuItem{
-			{ID: "status", Label: "Состояние неизвестно", Enabled: false},
+			{ID: "status", Label: label, Enabled: false},
 			{ID: "open", Label: "Открыть панель", Enabled: true},
 			{ID: "zapret", Label: "Zapret", Enabled: false},
 			{ID: "vpn", Label: "VPN", Enabled: false},

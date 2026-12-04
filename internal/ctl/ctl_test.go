@@ -65,7 +65,7 @@ func TestCompanionShouldExit(t *testing.T) {
 
 func TestMenuModel(t *testing.T) {
 	st := Status{ZapretName: "Zapret2", ZapretOn: true, VPNOn: false, Label: "Zapret2: включён · VPN: выключен"}
-	items := MenuModel(st, true)
+	items := MenuModel(st, true, "")
 	if len(items) != 5 {
 		t.Fatalf("items = %d, want 5", len(items))
 	}
@@ -75,9 +75,16 @@ func TestMenuModel(t *testing.T) {
 	if items[3].Label != "VPN: выключен" || items[3].Checked {
 		t.Errorf("vpn item = %+v", items[3])
 	}
-	deg := MenuModel(st, false)
+	deg := MenuModel(st, false, "")
 	if deg[1].ID != "open" || !deg[1].Enabled {
 		t.Errorf("degraded: open must stay enabled: %+v", deg[1])
+	}
+	if deg[0].Label != "Состояние неизвестно" {
+		t.Errorf("degraded without note: label = %q", deg[0].Label)
+	}
+	noted := MenuModel(st, false, "Программа не запущена")
+	if noted[0].Label != "Программа не запущена" {
+		t.Errorf("degraded with note: label = %q", noted[0].Label)
 	}
 	for _, it := range deg {
 		if it.ID != "open" && it.Enabled {

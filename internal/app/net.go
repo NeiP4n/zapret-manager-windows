@@ -186,6 +186,18 @@ func ctxOr(ctx context.Context) context.Context {
 	return ctx
 }
 
+// insideDir reports whether out stays inside dst. The check must be
+// separator-aware (bughunt 1.3.9/3): a bare prefix match lets an
+// archive entry "../mihomo2/evil.exe" pass for dst "…\tools\mihomo"
+// — the cleaned paths share the prefix while pointing at a SIBLING
+// folder. Component archives also arrive via third-party mirrors,
+// so a substituted archive must not write outside its own folder.
+func insideDir(dst, out string) bool {
+	d := filepath.Clean(dst)
+	o := filepath.Clean(out)
+	return o == d || strings.HasPrefix(o, d+string(os.PathSeparator))
+}
+
 // Unzip extracts files from a zip. keep(name) returns the destination path relative to dst
 // ("" skips the entry); nil keeps everything as-is.
 func Unzip(src, dst string, keep func(name string) string) (int, error) {
@@ -207,7 +219,7 @@ func Unzip(src, dst string, keep func(name string) string) (int, error) {
 			}
 		}
 		out := filepath.Join(dst, filepath.FromSlash(rel))
-		if !strings.HasPrefix(filepath.Clean(out), filepath.Clean(dst)) {
+		if !insideDir(dst, out) {
 			continue
 		}
 		if err := extractZipFile(f, out); err != nil {
@@ -264,7 +276,7 @@ func UnTarGz(src, dst string, strip int) error {
 		}
 		rel := filepath.Join(parts[strip:]...)
 		out := filepath.Join(dst, rel)
-		if !strings.HasPrefix(filepath.Clean(out), filepath.Clean(dst)) {
+		if !insideDir(dst, out) {
 			continue
 		}
 		switch h.Typeflag {

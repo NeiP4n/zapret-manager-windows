@@ -350,3 +350,177 @@ func TestVPNAutoUpdate(t *testing.T) {
 		t.Fatal("LastAuto not stamped")
 	}
 }
+
+// Bughunt 1.3.9/1: a subscription the user deletes in the panel WHILE
+// the auto-update is downloading it must stay deleted. The old code
+// saved the snapshot taken before the downloads and resurrected it.
+func TestVPNAutoRunKeepsPanelEdits(t *testing.T) {
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("нужен ZM_BASE")
+	}
+	body := "vless://11111111-2222-3333-4444-555555555555@nl.example.com:443?security=tls#NL-KEEP"
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, body)
+	}))
+	defer good.Close()
+	// The second subscription's download deletes it from the stored
+	// config mid-run — exactly what the user's panel click does.
+	deleting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		c := Load()
+		kept := c.VPN.Subs[:0]
+		for _, s := range c.VPN.Subs {
+			if s.ID != "v2" {
+				kept = append(kept, s)
+			}
+		}
+		c.VPN.Subs = kept
+		_ = save(c)
+		mu.Unlock()
+		fmt.Fprint(w, body)
+	}))
+	defer deleting.Close()
+	mu.Lock()
+	c := Load()
+	c.VPN = VPNConfig{Enabled: true, AutoUpdate: "6h", Subs: []VPNSub{
+		{ID: "v1", Name: "Первая", URL: good.URL, Enabled: true},
+		{ID: "v2", Name: "Удаляемая", URL: deleting.URL, Enabled: true},
+	}}
+	_ = save(c)
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		_ = save(Config{})
+		mu.Unlock()
+	}()
+	vpnAutoRun(context.Background(), time.Now())
+	got := Load()
+	if subByID(got, "v2") != nil {
+		t.Fatal("deleted subscription resurrected by the auto-update")
+	}
+	if s1 := subByID(got, "v1"); s1 == nil || s1.Nodes != 1 {
+		t.Fatalf("surviving subscription not updated: %+v", s1)
+	}
+}
+
+// Bughunt 1.3.9/2: when EVERY download fails, the next attempt is in
+// ~15 minutes, not after the full 6/12/24 h interval.
+func TestVPNAutoRunLastAutoOnTotalFailure(t *testing.T) {
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("нужен ZM_BASE")
+	}
+	drop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		if conn, _, err := hj.Hijack(); err == nil {
+			conn.Close()
+		}
+	}))
+	defer drop.Close()
+	mu.Lock()
+	c := Load()
+	c.VPN = VPNConfig{Enabled: true, AutoUpdate: "6h", Subs: []VPNSub{
+		{ID: "v1", Name: "Мёртвая", URL: drop.URL, Enabled: true},
+	}}
+	_ = save(c)
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		_ = save(Config{})
+		mu.Unlock()
+	}()
+	now := time.Now()
+	vpnAutoRun(context.Background(), now)
+	got := Load()
+	want := now.Add(15*time.Minute - 6*time.Hour).Unix()
+	if diff := got.VPN.LastAuto - want; diff < -120 || diff > 120 {
+		t.Fatalf("LastAuto = %d, want ≈%d (retry in 15 min, not in 6 h)", got.VPN.LastAuto, want)
+	}
+}
+
+// Traffic mode (1.3.9): "vpn" turns the fallthrough into MATCH,VPN —
+// but only while the VPN group really exists; without servers the
+// mode degrades to DIRECT instead of dangling.
+func TestGenerateTrafficMode(t *testing.T) {
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("нужен ZM_BASE: тест пишет кэши подписок")
+	}
+	c := vpnCfg(VPNSub{ID: "v139", Name: "Тест", Enabled: true})
+	c.TrafficMode = TrafficModeVPN
+	m, err := Generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, _ := m["rules"].([]string)
+	if rules[len(rules)-1] != "MATCH,DIRECT" {
+		t.Fatalf("no servers: last rule = %q, want MATCH,DIRECT", rules[len(rules)-1])
+	}
+	if err := saveCache("v139", []ParsedNode{goodNode("🇳🇱 NL")}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(vpnCachePath("v139")) }()
+	m, err = Generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, _ = m["rules"].([]string)
+	if rules[len(rules)-1] != "MATCH,VPN" {
+		t.Fatalf("with servers: last rule = %q, want MATCH,VPN", rules[len(rules)-1])
+	}
+	c.TrafficMode = TrafficModeZapret
+	m, err = Generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, _ = m["rules"].([]string)
+	if rules[len(rules)-1] != "MATCH,DIRECT" {
+		t.Fatalf("zapret mode: last rule = %q, want MATCH,DIRECT (winws works outside mihomo)", rules[len(rules)-1])
+	}
+}
+
+// Traffic mode (1.3.9): the explainer mirrors the mode, and the
+// "vpn" mode refuses to arm without a working VPN behind it.
+func TestExplainTrafficMode(t *testing.T) {
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("нужен ZM_BASE")
+	}
+	c := vpnCfg(VPNSub{ID: "v139", Name: "Тест", Enabled: true})
+	c.TrafficMode = TrafficModeVPN
+	mu.Lock()
+	_ = save(c)
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		_ = save(Config{})
+		mu.Unlock()
+	}()
+	if err := saveCache("v139", []ParsedNode{goodNode("🇳🇱 NL")}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(vpnCachePath("v139")) }()
+	if r := ExplainRoute("unknown-site.example"); r.Route != "VPN" {
+		t.Errorf("mode vpn: %q (%s), want VPN", r.Route, r.Reason)
+	}
+	c.TrafficMode = TrafficModeZapret
+	mu.Lock()
+	_ = save(c)
+	mu.Unlock()
+	if r := ExplainRoute("unknown-site.example"); r.Route != "Zapret" {
+		t.Errorf("mode zapret: %q (%s), want Zapret", r.Route, r.Reason)
+	}
+	// Zapret-only setup: routing itself is off, the mode still shows.
+	mu.Lock()
+	_ = save(Config{TrafficMode: TrafficModeZapret})
+	mu.Unlock()
+	if r := ExplainRoute("unknown-site.example"); r.Route != "Zapret" {
+		t.Errorf("mode zapret, routing off: %q (%s), want Zapret", r.Route, r.Reason)
+	}
+	if err := CheckTrafficMode(TrafficModeVPN); err == nil {
+		t.Error("CheckTrafficMode(vpn) with VPN off must fail")
+	}
+	if err := CheckTrafficMode("bogus"); err == nil {
+		t.Error("CheckTrafficMode(bogus) must fail")
+	}
+}

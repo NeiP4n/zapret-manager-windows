@@ -3,8 +3,11 @@ package routing
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -99,6 +102,137 @@ func TestFetchSubMasksToken(t *testing.T) {
 	sub.setErr(fmt.Errorf("Get %q: EOF", raw))
 	if strings.Contains(sub.LastError, "SECRETTOKEN123") {
 		t.Fatalf("token leaked into LastError: %q", sub.LastError)
+	}
+}
+
+// 1.3.9, path 2: the DoH client must land on the resolved address
+// directly — the system resolver is never consulted for the name
+// (here the name does not resolve at all), the port comes from the
+// URL, and the cascade over that client gets the subscription.
+// (End-to-end through fetchSub this needs a resolver that fails the
+// name; this VM's wildcard DNS resolves everything, so the path's
+// machinery is what is pinned here.)
+func TestFetchSubDoHClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, fetchBody)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(strings.Replace(srv.URL, "127.0.0.1", "sub.invalid", 1) + "/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err, _ := fetchCascade(context.Background(), u.String(), subDoHClient(u, []string{"127.0.0.1"}))
+	if err != nil {
+		t.Fatalf("cascade over the DoH client: %v", err)
+	}
+	if body != fetchBody {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+// fakeSOCKS5 is the smallest SOCKS5 server that satisfies
+// byetube.DialSOCKS5: no auth, CONNECT to wherever — it always lands
+// on the good test server, the way ByeDPI lands on the real provider.
+func fakeSOCKS5(t *testing.T, target string) (addr string, closeFn func()) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 258)
+				if _, err := io.ReadFull(c, buf[:3]); err != nil { // VER NMETHODS METHODS[1]
+					return
+				}
+				if _, err := c.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(c, buf[:4]); err != nil { // VER CMD RSV ATYP
+					return
+				}
+				switch buf[3] {
+				case 1:
+					_, _ = io.ReadFull(c, buf[:4])
+				case 3:
+					if _, err := io.ReadFull(c, buf[:1]); err != nil {
+						return
+					}
+					_, _ = io.ReadFull(c, buf[:int(buf[0])])
+				case 4:
+					_, _ = io.ReadFull(c, buf[:16])
+				}
+				_, _ = io.ReadFull(c, buf[:2]) // port
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+					return
+				}
+				go io.Copy(up, c)
+				io.Copy(c, up)
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), func() { ln.Close() }
+}
+
+// 1.3.9, path 3: the direct connection is cut for every identity,
+// encrypted DNS is no help either — but through the local ByeDPI the
+// subscription arrives.
+func TestFetchSubViaSOCKS(t *testing.T) {
+	var directHits int64
+	drop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&directHits, 1)
+		dropConn(w)
+	}))
+	defer drop.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, fetchBody)
+	}))
+	defer good.Close()
+	socksAddr, closeSocks := fakeSOCKS5(t, strings.TrimPrefix(good.URL, "http://"))
+	defer closeSocks()
+	oldDoH, oldSocks := subDoHLookup, subSOCKSAddr
+	subDoHLookup = func(ctx context.Context, host string) []string { return nil }
+	subSOCKSAddr = func() string { return socksAddr }
+	defer func() { subDoHLookup, subSOCKSAddr = oldDoH, oldSocks }()
+	body, _, err := fetchSub(context.Background(), drop.URL+"/sub")
+	if err != nil {
+		t.Fatalf("fetchSub via SOCKS: %v", err)
+	}
+	if body != fetchBody {
+		t.Fatalf("body = %q", body)
+	}
+	if directHits == 0 {
+		t.Fatal("the direct path was never tried — fallback order broken")
+	}
+}
+
+// 1.3.9: with every path dead the panel error stays human — what
+// happened plus what to do next.
+func TestFetchSubAllPathsDeadHumanError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dropConn(w)
+	}))
+	defer srv.Close()
+	oldDoH, oldSocks := subDoHLookup, subSOCKSAddr
+	subDoHLookup = func(ctx context.Context, host string) []string { return nil }
+	subSOCKSAddr = func() string { return "" }
+	defer func() { subDoHLookup, subSOCKSAddr = oldDoH, oldSocks }()
+	_, _, err := fetchSub(context.Background(), srv.URL+"/sub")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "не удалось скачать подписку") || !strings.Contains(err.Error(), "Проверьте интернет") {
+		t.Fatalf("error is not human/actionable: %q", err.Error())
 	}
 }
 

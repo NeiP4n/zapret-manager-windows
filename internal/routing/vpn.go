@@ -2,7 +2,9 @@ package routing
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,7 +17,10 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/byetube"
+	"github.com/zapretmanager/zmwin/internal/doh"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 // The VPN page (1.3.0): user subscriptions of any common format, parsed by
@@ -291,30 +296,79 @@ var subUserAgents = []string{
 
 // fetchFail is one failed fetchSub attempt; next=true means another
 // identity (or one retry of the same one, for transport failures) may
-// still succeed.
+// still succeed. class says HOW the attempt ended — it drives the
+// fallback paths in fetchSubSay: an answer from the provider is final
+// (another path gets the same answer), a dead connection or a failed
+// name lookup is exactly what another path can fix.
 type fetchFail struct {
-	next bool
-	err  error
+	next  bool
+	class fetchClass
+	err   error
 }
 
 func (f *fetchFail) Error() string { return f.err.Error() }
 
-// fetchSubOnce makes a single download attempt with one User-Agent.
-func fetchSubOnce(ctx context.Context, rawurl, ua string) (string, VPNSub, error) {
+type fetchClass int
+
+const (
+	fetchAnswered  fetchClass = iota // the provider answered (status, page, bad body)
+	fetchTransport                   // the connection died before/between bytes (EOF, reset, timeout)
+	fetchDNS                         // the host name did not resolve
+)
+
+// subHTTPClient builds the client for one subscription fetch path.
+// HTTP/1.1 only, on purpose: the 1.3.8 fetcher used the default client,
+// whose HTTP/2 negotiation some provider fronts drop mid-handshake —
+// the connection dies before any response byte (a bare EOF), and no
+// User-Agent in the cascade can change that, because the cut happens
+// below HTTP. No environment proxies either: the manager IS the proxy
+// layer, a stray HTTP_PROXY in the service's environment must not
+// reroute (or kill) subscription downloads.
+func subHTTPClient(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
+	tr := &http.Transport{
+		Proxy:               nil,
+		ForceAttemptHTTP2:   false,
+		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
+		TLSHandshakeTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		MaxIdleConns:          2,
+	}
+	if dial != nil {
+		tr.DialContext = dial
+	} else {
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	return &http.Client{Transport: tr}
+}
+
+// fetchSubOnce makes a single download attempt with one User-Agent
+// over one path's client.
+func fetchSubOnce(ctx context.Context, rawurl, ua string, client *http.Client) (string, VPNSub, error) {
 	var info VPNSub
 	req, err := http.NewRequestWithContext(ctx, "GET", rawurl, nil)
 	if err != nil {
 		return "", info, &fetchFail{err: err}
 	}
 	req.Header.Set("User-Agent", ua)
-	resp, err := (&http.Client{}).Do(req)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.7")
+	resp, err := client.Do(req)
 	if err != nil {
 		// *url.Error embeds the full URL — keep only the cause.
 		cause := err
 		if ue, ok := err.(*url.Error); ok {
 			cause = ue.Err
 		}
-		return "", info, &fetchFail{next: true, err: fmt.Errorf("соединение не удалось: %v", cause)}
+		class := fetchTransport
+		var dnsErr *net.DNSError
+		if errors.As(cause, &dnsErr) {
+			class = fetchDNS
+		}
+		if errors.Is(cause, io.EOF) || errors.Is(cause, io.ErrUnexpectedEOF) {
+			// The live 1.3.8 symptom, in plain words at the source.
+			return "", info, &fetchFail{next: true, class: class, err: fmt.Errorf("соединение не удалось: сервер закрыл соединение")}
+		}
+		return "", info, &fetchFail{next: true, class: class, err: fmt.Errorf("соединение не удалось: %v", cause)}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -322,7 +376,7 @@ func fetchSubOnce(ctx context.Context, rawurl, ua string) (string, VPNSub, error
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
-		return "", info, &fetchFail{next: true, err: fmt.Errorf("сервер оборвал загрузку: %v", err)}
+		return "", info, &fetchFail{next: true, class: fetchTransport, err: fmt.Errorf("сервер оборвал загрузку: %v", err)}
 	}
 	if len(b) > 8<<20 {
 		return "", info, fmt.Errorf("подписка слишком большая (больше 8 МБ)")
@@ -335,13 +389,150 @@ func fetchSubOnce(ctx context.Context, rawurl, ua string) (string, VPNSub, error
 	return strings.ReplaceAll(string(b), "\r", ""), info, nil
 }
 
-// fetchSub downloads a subscription, walking the User-Agent cascade with
-// a retry per identity on transport failures (providers answer Clash
-// YAML to a clash UA; those who don't send base64 — the parser takes
-// both) and reads the subscription-userinfo header. Every error it
-// returns is scrubbed of the URL: the token never reaches a log or
-// LastError. Only http(s); the URL is the user's own, from his panel.
+// fetchCascade walks the User-Agent cascade over one path's client
+// (providers answer Clash YAML to a clash UA; those who don't send
+// base64 — the parser takes both), with one retry per identity on
+// transport failures. The returned class is the LAST failure's class;
+// a non-cascade error (bad body, oversize) ends the walk at once.
+func fetchCascade(ctx context.Context, rawurl string, client *http.Client) (string, VPNSub, error, fetchClass) {
+	var info VPNSub
+	var last error
+	lastClass := fetchAnswered
+	for _, ua := range subUserAgents {
+		for try := 0; try < 2; try++ {
+			body, got, err := fetchSubOnce(ctx, rawurl, ua, client)
+			if err == nil {
+				return body, got, nil, fetchAnswered
+			}
+			last = err
+			ff, ok := err.(*fetchFail)
+			if !ok || !ff.next {
+				return "", info, err, fetchAnswered
+			}
+			lastClass = ff.class
+			// A server that answered (HTTP status, web page) will not
+			// change its mind for the same identity — move on. A
+			// transport failure earns one retry first.
+			if ff.class == fetchAnswered {
+				break
+			}
+			if try == 0 {
+				select {
+				case <-ctx.Done():
+					return "", info, &fetchFail{class: lastClass, err: fmt.Errorf("превышено время ожидания")}, lastClass
+				case <-time.After(600 * time.Millisecond):
+				}
+			}
+		}
+	}
+	return "", info, last, lastClass
+}
+
+// subDoHLookup resolves the subscription host through encrypted DNS
+// (the doh package's machinery), bypassing a poisoned or hijacked
+// system resolver. Best effort: nil on any failure. A package var so
+// tests can stand in for the network.
+var subDoHLookup = func(ctx context.Context, host string) []string {
+	if net.ParseIP(host) != nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ips, err := doh.Query(cctx, "https://dns.google/dns-query", host, []string{"8.8.8.8", "1.1.1.1"})
+	if err != nil {
+		return nil
+	}
+	return ips
+}
+
+// subDoHClient dials the DoH-resolved addresses directly while TLS
+// keeps the real host name (SNI + certificate check) — the system
+// resolver's answer is never consulted on this path.
+func subDoHClient(u *url.URL, ips []string) *http.Client {
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	client := subHTTPClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		d := &net.Dialer{Timeout: 10 * time.Second}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	})
+	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: u.Hostname(),
+		NextProtos: []string{"http/1.1"},
+	}
+	return client
+}
+
+// subSOCKSAddr is the local ByeDPI (ciadpi) SOCKS5 address when
+// ByeTube is up, "" when it is not. A package var for tests.
+var subSOCKSAddr = func() string {
+	st := byetube.Status()
+	if st.Running && st.Config.Port > 0 {
+		return "127.0.0.1:" + strconv.Itoa(st.Config.Port)
+	}
+	return ""
+}
+
+// subSOCKSClient fetches through the local ciadpi: its desync splits
+// the TLS ClientHello, so an ISP that cuts the subscription host by
+// SNI never sees the name in one piece.
+func subSOCKSClient(addr string) *http.Client {
+	return subHTTPClient(func(ctx context.Context, _, target string) (net.Conn, error) {
+		return byetube.DialSOCKS5(ctx, addr, target)
+	})
+}
+
+// humanFetchError renders the final fetch failure in plain words with
+// the next action — the panel shows it verbatim on the sub's card.
+func humanFetchError(rawurl string, err error, class fetchClass) error {
+	host := maskSubURL(rawurl)
+	cause := ""
+	if err != nil {
+		cause = scrubSubURL(err.Error(), rawurl)
+	}
+	switch class {
+	case fetchDNS:
+		return fmt.Errorf("не удалось скачать подписку (%s): не нашёлся адрес сервера подписки. Проверьте интернет и попробуйте обновить ещё раз", host)
+	case fetchTransport:
+		return fmt.Errorf("не удалось скачать подписку (%s): соединение с сервером обрывается (%s). Проверьте интернет и попробуйте ещё раз; если ошибка повторяется — откройте ссылку подписки в браузере: если и там не открывается, проблема у провайдера подписки", host, cause)
+	default:
+		return fmt.Errorf("не удалось скачать подписку (%s): %s", host, cause)
+	}
+}
+
+// fetchSub downloads a subscription. Only http(s); the URL is the
+// user's own, from his panel. Every error it returns is scrubbed of
+// the URL: the token never reaches a log or LastError.
+//
+// Paths, in order (1.3.9 — the 1.3.8 fetcher had only the first, and
+// the user's provider cut every one of its attempts with a bare EOF):
+//  1. direct, over the hardened HTTP/1.1 client, UA cascade;
+//  2. direct again, but to addresses resolved through encrypted DNS —
+//     a poisoned system resolver never gets a say;
+//  3. through the local ByeDPI, when ByeTube is running — its desync
+//     defeats an SNI cut on the subscription host.
+// A path is only tried when the previous one died at the connection
+// level; once the provider ANSWERS (any status, a web page), that
+// answer is final and is what the user sees.
 func fetchSub(ctx context.Context, rawurl string) (string, VPNSub, error) {
+	return fetchSubSay(ctx, rawurl, nil)
+}
+
+func fetchSubSay(ctx context.Context, rawurl string, say func(string, ...any)) (string, VPNSub, error) {
 	var info VPNSub
 	u, err := url.Parse(rawurl)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -350,36 +541,49 @@ func fetchSub(ctx context.Context, rawurl string) (string, VPNSub, error) {
 	if app.Offline {
 		return "", info, fmt.Errorf("нет сети (включён offline-режим)")
 	}
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	var last error
-	for _, ua := range subUserAgents {
-		for try := 0; try < 2; try++ {
-			body, got, err := fetchSubOnce(cctx, rawurl, ua)
-			if err == nil {
-				return body, got, nil
-			}
-			last = err
-			ff, ok := err.(*fetchFail)
-			if !ok || !ff.next {
-				return "", info, fmt.Errorf("%s: %v", maskSubURL(rawurl), scrubSubURL(err.Error(), rawurl))
-			}
-			// A server that answered (HTTP status, web page) will not
-			// change its mind for the same identity — move on. A
-			// transport failure (EOF, reset) earns one retry first.
-			if !strings.HasPrefix(ff.err.Error(), "соединение не удалось") && !strings.HasPrefix(ff.err.Error(), "сервер оборвал") {
-				break
-			}
-			if try == 0 {
-				select {
-				case <-cctx.Done():
-					return "", info, fmt.Errorf("не удалось скачать подписку (%s): превышено время ожидания", maskSubURL(rawurl))
-				case <-time.After(600 * time.Millisecond):
-				}
-			}
+	note := func(format string, a ...any) {
+		if say != nil {
+			say(format, a...)
+		} else {
+			app.Logf(format, a...)
 		}
 	}
-	return "", info, fmt.Errorf("не удалось скачать подписку (%s): %v", maskSubURL(rawurl), scrubSubURL(last.Error(), rawurl))
+	dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	body, got, err, class := fetchCascade(dctx, rawurl, subHTTPClient(nil))
+	cancel()
+	if err == nil {
+		return body, got, nil
+	}
+	if class == fetchAnswered {
+		return "", info, humanFetchError(rawurl, err, class)
+	}
+	if ips := subDoHLookup(ctx, u.Hostname()); len(ips) > 0 {
+		note("==> Обычное соединение с провайдером подписки не удалось — пробуем через зашифрованный DNS")
+		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		body, got, err2, class2 := fetchCascade(hctx, rawurl, subDoHClient(u, ips))
+		cancel()
+		if err2 == nil {
+			return body, got, nil
+		}
+		if class2 == fetchAnswered {
+			return "", info, humanFetchError(rawurl, err2, class2)
+		}
+		err, class = err2, class2
+	}
+	if addr := subSOCKSAddr(); addr != "" {
+		note("==> Пробуем скачать подписку через ByeDPI")
+		sctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		body, got, err3, class3 := fetchCascade(sctx, rawurl, subSOCKSClient(addr))
+		cancel()
+		if err3 == nil {
+			return body, got, nil
+		}
+		if class3 == fetchAnswered {
+			return "", info, humanFetchError(rawurl, err3, class3)
+		}
+		err, class = err3, class3
+	}
+	return "", info, humanFetchError(rawurl, err, class)
 }
 
 // parseSubInfo parses "upload=…; download=…; total=…; expire=…".
@@ -552,12 +756,24 @@ func VPNAdd(ctx context.Context, content string, say func(string, ...any)) (VPNS
 			}
 		}
 		say("==> Скачиваем подписку %s", sub.Name)
-		b, info, err := fetchSub(ctx, content)
+		b, info, err := fetchSubSay(ctx, content, say)
 		if err != nil {
 			return VPNSub{}, err
 		}
 		body = b
 		sub.Up, sub.Down, sub.Total, sub.Expire = info.Up, info.Down, info.Total, info.Expire
+		// The download took its time: re-load and re-check before
+		// appending, so the save below cannot roll back panel edits
+		// made meanwhile (same lost update as bughunt 1.3.9/1).
+		mu.Lock()
+		c = Load()
+		mu.Unlock()
+		for _, s := range c.VPN.Subs {
+			if s.URL == content {
+				return VPNSub{}, fmt.Errorf("такая подписка уже есть: «%s»", s.Name)
+			}
+		}
+		sub.ID = newSubID(c)
 	} else {
 		sub.Name = fmt.Sprintf("Подписка %d", len(c.VPN.Subs)+1)
 		body = content
@@ -578,7 +794,11 @@ func VPNAdd(ctx context.Context, content string, say func(string, ...any)) (VPNS
 	return *staged, applyVPN(ctx, c, say, nil)
 }
 
-// VPNUpdate refetches a URL subscription (manual «Обновить»).
+// VPNUpdate refetches a URL subscription (manual «Обновить»). The
+// download can take minutes, so the result lands on a FRESHLY loaded
+// config: saving the snapshot taken before the download silently
+// rolled back whatever the user did in the panel meanwhile — the
+// lost update the auto-update suffered from (bughunt 1.3.9/1).
 func VPNUpdate(ctx context.Context, id string, say func(string, ...any)) error {
 	mu.Lock()
 	c := Load()
@@ -591,13 +811,24 @@ func VPNUpdate(ctx context.Context, id string, say func(string, ...any)) error {
 		return fmt.Errorf("текстовая подписка не обновляется по сети — измените её текст через «Изменить»")
 	}
 	say("==> Скачиваем подписку «%s»", sub.Name)
-	body, info, err := fetchSub(ctx, sub.URL)
+	fetchedURL := sub.URL
+	body, info, err := fetchSubSay(ctx, fetchedURL, say)
+	mu.Lock()
+	c = Load()
+	mu.Unlock()
+	sub = subByID(c, id)
+	if sub == nil {
+		return fmt.Errorf("подписка удалена во время обновления")
+	}
 	if err != nil {
 		sub.setErr(err)
 		mu.Lock()
 		_ = save(c)
 		mu.Unlock()
 		return err
+	}
+	if sub.URL != fetchedURL {
+		return fmt.Errorf("ссылка подписки изменилась во время обновления — нажмите «Обновить» ещё раз")
 	}
 	sub.Up, sub.Down, sub.Total, sub.Expire = info.Up, info.Down, info.Total, info.Expire
 	undo, err := stageSub(c, sub, body)
@@ -634,7 +865,7 @@ func VPNEdit(ctx context.Context, id, name, rawurl, content string, say func(str
 				}
 			}
 			say("==> Скачиваем подписку по новой ссылке")
-			body, info, err := fetchSub(ctx, rawurl)
+			body, info, err := fetchSubSay(ctx, rawurl, say)
 			if err != nil {
 				return err
 			}
@@ -962,34 +1193,86 @@ func vpnTick(ctx context.Context, now time.Time) {
 	}()
 }
 
+// vpnAutoRun refreshes every enabled URL subscription. Downloads
+// take minutes, so results are staged onto one fresh load and saved
+// onto ANOTHER (bughunt 1.3.9/1): the old code saved the snapshot
+// taken before the downloads, silently rolling back any panel edit
+// made meanwhile — a subscription the user had just deleted came
+// back from the dead. LastAuto advances only when at least one
+// download succeeded (bughunt 1.3.9/2): a provider outage at
+// auto-update time used to postpone the next try by the full
+// 6/12/24 h interval; a total failure now retries in 15 minutes.
 func vpnAutoRun(ctx context.Context, now time.Time) {
 	mu.Lock()
-	c := Load()
+	snap := Load()
 	mu.Unlock()
+	type fetchResult struct {
+		id, url string
+		body    string
+		info    VPNSub
+		err     error
+	}
+	var results []fetchResult
+	attempted, succeeded := 0, 0
+	for _, s := range snap.VPN.Subs {
+		if !s.Enabled || s.URL == "" {
+			continue
+		}
+		attempted++
+		body, info, err := fetchSubSay(ctx, s.URL, nil)
+		if err == nil {
+			succeeded++
+		}
+		results = append(results, fetchResult{s.ID, s.URL, body, info, err})
+	}
+	// Stage onto a fresh load (no lock held: staging validates with
+	// mihomo and can take seconds per subscription).
+	work := Load()
 	changed := false
-	for i := range c.VPN.Subs {
-		sub := &c.VPN.Subs[i]
-		if !sub.Enabled || sub.URL == "" {
+	for _, r := range results {
+		sub := subByID(work, r.id)
+		if sub == nil || sub.URL != r.url {
+			continue // deleted or re-pointed in the panel meanwhile
+		}
+		if r.err != nil {
+			sub.setErr(r.err)
 			continue
 		}
-		body, info, err := fetchSub(ctx, sub.URL)
-		if err != nil {
-			sub.setErr(err)
-			continue
-		}
-		sub.Up, sub.Down, sub.Total, sub.Expire = info.Up, info.Down, info.Total, info.Expire
+		sub.Up, sub.Down, sub.Total, sub.Expire = r.info.Up, r.info.Down, r.info.Total, r.info.Expire
 		oldBytes := app.ReadText(vpnCachePath(sub.ID))
-		undo, err := stageSub(c, sub, body)
-		if err != nil {
+		if _, err := stageSub(work, sub, r.body); err != nil {
 			continue // LastError set by stageSub; old cache untouched
 		}
-		_ = undo
 		if app.ReadText(vpnCachePath(sub.ID)) != oldBytes {
 			changed = true
 		}
 	}
+	// Save onto the freshest load, copying only this run's own fields —
+	// the window left for a lost update is the seconds of staging,
+	// not the minutes of downloading.
 	mu.Lock()
-	c.VPN.LastAuto = now.Unix()
+	c := Load()
+	for _, r := range results {
+		dst := subByID(c, r.id)
+		src := subByID(work, r.id)
+		if dst == nil || src == nil || dst.URL != r.url {
+			continue
+		}
+		dst.Up, dst.Down, dst.Total, dst.Expire = src.Up, src.Down, src.Total, src.Expire
+		dst.Kind, dst.Nodes, dst.Skipped = src.Kind, src.Nodes, src.Skipped
+		dst.UpdatedAt, dst.LastError = src.UpdatedAt, src.LastError
+	}
+	switch {
+	case attempted == 0 || succeeded > 0:
+		c.VPN.LastAuto = now.Unix()
+	default: // every download failed — retry in 15 minutes
+		iv := map[string]time.Duration{"6h": 6 * time.Hour, "12h": 12 * time.Hour, "24h": 24 * time.Hour}[c.VPN.AutoUpdate]
+		if iv > 15*time.Minute {
+			c.VPN.LastAuto = now.Add(15*time.Minute - iv).Unix()
+		} else {
+			c.VPN.LastAuto = now.Unix()
+		}
+	}
 	_ = save(c)
 	mu.Unlock()
 	// Restart only a running engine: an auto-update must not resurrect
@@ -997,6 +1280,61 @@ func vpnAutoRun(ctx context.Context, now time.Time) {
 	if changed && osx.ProcStatus(procName).Running {
 		_ = Restart()
 	}
+}
+
+// ---------------- traffic mode (1.3.9) ----------------
+
+// The three default-route categories from the VPN page. Buckets and
+// sections are explicit lists and outrank the mode; the mode is only
+// the fallthrough for everything else (Generate's MATCH rule plus
+// the Zapret engines' state, which the web layer applies — it owns
+// both packages).
+const (
+	TrafficModeVPN    = "vpn"
+	TrafficModeDirect = "direct"
+	TrafficModeZapret = "zapret"
+)
+
+// CheckTrafficMode validates a mode switch without changing
+// anything, so the caller can refuse BEFORE touching Zapret's state.
+func CheckTrafficMode(mode string) error {
+	switch mode {
+	case TrafficModeVPN, TrafficModeDirect, TrafficModeZapret:
+	default:
+		return fmt.Errorf("неизвестный режим трафика")
+	}
+	if mode != TrafficModeVPN {
+		return nil
+	}
+	c := Load()
+	if c.Mixomo.Enabled {
+		return fmt.Errorf("сейчас работает Mixomo со своей конфигурацией — режим «Только VPN» там не действует, выключите Mixomo на этой странице")
+	}
+	if !c.VPN.Enabled {
+		return fmt.Errorf("сначала включите VPN выше на этой странице")
+	}
+	if vpnGoodNodes(c) == 0 {
+		return fmt.Errorf("нет ни одного рабочего сервера VPN — сначала обновите подписку")
+	}
+	return nil
+}
+
+// SetTrafficMode persists the mode and restarts the engine so the
+// new MATCH rule takes effect. The Zapret half of the switch is the
+// caller's job (web layer).
+func SetTrafficMode(mode string) error {
+	if err := CheckTrafficMode(mode); err != nil {
+		return err
+	}
+	mu.Lock()
+	c := Load()
+	c.TrafficMode = mode
+	err := save(c)
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return Restart()
 }
 
 // ---------------- status for the page ----------------
@@ -1032,18 +1370,27 @@ type VPNStatusInfo struct {
 	// Foreign VPNs (1.3.6): detection snapshot + peace flag for the page.
 	Foreign    ForeignSnapshot `json:"foreign"`
 	ForeignOff bool            `json:"foreign_off"`
+	// Traffic mode (1.3.9): the chosen default-route category and
+	// whether a Zapret engine is really up, so the page can warn
+	// when the chosen mode cannot currently do its job.
+	TrafficMode string `json:"traffic_mode"`
+	ZapretOn    bool   `json:"zapret_on"`
 }
 
 func VPNStatus() VPNStatusInfo {
 	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
 	c := Load()
+	s := app.S()
 	st := VPNStatusInfo{
 		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
-		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: app.S().DirectAll,
+		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
 		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
 		BucketWarnings: c.VPN.BucketWarnings,
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
+		TrafficMode: c.TrafficMode,
+		ZapretOn: (s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)) ||
+			(s.Zapret2Enabled && osx.ProcRunning(zapret.Proc2Name)),
 	}
 	if st.Subs == nil {
 		st.Subs = []VPNSub{}
