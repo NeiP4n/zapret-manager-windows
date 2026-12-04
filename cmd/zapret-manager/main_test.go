@@ -53,3 +53,20 @@ func TestTrayCompanionSupported(t *testing.T) {
 		}
 	}
 }
+
+// 1.3.8: the windowless split — terminal tools may attach to the
+// parent console, the hidden machinery must never do it.
+func TestTerminalCommand(t *testing.T) {
+	for _, cmd := range []string{"tray", "service", "console",
+		"restart-helper", "console-restart-helper", "to-service-helper"} {
+		if terminalCommand(cmd) {
+			t.Errorf("terminalCommand(%q) = true, want false (machinery)", cmd)
+		}
+	}
+	for _, cmd := range []string{"", "open", "version", "help", "h", "?",
+		"menu", "status", "run", "install", "update", "uninstall", "bogus"} {
+		if !terminalCommand(cmd) {
+			t.Errorf("terminalCommand(%q) = false, want true (terminal tool)", cmd)
+		}
+	}
+}

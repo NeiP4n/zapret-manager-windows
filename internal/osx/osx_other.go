@@ -78,10 +78,9 @@ func ProcessAlive(pid int) bool {
 	}
 	return syscall.Kill(pid, 0) == nil
 }
-func SetConsoleTitle(string)       {}
-func SetConsoleCtrlHandler(func()) {}
-func SpawnConsole(exe string, args []string) error {
-	app.Logf("[dev] spawn console: %s %v", exe, args)
+func AttachParentConsole() bool { return false }
+func SpawnDetached(exe string, args []string) error {
+	app.Logf("[dev] spawn detached: %s %v", exe, args)
 	return nil
 }
 func TryConsoleMutex() (bool, bool) { return true, false }

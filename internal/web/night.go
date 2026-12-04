@@ -101,7 +101,7 @@ func versionCheckMode(consoleNotify bool) {
 	if len(newer) > 0 {
 		updJournal("проверка версий: есть обновления — %s", strings.Join(newer, ", "))
 		if consoleNotify {
-			app.Logf("доступно обновление: %s — в режиме окна обновление применяется вручную из панели", strings.Join(newer, ", "))
+			app.Logf("доступно обновление: %s — в режиме трея обновление применяется вручную из панели", strings.Join(newer, ", "))
 		}
 	}
 }

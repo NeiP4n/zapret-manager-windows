@@ -50,11 +50,12 @@ var (
 )
 
 const (
-	trayCallbackMsg = 0x8001 // WM_APP + 1
-	wmRButtonUp     = 0x0205
-	wmContextMenu   = 0x007B
-	wmTimer         = 0x0113
-	wmDestroy       = 0x0002
+	trayCallbackMsg   = 0x8001 // WM_APP + 1
+	wmRButtonUp       = 0x0205
+	wmContextMenu     = 0x007B
+	wmTimer           = 0x0113
+	wmDestroy         = 0x0002
+	wmQueryEndSession = 0x0011
 
 	nimAdd    = 0
 	nimModify = 1
@@ -321,6 +322,18 @@ func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
 	case wmTimer:
 		trayPoll()
 		return 0
+	case wmQueryEndSession:
+		// Logoff / Windows shutdown (1.3.8): the windowless host has no
+		// console left to receive CTRL_LOGOFF/SHUTDOWN, so its tray
+		// window takes the event and asks for the same orderly
+		// Shutdown as «Выключить всё». Only the host's OWN tray (the
+		// direct backend) may do this: the companion must not stop the
+		// service at every logoff — services outlive user sessions by
+		// design, and the companion simply dies with its session.
+		if _, direct := tray.backend.(directBackend); direct {
+			tray.backend.Do(ctl.CmdShutdown)
+		}
+		return 1
 	case wmDestroy:
 		procPostQuitMsg.Call(0)
 		return 0

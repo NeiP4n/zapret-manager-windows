@@ -395,56 +395,52 @@ func ProcessAlive(pid int) bool {
 
 var kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-// SetConsoleTitle sets the console window's title (the console host uses
-// it to say, in the title itself, that closing the window stops
-// everything).
-func SetConsoleTitle(title string) {
-	p, err := windows.UTF16PtrFromString(title)
-	if err != nil {
-		return
-	}
-	_, _, _ = kernel32.NewProc("SetConsoleTitleW").Call(uintptr(unsafe.Pointer(p)))
-}
+// (Removed in 1.3.8: SetConsoleTitle and SetConsoleCtrlHandler — the
+// console host's window primitives. The host has no window anymore;
+// logoff/shutdown reach it through the tray window's
+// WM_QUERYENDSESSION instead.)
 
-// SetConsoleCtrlHandler registers fn for the console events Go signals
-// do not cover: CTRL_CLOSE_EVENT (the window's X), CTRL_LOGOFF_EVENT and
-// CTRL_SHUTDOWN_EVENT. fn runs on an OS thread and is expected to cancel
-// the host and wait for its shutdown; the handler then reports FALSE so
-// the OS terminates the process. Other events (Ctrl+C, Ctrl+Break) pass
-// through untouched — Ctrl+C is delivered by the Go runtime as
-// os.Interrupt as usual.
-var (
-	ctrlCallback uintptr
-	ctrlFn       func()
-)
-
-func SetConsoleCtrlHandler(fn func()) {
-	ctrlFn = fn
-	ctrlCallback = syscall.NewCallback(func(ctrlType uint32) uintptr {
-		switch ctrlType {
-		case 2, 5, 6: // CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
-			if ctrlFn != nil {
-				ctrlFn()
-			}
-		}
-		return 0 // FALSE: default handling continues / the OS ends the process
-	})
-	_, _, _ = kernel32.NewProc("SetConsoleCtrlHandler").Call(ctrlCallback, 1)
-}
-
-// SpawnConsole starts a detached process in a NEW console window
-// (CREATE_NEW_CONSOLE + breakaway from the job object). It is how the
-// console host respawns itself from the installed copy and how the
-// update helper raises the new console after an update: Detach cannot
-// be used here — its CREATE_NO_WINDOW would lose the window, which is
-// the whole point of the console mode.
-func SpawnConsole(exe string, args []string) error {
+// SpawnDetached starts a detached, windowless copy of the program
+// (Detach semantics: CREATE_NO_WINDOW + breakaway from the job
+// object). It is how the tray-mode host respawns itself from the
+// installed copy and how the update helper raises the new host after
+// an update. Until 1.3.7 this was SpawnConsole with
+// CREATE_NEW_CONSOLE — the raised host WAS its console window; since
+// 1.3.8 the exe is a GUI-subsystem binary and the host lives in the
+// tray, so the spawn must not (and cannot) produce a window.
+func SpawnDetached(exe string, args []string) error {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = app.Base
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_CONSOLE | windows.CREATE_NEW_PROCESS_GROUP | 0x01000000, // CREATE_BREAKAWAY_FROM_JOB
-	}
+	Detach(cmd)
 	return cmd.Start()
+}
+
+// attachParentProcess is ATTACH_PARENT_PROCESS for AttachConsole.
+const attachParentProcess = 0xFFFFFFFF
+
+// AttachParentConsole attaches this process to the console of its
+// parent process and rebinds the standard streams to it (1.3.8). The
+// exe is a GUI-subsystem binary (build.sh: -H windowsgui), so it owns
+// no console and its os.Stdout/os.Stdin start out invalid; when the
+// user runs a terminal command (version, help, menu, install…) from
+// cmd/PowerShell, attaching to the parent's console makes printing
+// and reading work exactly like a console binary. Launched from
+// Explorer (double-click, shortcut, the logon Run entry) the parent
+// has no console, the attach fails, and the process stays windowless
+// — which is the whole point. Returns whether a console was attached.
+func AttachParentConsole() bool {
+	r, _, _ := kernel32.NewProc("AttachConsole").Call(attachParentProcess)
+	if r == 0 {
+		return false
+	}
+	if f, err := os.OpenFile("CONOUT$", os.O_RDWR, 0); err == nil {
+		os.Stdout = f
+		os.Stderr = f
+	}
+	if f, err := os.OpenFile("CONIN$", os.O_RDWR, 0); err == nil {
+		os.Stdin = f
+	}
+	return true
 }
 
 // SpawnTrayAsUser starts the tray companion in the ACTIVE CONSOLE

@@ -7,35 +7,40 @@ import (
 	"time"
 )
 
-// ConsoleMode is set by the entry point when this process is the console
-// host (1.3.5): the visible console window IS the program — it runs
-// core.Run in-process, shows the menu and opens the panel, and closing
-// the window stops everything. Like ServiceMode it marks the process as
-// a real host (the installation), as opposed to a foreground/debug run:
-// the console host runs from the installed copy, so it records the
-// installed version and settles the self-update marker at boot.
+// ConsoleMode is set by the entry point when this process is the
+// tray-mode host (1.3.5; the flag and the settings value keep the
+// "console" name from when this host was a visible console window —
+// since 1.3.8 it has no window: it runs core.Run in-process, hosts the
+// tray icon, opens the panel, and «Выключить всё» stops everything).
+// Like ServiceMode it marks the process as a real host (the
+// installation), as opposed to a foreground/debug run: the tray host
+// runs from the installed copy, so it records the installed version
+// and settles the self-update marker at boot.
 var ConsoleMode bool
 
 // ---- exit request ----
 //
 // A host-internal "please exit now" flag: the self-update's second half
-// (console mode) sets it after the restart helper is armed, and the
-// console's menu loop checks it on every iteration and leaves, so the
-// process ends through the normal Shutdown instead of being killed.
-// In service mode the flag is never set (the SCM owns the lifecycle).
+// (tray mode) sets it after the restart helper is armed, and the host's
+// exit watcher polls it and starts the Shutdown, so the process ends
+// through the normal path instead of being killed. In service mode the
+// flag is never set (the SCM owns the lifecycle).
 
 var exitRequested atomic.Bool
 
-// RequestExit asks the hosting console to exit at the next menu iteration.
+// RequestExit asks the tray-mode host to exit: its exit watcher polls
+// the flag and starts the orderly Shutdown (1.3.8; in 1.3.5–1.3.7 the
+// console's menu loop was the consumer).
 func RequestExit() { exitRequested.Store(true) }
 
 // ExitRequested reports whether an exit was requested.
 func ExitRequested() bool { return exitRequested.Load() }
 
-// ToServiceHook is registered by the entry point while the console host
-// runs: it performs the console → service transition (settings flip,
-// helper spawn, exit request). The console menu calls it for its
-// «Работа без окна (служба)» item; it is nil outside the console host.
+// ToServiceHook is registered by the entry point while the tray-mode
+// host runs: it performs the tray → service transition (settings flip,
+// helper spawn, exit request). The panel's «Режим работы» card calls it
+// (API host_to_service; until 1.3.7 the console menu's item did); it is
+// nil outside the tray-mode host.
 var ToServiceHook func() error
 
 // ---- running.lock ----

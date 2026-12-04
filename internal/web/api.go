@@ -45,6 +45,20 @@ func register() {
 		ShutdownAll()
 		return M{"ok": true}, nil
 	})
+	// The tray mode → service transition (1.3.8): until 1.3.7 this was
+	// the console window menu's «Работа без окна (служба)» item; the
+	// window is gone, so the panel's «Режим работы» card calls the same
+	// hook the menu did. The hook is registered by the tray-mode host
+	// itself, so the action exists exactly when the transition does.
+	reg("host_to_service", func(ctx context.Context, a Args) (any, error) {
+		if app.ToServiceHook == nil {
+			return nil, fmt.Errorf("переход в режим службы недоступен в этом запуске")
+		}
+		if err := app.ToServiceHook(); err != nil {
+			return nil, err
+		}
+		return M{"ok": true}, nil
+	})
 	reg("sysinfo", func(ctx context.Context, a Args) (any, error) { return sysinfo.Get(), nil })
 	reg("job_status", func(ctx context.Context, a Args) (any, error) { return app.JobState(a.S("job")), nil })
 	reg("log_tail", func(ctx context.Context, a Args) (any, error) {

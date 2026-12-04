@@ -11,9 +11,9 @@ ZM.page('system', {
         <span>Время</span><span>${esc(s.time)}</span><span>Работает</span><span>${dur(i.uptime)}</span>
         <span>Папка данных</span><span class="mono">${esc(i.base)}</span><span>Панель</span><span class="mono">http://127.0.0.1:${s.port}</span>
         <span>Служба</span><span>${s.service ? badge('ok', 'установлена, автозапуск') : badge('warn', 'не установлена')}</span>
-        <span>Режим работы</span><span>${s.host_mode === 'console' ? 'Окно консоли' : s.host_mode === 'service' ? 'Служба Windows' : '—'}</span></div>
-        <p class="hint">${s.host_mode === 'console' ? 'Программа работает, пока открыто окно консоли. Перейти в режим службы можно из системного меню самой консоли.' : 'Чтобы перейти в режим окна, запустите ZapretManager.exe и выберите переход в консоли.'}</p>
-        <div class="zm-actions">${btn('conn', 'Проверить связь')}${btn('time', 'Синхронизировать время')}<span id="connRes" class="muted"></span></div>`)}
+        <span>Режим работы</span><span>${s.host_mode === 'console' ? 'Трей (без окна)' : s.host_mode === 'service' ? 'Служба Windows' : '—'}</span></div>
+        <p class="hint">${s.host_mode === 'console' ? 'Программа живёт в значке у часов: клик открывает панель, в меню значка — Zapret, VPN и «Выключить всё». Окна у программы нет.' : 'Программа работает службой Windows в фоне; управление — значок в трее и эта панель.'}</p>
+        <div class="zm-actions">${btn('conn', 'Проверить связь')}${btn('time', 'Синхронизировать время')}${s.host_mode === 'console' ? btn('tosvc', 'Работа без значка (служба)') : ''}<span id="connRes" class="muted"></span></div>`)}
       ${card('Сеть и Zapret', `
         ${tog('q', 'Блокировать QUIC (UDP 443 и 80)', 'Браузеры перейдут с QUIC на TCP, который обрабатывает Zapret. Правила «ZM Block…» в брандмауэре Windows', s.quic_blocked, 'quic')}
         ${tog('v6', 'IPv6 в Zapret', 'Включайте, только если провайдер даёт рабочий IPv6', s.ipv6_enabled, 'ipv6')}
@@ -105,6 +105,11 @@ ZM.page('system', {
       o.innerHTML = c ? `IPv4: ${c.ipv4_ok ? c.ipv4_ms + ' мс' : 'нет'} · IPv6: ${c.ipv6_ok ? c.ipv6_ms + ' мс' : 'нет'}` : 'ошибка';
     },
     time() { ZM.call('time_sync', {}, { ok: 'Время синхронизировано' }); },
+    async tosvc() {
+      if (!await ZM.confirm('Перейти в режим службы?', 'Zapret Manager продолжит работать службой Windows в фоне, значок в трее останется. Панель закроется и переподключится через несколько секунд.', 'Перейти в службу')) return;
+      try { await ZM.api('host_to_service'); } catch (e) { /* the answer may race the host exit — that is fine */ }
+      ZM.toast('Переключаемся в службу: панель переподключится через несколько секунд', 'ok');
+    },
     quic(b) { ZM.call('quic_toggle', {}, { ok: b.checked ? 'QUIC заблокирован' : 'QUIC разблокирован' }); },
     ipv6() { ZM.call('ipv6_toggle', {}, { ok: 'Готово' }); },
     expert() { ZM.call('expert_toggle', {}, { ok: 'Готово' }); },
@@ -166,7 +171,7 @@ async function updCardHtml(hostMode) {
   const u = await ZM.api('upd_get').catch(() => null);
   if (!u) return '';
   return card('Обновления по расписанию', `
-    ${hostMode === 'console' ? '<p class="hint">В режиме окна ночное автообновление только уведомляет: строка о доступном обновлении появится в событиях консоли, а применить его можно здесь, вручную.</p>' : ''}
+    ${hostMode === 'console' ? '<p class="hint">В режиме трея ночное автообновление только уведомляет: строка о доступном обновлении появится в событиях на дашборде, а применить его можно здесь, вручную.</p>' : ''}
     ${field('Проверка версий', sel('updchk', [[0, 'Только при открытии панели'], [6, 'Каждые 6 часов'], [12, 'Каждые 12 часов'], [24, 'Раз в сутки']], u.check_h))}
     ${tog('updngt', 'Ночные автообновления', 'В заданное время панель обновит компоненты и себя, если вышли новые версии. Каждый шаг пишется в журнал ниже и в события на дашборде; перед обновлением делается автобэкап настроек', u.night, 'updntog')}
     ${field('Время ночного обновления', `<input type="text" id="updtime" value="${esc(u.time || '04:40')}" style="width:90px" placeholder="04:40">`)}

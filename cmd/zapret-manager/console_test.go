@@ -59,3 +59,17 @@ func TestConsoleFork(t *testing.T) {
 		}
 	}
 }
+
+// 1.3.8: a launch with no terminal takes the fork's Enter defaults —
+// the mapping is the whole contract of the windowless fork.
+func TestForkAutoAction(t *testing.T) {
+	if got := forkAutoAction(forkAskRunning); got != "panel" {
+		t.Errorf("forkAutoAction(forkAskRunning) = %q, want panel", got)
+	}
+	if got := forkAutoAction(forkAskAutoStopped); got != "console" {
+		t.Errorf("forkAutoAction(forkAskAutoStopped) = %q, want console", got)
+	}
+	if got := forkAutoAction(forkConsole); got != "console" {
+		t.Errorf("forkAutoAction(forkConsole) = %q, want console", got)
+	}
+}

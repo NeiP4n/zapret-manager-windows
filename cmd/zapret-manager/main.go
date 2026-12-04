@@ -9,8 +9,8 @@
 //	ZapretManager.exe run        run in the foreground (debug)
 //	ZapretManager.exe service    entry point used by the Windows service
 //	ZapretManager.exe restart-helper  (hidden) detached second half of a self-update
-//	ZapretManager.exe console    (hidden) console host entry (respawn from the installed copy)
-//	ZapretManager.exe console-restart-helper <pid>  (hidden) raise a fresh console after a self-update
+//	ZapretManager.exe console    (hidden) tray-mode host entry (respawn from the installed copy)
+//	ZapretManager.exe console-restart-helper <pid>  (hidden) raise a fresh host after a self-update
 //	ZapretManager.exe to-service-helper <pid>       (hidden) finish the console → service transition
 //	ZapretManager.exe tray                          (hidden) tray companion in the user session (1.3.6)
 package main
@@ -55,6 +55,15 @@ func main() {
 	if isService() || cmd == "service" {
 		runService()
 		return
+	}
+	// The exe is a GUI-subsystem binary (1.3.8): no console window can
+	// ever appear. Terminal commands get the parent's console attached
+	// instead — from cmd/PowerShell their output and input work as
+	// before; from Explorer the attach simply fails and the launch
+	// stays windowless. The hidden machinery above (helpers, tray,
+	// service) has already returned and never attaches.
+	if terminalCommand(cmd) {
+		terminalAttached = osx.AttachParentConsole()
 	}
 	switch cmd {
 	case "version":
@@ -112,7 +121,7 @@ func main() {
 		err = install()
 		if err == nil {
 			if hostMode() == "console" {
-				fmt.Println("Готово. Режим — окно консоли: программа работает, пока открыто её окно.")
+				fmt.Println("Готово. Режим — трей: программа работает в значке у часов, без окна.")
 			} else {
 				fmt.Println("Готово. Панель:", web.BaseURL())
 			}
@@ -134,6 +143,27 @@ func main() {
 		pause()
 		os.Exit(1)
 	}
+}
+
+// terminalAttached records whether this process attached to a parent
+// console at startup (1.3.8). Interactive prompts — the launch fork —
+// are only shown when it is set; a windowless launch takes the fork's
+// Enter defaults on its own and logs that it did.
+var terminalAttached bool
+
+// terminalCommand reports whether a command is a terminal tool whose
+// input/output belongs in the user's terminal (1.3.8). The hidden
+// machinery — the tray companion, the service entry, the tray-mode
+// host itself and the detached update/transition helpers — must never
+// attach to a console: it either has none or would inherit one it must
+// not surface in. Pure — unit-tested.
+func terminalCommand(cmd string) bool {
+	switch cmd {
+	case "tray", "service", "console",
+		"restart-helper", "console-restart-helper", "to-service-helper":
+		return false
+	}
+	return true
 }
 
 var usage = `Zapret Manager for Windows ` + app.Version + `
@@ -234,7 +264,7 @@ func install() error {
 		// to manual start, so a reboot cannot raise an invisible second
 		// host behind the console's back.
 		if osx.ServiceInstalled() {
-			fmt.Println("==> Режим окна: служба переводится в ручной запуск")
+			fmt.Println("==> Режим трея: служба переводится в ручной запуск")
 			if err := osx.ServiceDisable(app.ServiceName); err != nil {
 				return err
 			}
@@ -295,9 +325,13 @@ func copyFile(src, dst string) error {
 
 // createShortcuts writes the desktop / start-menu shortcuts. Their
 // argument follows the mode (1.3.5): in service mode the shortcut only
-// opens the panel ('open'); in console mode it carries NO argument —
-// clicking it must raise the console window itself, and 'open' semantics
-// (panel only) would silently do nothing visible while no host runs.
+// opens the panel ('open'); in tray mode it carries NO argument —
+// clicking it must raise the host (the tray icon) itself, and 'open'
+// semantics (panel only) would silently do nothing visible while no
+// host runs. The shortcut's icon comes from the exe's own resource,
+// so a self-update that swaps the exe refreshes the shortcut art by
+// itself (Windows may still show the old art until its icon cache
+// notices the new file — a shell matter, not a shortcut one).
 func createShortcuts(target string, withOpen bool) {
 	args := ""
 	if withOpen {

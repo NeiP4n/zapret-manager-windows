@@ -184,7 +184,7 @@ func SelfUpdate(j *app.Job) error {
 	case app.ServiceMode:
 		j.Say("==> Файл заменён — перезапускаем службу, панель переподключится через несколько секунд")
 	case app.ConsoleMode:
-		j.Say("==> Обновлено до %s — окно сейчас перезапустится", info.Latest)
+		j.Say("==> Обновлено до %s — программа сейчас перезапустится", info.Latest)
 	default:
 		j.Say("==> Файл заменён — перезапускаем программу, панель переподключится через несколько секунд")
 	}
@@ -220,13 +220,13 @@ func restartViaHelper() error {
 	return nil
 }
 
-// restartViaConsoleHelper arms the console restart after a self-update
+// restartViaConsoleHelper arms the host restart after a self-update
 // (1.3.5): the helper gets this process's pid and waits for it to die;
-// in console mode the menu is asked to exit through the normal path
-// (app.RequestExit), so the death the helper waits for is the orderly
-// Shutdown. A foreground `run` gets the same helper — its console has
-// no menu loop to ask, and the helper's grace period covers a manual
-// close.
+// in tray mode the host is asked to exit through the normal path
+// (app.RequestExit → the host's exit watcher), so the death the
+// helper waits for is the orderly Shutdown. A foreground `run` gets
+// the same helper — it has no exit watcher, and the helper's grace
+// period covers a manual close.
 func restartViaConsoleHelper() error {
 	cmd := exec.Command(app.ExePath(), "console-restart-helper", strconv.Itoa(os.Getpid()))
 	cmd.Dir = filepath.Dir(app.ExePath())
@@ -234,7 +234,7 @@ func restartViaConsoleHelper() error {
 	if err := cmd.Start(); err != nil {
 		app.Logf("self-update console-restart-helper: %v", err)
 		NoteUpdateHelper("не удалось запустить помощника перезапуска: " + err.Error())
-		return fmt.Errorf("файл обновлён, но перезапуск не запустился (%v) — закройте окно и запустите программу снова", err)
+		return fmt.Errorf("файл обновлён, но перезапуск не запустился (%v) — запустите программу снова", err)
 	}
 	if app.ConsoleMode {
 		app.RequestExit()

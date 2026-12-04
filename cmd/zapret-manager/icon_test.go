@@ -10,7 +10,9 @@ import (
 // icon resource (build.sh feeds it to rsrc). Shortcuts render 32/48px,
 // the tray and large views want the rest of the ladder — the file
 // must carry the full size set, or some surface falls back to a
-// blurry upscale.
+// blurry upscale. The art itself since 1.3.8 is the user's design —
+// an orange rounded square with a white bold Z, drawn programmatically
+// in every size (tray.ico carries the same art for the embedded copy).
 func TestAppIcoSizes(t *testing.T) {
 	b, err := os.ReadFile("app.ico")
 	if err != nil {
