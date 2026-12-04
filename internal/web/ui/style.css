@@ -1,4 +1,12 @@
-/* ULTRAKILL HUD font: VCR OSD Mono (Latin, as in the game) + Pixelify Sans (Cyrillic, OFL) */
+/* ULTRAKILL HUD font: VCR OSD Mono (Latin, as in the game) + Pixelify Sans (Cyrillic, OFL).
+   1.3.11: Pixelify's pixel Cyrillic is decorative, not readable — its
+   lowercase «в» renders like Latin "ebl" (the user's screenshot of the
+   «Автообновление подписок» select). Rule for this skin: --hud stays
+   ONLY on Latin-only game canon (logo, brand, style ranks, bonus pops,
+   HP); every element that can carry Russian interface text — fields,
+   selects, buttons, nav, headings, tiles, toasts, tables — uses
+   var(--font), and logs use var(--mono): both stacks have complete,
+   properly drawn Cyrillic. */
 @font-face { font-family: "UK HUD"; src: url("fonts/vcr-osd-mono.ttf") format("truetype"); unicode-range: U+0000-03FF, U+2000-2BFF; font-display: swap; }
 @font-face { font-family: "UK HUD"; src: url("fonts/pixelify-sans.ttf") format("truetype"); unicode-range: U+0400-04FF; font-display: swap; }
 /* Visual language inspired by Claude Desktop: warm paper background, clay accent, serif headings. */
@@ -239,7 +247,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
   --warn: #ffb400; --warn-bg: rgba(255,180,0,.12); --off: #8f887f; --off-bg: rgba(143,136,127,.14);
   --code: #080608; --shadow: none;
   --r: 0px;
-  --serif: "UK HUD", "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Noto Serif", Georgia, "Times New Roman", serif;
   --hud: "UK HUD", "Cascadia Mono", Consolas, monospace;
   --uk-bg: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%201600%20900%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22sky%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2340060f%22%2F%3E%3Cstop%20offset%3D%22.45%22%20stop-color%3D%22%231c040b%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23060309%22%2F%3E%3C%2FlinearGradient%3E%3CradialGradient%20id%3D%22glow%22%20cx%3D%22.5%22%20cy%3D%22.34%22%20r%3D%22.55%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23ff2c14%22%20stop-opacity%3D%22.5%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23ff2c14%22%20stop-opacity%3D%220%22%2F%3E%3C%2FradialGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%221600%22%20height%3D%22900%22%20fill%3D%22url%28%23sky%29%22%2F%3E%3Crect%20width%3D%221600%22%20height%3D%22900%22%20fill%3D%22url%28%23glow%29%22%2F%3E%3Ccircle%20cx%3D%22800%22%20cy%3D%22310%22%20r%3D%22168%22%20fill%3D%22%23f3e9d2%22%20opacity%3D%22.12%22%2F%3E%3Ccircle%20cx%3D%22800%22%20cy%3D%22310%22%20r%3D%22196%22%20fill%3D%22none%22%20stroke%3D%22%23ff3524%22%20stroke-width%3D%223%22%20opacity%3D%22.28%22%2F%3E%3Cg%20fill%3D%22%230d0409%22%20opacity%3D%22.9%22%3E%3Cpolygon%20points%3D%2260%2C900%2060%2C420%20110%2C420%20110%2C300%20150%2C240%20190%2C300%20190%2C420%20240%2C420%20240%2C900%22%2F%3E%3Cpolygon%20points%3D%22300%2C900%20300%2C520%20340%2C520%20340%2C380%20380%2C380%20380%2C520%20420%2C900%22%2F%3E%3Cpolygon%20points%3D%221180%2C900%201180%2C500%201225%2C500%201225%2C350%201265%2C290%201305%2C350%201305%2C500%201350%2C500%201350%2C900%22%2F%3E%3Cpolygon%20points%3D%221420%2C900%201420%2C430%201470%2C430%201470%2C330%201510%2C330%201510%2C430%201560%2C430%201560%2C900%22%2F%3E%3Cpath%20d%3D%22M620%2C900%20L620%2C560%20Q800%2C430%20980%2C560%20L980%2C900%20L900%2C900%20L900%2C610%20Q800%2C540%20700%2C610%20L700%2C900%20Z%22%2F%3E%3C%2Fg%3E%3Cg%20fill%3D%22%2307030a%22%3E%3Cpolygon%20points%3D%220%2C900%200%2C640%20210%2C640%20260%2C700%20260%2C900%22%2F%3E%3Cpolygon%20points%3D%221340%2C900%201340%2C690%201400%2C640%201600%2C640%201600%2C900%22%2F%3E%3Cpolygon%20points%3D%22430%2C900%20430%2C700%20500%2C700%20500%2C900%22%2F%3E%3Cpolygon%20points%3D%221060%2C900%201060%2C710%201140%2C710%201140%2C900%22%2F%3E%3C%2Fg%3E%3Cg%20fill%3D%22%230a0408%22%20stroke%3D%22%23ff2020%22%20stroke-opacity%3D%22.35%22%3E%3Cpolygon%20points%3D%22520%2C180%20560%2C150%20575%2C205%20545%2C225%22%2F%3E%3Cpolygon%20points%3D%221030%2C120%201075%2C140%201050%2C185%201015%2C160%22%2F%3E%3Cpolygon%20points%3D%22880%2C90%20905%2C70%20915%2C105%20890%2C120%22%2F%3E%3C%2Fg%3E%3Cg%20fill%3D%22%23ff5a3c%22%3E%3Ccircle%20cx%3D%22350%22%20cy%3D%22180%22%20r%3D%223%22%20opacity%3D%22.6%22%2F%3E%3Ccircle%20cx%3D%221250%22%20cy%3D%22230%22%20r%3D%222.5%22%20opacity%3D%22.5%22%2F%3E%3Ccircle%20cx%3D%22700%22%20cy%3D%22120%22%20r%3D%222%22%20opacity%3D%22.5%22%2F%3E%3Ccircle%20cx%3D%22980%22%20cy%3D%22200%22%20r%3D%223%22%20opacity%3D%22.4%22%2F%3E%3Ccircle%20cx%3D%22150%22%20cy%3D%22300%22%20r%3D%222%22%20opacity%3D%22.45%22%2F%3E%3Ccircle%20cx%3D%221480%22%20cy%3D%22150%22%20r%3D%222.5%22%20opacity%3D%22.55%22%2F%3E%3C%2Fg%3E%3Cpolygon%20points%3D%220%2C900%200%2C845%201600%2C830%201600%2C900%22%20fill%3D%22%2303020a%22%2F%3E%3Cpolyline%20points%3D%220%2C845%201600%2C830%22%20fill%3D%22none%22%20stroke%3D%22%23ff2020%22%20stroke-width%3D%222%22%20opacity%3D%22.3%22%2F%3E%3C%2Fsvg%3E");
   color-scheme: dark;
@@ -271,9 +279,9 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .zm-side { background: rgba(6,5,6,.94); border-right: 1px solid rgba(255,0,0,.35); }
 :root[data-skin="ultrakill"] .zm-logo { background: #ff0000; color: #ffffff; border-radius: 0; box-shadow: none; font-family: var(--hud); }
 :root[data-skin="ultrakill"] .zm-brand b { font: 700 21px var(--hud); text-transform: uppercase; letter-spacing: .04em; color: #ffffff; text-shadow: 2px 0 rgba(255,0,0,.55), -2px 0 rgba(0,200,255,.35); }
-:root[data-skin="ultrakill"] .zm-brand small { font-family: var(--hud); text-transform: uppercase; color: var(--accent-2); letter-spacing: .14em; font-size: 10px; }
-:root[data-skin="ultrakill"] #nav .grp { font-family: var(--hud); color: var(--muted); letter-spacing: .2em; }
-:root[data-skin="ultrakill"] #nav a { border-radius: 0; position: relative; font: 700 15px var(--hud); text-transform: uppercase; letter-spacing: .05em; padding: 10px 12px; color: var(--text); }
+:root[data-skin="ultrakill"] .zm-brand small { font-family: var(--font); text-transform: uppercase; color: var(--accent-2); letter-spacing: .14em; font-size: 10px; }
+:root[data-skin="ultrakill"] #nav .grp { font-family: var(--font); color: var(--muted); letter-spacing: .2em; }
+:root[data-skin="ultrakill"] #nav a { border-radius: 0; position: relative; font: 700 15px var(--font); text-transform: uppercase; letter-spacing: .05em; padding: 10px 12px; color: var(--text); }
 :root[data-skin="ultrakill"] #nav a::after { content: ">"; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font: 700 15px var(--hud); color: #ff0000; opacity: 0; }
 :root[data-skin="ultrakill"] #nav a:hover { background: rgba(255,0,0,.13); color: #ff2a1e; }
 :root[data-skin="ultrakill"] #nav a:hover::after { opacity: 1; }
@@ -283,8 +291,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .zm-theme, :root[data-skin="ultrakill"] .zm-burger { border-radius: 0; }
 
 /* headings — logo treatment: tight, uppercase, chromatic fringe */
-:root[data-skin="ultrakill"] .zm-top h1 { font: 700 36px/1.1 var(--hud); text-transform: uppercase; letter-spacing: .02em; color: #ffffff; padding: 0 8px 0 4px; overflow: visible; text-shadow: 3px 0 rgba(255,0,0,.6), -3px 0 rgba(0,200,255,.4), 0 0 22px rgba(255,0,0,.25); }
-:root[data-skin="ultrakill"] .zm-lead { font-family: var(--hud); font-size: 13px; color: var(--muted); letter-spacing: .02em; }
+:root[data-skin="ultrakill"] .zm-top h1 { font: 700 36px/1.1 var(--font); text-transform: uppercase; letter-spacing: .02em; color: #ffffff; padding: 0 8px 0 4px; overflow: visible; text-shadow: 3px 0 rgba(255,0,0,.6), -3px 0 rgba(0,200,255,.4), 0 0 22px rgba(255,0,0,.25); }
+:root[data-skin="ultrakill"] .zm-lead { font-family: var(--font); font-size: 13px; color: var(--muted); letter-spacing: .02em; }
 
 /* panels — level-select slabs with a terminal title strip */
 :root[data-skin="ultrakill"] .zm-card, :root[data-skin="ultrakill"] .zm-dialog {
@@ -294,24 +302,24 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .zm-card h3 {
   margin: -18px -20px 14px; padding: 9px 20px;
   background: linear-gradient(180deg, rgba(255,0,0,.20), rgba(255,0,0,.07)); border-bottom: 1px solid rgba(255,0,0,.45);
-  font: 700 15.5px var(--hud); text-transform: uppercase; letter-spacing: .06em; color: #ffffff;
+  font: 700 15.5px var(--font); text-transform: uppercase; letter-spacing: .06em; color: #ffffff;
 }
 :root[data-skin="ultrakill"] .zm-dialog h3 {
   margin: -20px -22px 14px; padding: 11px 22px;
   background: linear-gradient(180deg, rgba(255,0,0,.22), rgba(255,0,0,.08)); border-bottom: 1px solid rgba(255,0,0,.5);
-  font: 700 20px var(--hud); text-transform: uppercase; letter-spacing: .03em; color: #ffffff;
+  font: 700 20px var(--font); text-transform: uppercase; letter-spacing: .03em; color: #ffffff;
 }
 :root[data-skin="ultrakill"] .zm-row .lbl, :root[data-skin="ultrakill"] .kv span:nth-child(odd), :root[data-skin="ultrakill"] .field > span,
-:root[data-skin="ultrakill"] table.zm th { font-family: var(--hud); text-transform: uppercase; letter-spacing: .08em; font-size: 11.5px; color: var(--muted); }
+:root[data-skin="ultrakill"] table.zm th { font-family: var(--font); text-transform: uppercase; letter-spacing: .08em; font-size: 11.5px; color: var(--muted); }
 :root[data-skin="ultrakill"] .tile { border-radius: 0; background: rgba(10,8,10,.88); border: 1px solid rgba(255,255,255,.18); transition: background .15s, border-color .15s; }
-:root[data-skin="ultrakill"] .vpn-tile { border-radius: 0; background: rgba(10,8,10,.88); border-color: rgba(255,255,255,.18); font-family: var(--hud); }
+:root[data-skin="ultrakill"] .vpn-tile { border-radius: 0; background: rgba(10,8,10,.88); border-color: rgba(255,255,255,.18); font-family: var(--font); }
 :root[data-skin="ultrakill"] .vpn-tile.on { border-color: #ff0000; box-shadow: inset 0 0 0 1px #ff0000; }
 :root[data-skin="ultrakill"] .tile:hover { background: rgba(255,0,0,.12); border-color: #ff0000; transform: none; }
-:root[data-skin="ultrakill"] .tile .tt { font-family: var(--hud); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; }
-:root[data-skin="ultrakill"] .tile .ts { font-family: var(--hud); font-size: 11.5px; }
+:root[data-skin="ultrakill"] .tile .tt { font-family: var(--font); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; }
+:root[data-skin="ultrakill"] .tile .ts { font-family: var(--font); font-size: 11.5px; }
 
 /* controls — flat menu rectangles; hover fills blood red */
-:root[data-skin="ultrakill"] .btn { border-radius: 0; border: 1px solid rgba(255,255,255,.38); background: rgba(0,0,0,.35); color: var(--text); font: 700 12.5px var(--hud); text-transform: uppercase; letter-spacing: .07em; box-shadow: none; transition: background .12s, color .12s, border-color .12s; }
+:root[data-skin="ultrakill"] .btn { border-radius: 0; border: 1px solid rgba(255,255,255,.38); background: rgba(0,0,0,.35); color: var(--text); font: 700 12.5px var(--font); text-transform: uppercase; letter-spacing: .07em; box-shadow: none; transition: background .12s, color .12s, border-color .12s; }
 :root[data-skin="ultrakill"] .btn:not(:disabled):hover { background: #ff0000; border-color: #ff0000; color: #ffffff; }
 :root[data-skin="ultrakill"] .btn.pri { background: #ff0000; border-color: #ff0000; color: #ffffff; }
 :root[data-skin="ultrakill"] .btn.pri:not(:disabled):hover { background: #f5f2ec; border-color: #f5f2ec; color: #ff0000; }
@@ -320,7 +328,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .btn.dng:not(:disabled):hover { background: #a30000; border-color: #ff2a1e; color: #ffffff; }
 :root[data-skin="ultrakill"] input[type=text], :root[data-skin="ultrakill"] input[type=number], :root[data-skin="ultrakill"] input[type=time],
 :root[data-skin="ultrakill"] input[type=password], :root[data-skin="ultrakill"] select, :root[data-skin="ultrakill"] textarea {
-  border-radius: 0; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.22); color: var(--text); font-family: var(--hud); font-size: 12.5px;
+  border-radius: 0; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.22); color: var(--text); font-family: var(--font); font-size: 13px;
 }
 :root[data-skin="ultrakill"] input:focus, :root[data-skin="ultrakill"] select:focus, :root[data-skin="ultrakill"] textarea:focus { outline: none; border-color: #ff0000; box-shadow: 0 0 0 1px #ff0000; }
 :root[data-skin="ultrakill"] .switch i { border-radius: 0; background: rgba(255,255,255,.10); border-color: rgba(255,255,255,.3); }
@@ -329,17 +337,17 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] .switch input:checked + i::after { background: #ffffff; }
 :root[data-skin="ultrakill"] .tog { border-top-color: var(--line); }
 :root[data-skin="ultrakill"] .tabs { border-bottom: 1px solid rgba(255,255,255,.2); }
-:root[data-skin="ultrakill"] .tabs button { font-family: var(--hud); text-transform: uppercase; letter-spacing: .06em; font-size: 13.5px; border-radius: 0; }
+:root[data-skin="ultrakill"] .tabs button { font-family: var(--font); text-transform: uppercase; letter-spacing: .06em; font-size: 13.5px; border-radius: 0; }
 :root[data-skin="ultrakill"] .tabs button:hover { color: #ff2a1e; }
 :root[data-skin="ultrakill"] .tabs button.on { color: #ffffff; border-bottom: 2px solid #ff0000; }
 
 /* status */
-:root[data-skin="ultrakill"] .badge { border-radius: 0; font: 700 11.5px var(--hud); text-transform: uppercase; letter-spacing: .07em; }
+:root[data-skin="ultrakill"] .badge { border-radius: 0; font: 700 11.5px var(--font); text-transform: uppercase; letter-spacing: .07em; }
 :root[data-skin="ultrakill"] .bar { border-radius: 0; height: 10px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); }
 :root[data-skin="ultrakill"] .bar i { border-radius: 0; background-image: repeating-linear-gradient(90deg, transparent 0 9px, rgba(0,0,0,.5) 9px 11px), linear-gradient(90deg, #e60000, #ff1a1a); }
 :root[data-skin="ultrakill"] .bar.mid i { background-image: repeating-linear-gradient(90deg, transparent 0 9px, rgba(0,0,0,.5) 9px 11px), linear-gradient(90deg, #ff7a00, #ffb020); }
 :root[data-skin="ultrakill"] .bar.hi i { background-image: repeating-linear-gradient(90deg, transparent 0 9px, rgba(0,0,0,.5) 9px 11px), linear-gradient(90deg, #ff0000, #ff5347); }
-:root[data-skin="ultrakill"] pre.log { border-radius: 0; background: #050405; border: 1px solid rgba(255,255,255,.18); font-family: var(--hud); font-size: 12px; color: #efe9e4; }
+:root[data-skin="ultrakill"] pre.log { border-radius: 0; background: #050405; border: 1px solid rgba(255,255,255,.18); font-family: var(--mono); font-size: 12px; color: #efe9e4; }
 :root[data-skin="ultrakill"] pre.log .h { color: var(--accent-2); }
 :root[data-skin="ultrakill"] pre.log .e { color: var(--bad); }
 :root[data-skin="ultrakill"] pre.log .k { color: var(--ok); }
@@ -348,7 +356,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-bg);
 :root[data-skin="ultrakill"] table.zm tr:hover td { background: rgba(255,0,0,.05); }
 :root[data-skin="ultrakill"] table.zm tr.best td { background: rgba(255,184,0,.10); }
 :root[data-skin="ultrakill"] table.zm td { border-bottom-color: var(--line); }
-:root[data-skin="ultrakill"] .toast { border-radius: 0; background: #0a0809; border: 1px solid rgba(255,255,255,.25); border-left: 4px solid #ff0000; font-family: var(--hud); font-weight: 700; box-shadow: none; }
+:root[data-skin="ultrakill"] .toast { border-radius: 0; background: #0a0809; border: 1px solid rgba(255,255,255,.25); border-left: 4px solid #ff0000; font-family: var(--font); font-weight: 700; box-shadow: none; }
 :root[data-skin="ultrakill"] .toast.ok { border-left-color: var(--ok); }
 :root[data-skin="ultrakill"] .toast.ok::before { content: "+ "; color: var(--ok); font-family: var(--hud); }
 :root[data-skin="ultrakill"] .toast.err { border-left-color: var(--bad); }

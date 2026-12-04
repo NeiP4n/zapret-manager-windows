@@ -37,6 +37,11 @@ const (
 // PipeName is the host's control pipe (one host per machine).
 const PipeName = `\\.\pipe\ZapretManagerCtl`
 
+// pipeName is what createPipe/Call actually dial. It is a var only
+// so the Windows round-trip test can serve a private pipe instead
+// of the production name (1.3.11).
+var pipeName = PipeName
+
 type Request struct {
 	Cmd string `json:"cmd"`
 }

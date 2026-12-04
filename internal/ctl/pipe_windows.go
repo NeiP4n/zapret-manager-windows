@@ -2,6 +2,7 @@ package ctl
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unsafe"
@@ -62,7 +63,7 @@ func pipeSecurityAttributes() (*windows.SecurityAttributes, uintptr, error) {
 }
 
 func createPipe(first bool) (windows.Handle, error) {
-	name, err := windows.UTF16PtrFromString(PipeName)
+	name, err := windows.UTF16PtrFromString(pipeName)
 	if err != nil {
 		return 0, err
 	}
@@ -81,18 +82,28 @@ func createPipe(first bool) (windows.Handle, error) {
 }
 
 // readLine reads one '\n'-terminated line (bounded) from the pipe.
+// The protocol is one line per connection in each direction, so a
+// chunked read may drop bytes past the newline — there are none by
+// design. It used to read ONE BYTE per ReadFile; that slow drain is
+// half of the 1.3.11 defect (see serveOne): hundreds of syscalls
+// against a server that disconnects the moment it has written.
 func readLine(h windows.Handle) (string, error) {
 	var sb strings.Builder
-	buf := make([]byte, 1)
+	buf := make([]byte, 4096)
 	for sb.Len() < 8192 {
 		var n uint32
 		if err := windows.ReadFile(h, buf, &n, nil); err != nil {
 			return sb.String(), err
 		}
-		if n == 0 || buf[0] == '\n' {
+		if n == 0 {
 			return sb.String(), nil
 		}
-		sb.WriteByte(buf[0])
+		chunk := buf[:n]
+		if i := strings.IndexByte(string(chunk), '\n'); i >= 0 {
+			sb.Write(chunk[:i])
+			return sb.String(), nil
+		}
+		sb.Write(chunk)
 	}
 	return sb.String(), nil
 }
@@ -108,12 +119,13 @@ func writeAll(h windows.Handle, b []byte) error {
 	return nil
 }
 
+// serveOne handles ONE connection on h. It does NOT disconnect or
+// close h — serveConn owns the handle's whole lifecycle, so a
+// watchdog can force the handle shut exactly once.
 func serveOne(h windows.Handle) {
-	defer windows.CloseHandle(h)
 	if err := windows.ConnectNamedPipe(h, nil); err != nil && err != windows.Errno(535) {
 		return // ERROR_PIPE_CONNECTED (535): the client was already there
 	}
-	defer windows.DisconnectNamedPipe(h)
 	line, err := readLine(h)
 	if err != nil && line == "" {
 		return
@@ -123,7 +135,54 @@ func serveOne(h windows.Handle) {
 		return
 	}
 	out, _ := json.Marshal(Handle(req))
-	_ = writeAll(h, append(out, '\n'))
+	if err := writeAll(h, append(out, '\n')); err != nil {
+		return
+	}
+	// THE 1.3.11 ROOT CAUSE: DisconnectNamedPipe DISCARDS whatever
+	// the client has not read yet. The old code disconnected the
+	// moment WriteFile returned, while the companion drains the
+	// response slowly (it used to read byte-by-byte) — it got a
+	// few bytes, then ERROR_BROKEN_PIPE and a truncated JSON, so
+	// EVERY status call failed and the tray painted «канал
+	// управления недоступен» forever, with connect and ACL fine.
+	// FlushFileBuffers blocks until the client has actually read
+	// everything (or gone away) — the only safe point to hang up.
+	// Its own hang risk (a client that never reads) is bounded by
+	// serveConn's watchdog.
+	_ = windows.FlushFileBuffers(h)
+}
+
+// serveConnDeadline bounds one connection's whole service. A
+// client that connects and then never sends (or never reads) used
+// to mute the channel for the host's entire life: Serve is a
+// single loop with one connection at a time (1.3.11).
+const serveConnDeadline = 45 * time.Second
+
+// serveConn runs serveOne under the watchdog and then releases
+// the handle. On timeout it disconnects and closes the handle —
+// that fails serveOne's blocked pipe call and frees the loop; a
+// short grace lets the goroutine actually exit before the next
+// instance is created.
+func serveConn(h windows.Handle) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveOne(h)
+	}()
+	select {
+	case <-done:
+	case <-time.After(serveConnDeadline):
+		app.Logf("ctl: соединение канала управления превысило %v — принудительно закрываю", serveConnDeadline)
+	}
+	windows.DisconnectNamedPipe(h)
+	windows.CloseHandle(h)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		// serveOne is stuck in Handle itself, not in pipe I/O.
+		// Serve the next connection anyway — a permanently dead
+		// channel is worse than a late, duplicate status answer.
+	}
 }
 
 // Serve accepts tray commands until the process ends. Run it in a
@@ -148,13 +207,21 @@ func Serve() {
 		}
 		failed = false
 		first = false
-		serveOne(h)
+		serveConn(h)
 	}
 }
 
+// callTimeout bounds the whole write+read exchange once the
+// connection is up. It did not exist (1.3.11): Call blocked in
+// readLine forever when the host accepted and then never answered,
+// and the companion — which polls synchronously — froze on that
+// one call for life. Generous on purpose: engine toggles executed
+// host-side can legitimately take seconds.
+const callTimeout = 30 * time.Second
+
 // Call sends one command to the host's pipe and returns its response.
 func Call(req Request) (Response, error) {
-	name, err := windows.UTF16PtrFromString(PipeName)
+	name, err := windows.UTF16PtrFromString(pipeName)
 	if err != nil {
 		return Response{}, err
 	}
@@ -181,13 +248,42 @@ func Call(req Request) (Response, error) {
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
-	defer windows.CloseHandle(h)
+	// The exchange runs in a goroutine so the read can be bounded:
+	// on timeout the handle is closed (that fails the goroutine's
+	// pending ReadFile) and its result is drained — the handle is
+	// closed exactly once, here, on every path.
+	type result struct {
+		resp Response
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := exchange(h, req)
+		resCh <- result{resp, err}
+	}()
+	select {
+	case res := <-resCh:
+		windows.CloseHandle(h)
+		return res.resp, res.err
+	case <-time.After(callTimeout):
+		windows.CloseHandle(h)
+		<-resCh
+		return Response{}, errors.New("канал управления не отвечает")
+	}
+}
+
+// exchange is Call's write+read half (no handle lifecycle).
+func exchange(h windows.Handle, req Request) (Response, error) {
 	out, _ := json.Marshal(req)
 	if err := writeAll(h, append(out, '\n')); err != nil {
 		return Response{}, err
 	}
 	line, err := readLine(h)
-	if err != nil && line == "" {
+	if err != nil {
+		// A truncated line is not a response: report the read
+		// failure itself. The old code fell through to Unmarshal
+		// and blamed JSON («unexpected end of JSON input»), which
+		// hid the 1.3.11 disconnect defect behind a parser error.
 		return Response{}, err
 	}
 	var resp Response
