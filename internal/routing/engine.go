@@ -526,14 +526,15 @@ func Generate(c Config) (M, error) {
 		vpnGroupLive = len(grps) > 0
 		proxies = append(proxies, pxs...)
 		groups = append(groups, grps...)
+		bk := c.activeBuckets() // switched-off entries give no rules (1.3.13)
 		targets := []struct {
 			list   string
 			target string
 			on     bool
 		}{
-			{c.VPN.Buckets.VPN, vpnGroup, len(grps) > 0}, // no group → no rule (mihomo -t)
-			{c.VPN.Buckets.Zapret, "DIRECT", true},
-			{c.VPN.Buckets.Direct, "DIRECT", true},
+			{bk.VPN, vpnGroup, len(grps) > 0}, // no group → no rule (mihomo -t)
+			{bk.Zapret, "DIRECT", true},
+			{bk.Direct, "DIRECT", true},
 		}
 		hasProc := false
 		for _, t := range targets {

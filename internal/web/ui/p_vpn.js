@@ -123,14 +123,67 @@ function vpnNodesHTML(st, sel) {
   return h;
 }
 
+// Bucket editor (1.3.13): rows instead of raw textareas. Each entry
+// carries an on/off switch — a switched-off entry stays in the list
+// but gives no rule until switched back on, so nothing has to be
+// deleted and retyped. Edits are local (vpnBkState) until «Сохранить
+// и применить»; the app picker below saves immediately, as before.
+let vpnBkState = null, vpnBkDirty = false;
+
+function vpnBkInit(st) {
+  const parse = (txt, offTxt) => {
+    const offKeys = new Set((offTxt || '').split('\n').map(s => s.trim().toLowerCase()).filter(Boolean));
+    return (txt || '').split('\n').map(s => s.trim()).filter(Boolean)
+      .map(text => ({ text, on: !offKeys.has(text.toLowerCase()) }));
+  };
+  const b = st.buckets || {}, o = st.buckets_off || {};
+  vpnBkState = { vpn: parse(b.vpn, o.vpn), direct: parse(b.direct, o.direct), zapret: parse(b.zapret, o.zapret) };
+  vpnBkDirty = false;
+}
+
+const vpnBkPlaceholders = { vpn: 'youtube.com или openai.com', direct: 'sberbank.ru или gosuslugi.ru', zapret: 'rutracker.org или spotify.exe' };
+
+function vpnBkEditor(b) {
+  const rows = vpnBkState[b].map((e, i) => `<div class="zm-row"${e.on ? '' : ' style="opacity:.55"'}>
+      <span class="mono" style="word-break:break-all">${esc(e.text)}</span>
+      <span class="right" style="display:inline-flex;gap:6px;align-items:center">
+        <label class="switch" title="${e.on ? 'Включено' : 'Выключено'}"><input type="checkbox" data-chg="vpnBkTog" data-bucket="${b}" data-i="${i}" ${e.on ? 'checked' : ''}><i></i></label>
+        ${btn('vpnBkDel', '✕', 'sm dng', { bucket: b, i })}
+      </span></div>`).join('');
+  return `<div class="field"><span>${vpnBucketNames[b]}</span>
+    <div>${rows || '<p class="empty">Пока пусто</p>'}</div>
+    <div style="display:flex;gap:6px"><input type="text" id="bkAdd-${b}" placeholder="${vpnBkPlaceholders[b]}" style="flex:1">${btn('vpnBkAdd', 'Добавить', 'sm', { bucket: b })}</div>
+    <div>${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: b })}</div></div>`;
+}
+
+function vpnBkPayload() {
+  const ser = b => vpnBkState[b].map(e => e.text).join('\n');
+  const serOff = b => vpnBkState[b].filter(e => !e.on).map(e => e.text).join('\n');
+  return {
+    buckets: { vpn: ser('vpn'), direct: ser('direct'), zapret: ser('zapret') },
+    off: { vpn: serOff('vpn'), direct: serOff('direct'), zapret: serOff('zapret') },
+  };
+}
+
+function vpnBkSave(mode) {
+  vpnBkDirty = false;
+  ZM.call('vpn_buckets', vpnBkPayload(), { title: 'Маршрутизация', mode });
+}
+
+function vpnBkRerender(st) {
+  const e = document.getElementById('vpnBuckets');
+  if (e && vpnBkState) e.innerHTML = vpnBucketsHTML(st);
+}
+
 function vpnBucketsHTML(st) {
+  if (!vpnBkState) vpnBkInit(st);
   let h = '';
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
-  h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
+  h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Выключатель справа отключает строку, не удаляя её: выключенная не работает, пока не включите обратно. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
     <div class="zm-cards c3" style="display:grid;gap:10px">
-      <div>${field('Через VPN', `<textarea class="mono" id="bkV" style="min-height:110px" placeholder="youtube.com&#10;openai.com">${esc(st.buckets.vpn)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'vpn' })}</div></div>
-      <div>${field('Напрямую', `<textarea class="mono" id="bkD" style="min-height:110px" placeholder="sberbank.ru&#10;gosuslugi.ru">${esc(st.buckets.direct)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'direct' })}</div></div>
-      <div>${field('Через Zapret', `<textarea class="mono" id="bkZ" style="min-height:110px" placeholder="rutracker.org&#10;spotify.exe">${esc(st.buckets.zapret)}</textarea>`)}<div style="margin-top:6px">${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: 'zapret' })}</div></div>
+      <div>${vpnBkEditor('vpn')}</div>
+      <div>${vpnBkEditor('direct')}</div>
+      <div>${vpnBkEditor('zapret')}</div>
     </div>
     <div id="appPicker"></div>
     <div class="zm-actions">${btn('vpnBucketsSave', 'Сохранить и применить', 'pri')}</div>`;
@@ -141,24 +194,19 @@ function vpnBucketsHTML(st) {
 }
 
 // ---- app picker (1.3.6): one shared panel under the buckets ---------
-// A click toggles the program's exe line in the target bucket's
-// textarea and saves through the same vpn_buckets call as typing.
+// A click toggles the program's exe entry in the target bucket's
+// editor state and saves through the same vpn_buckets call as the
+// «Сохранить и применить» button.
 
 const vpnBucketNames = { vpn: 'Через VPN', direct: 'Напрямую', zapret: 'Через Zapret' };
-const vpnBucketIDs = { vpn: 'bkV', direct: 'bkD', zapret: 'bkZ' };
 let vpnAppsCache = null, vpnPickerBucket = null;
 
-function vpnBucketLines(id) {
-  const e = document.getElementById(id);
-  return e ? e.value.split('\n').map(s => s.trim()).filter(Boolean) : [];
-}
-
 function appPickerHTML() {
-  if (!vpnPickerBucket || !vpnAppsCache) return '';
+  if (!vpnPickerBucket || !vpnAppsCache || !vpnBkState) return '';
   const target = vpnPickerBucket;
   const inBucket = {};
-  for (const b of Object.keys(vpnBucketIDs)) {
-    for (const l of vpnBucketLines(vpnBucketIDs[b])) inBucket[l.toLowerCase()] = b;
+  for (const b of Object.keys(vpnBucketNames)) {
+    for (const e of vpnBkState[b]) inBucket[e.text.toLowerCase()] = b;
   }
   const rowHTML = (exe, title, sub, running) => {
     const here = inBucket[exe.toLowerCase()] === target;
@@ -215,6 +263,7 @@ ZM.page('vpn', {
     ? (d.routing.running ? 'ok' : 'bad') : '',
   async render() {
     const st = this.st = await ZM.api('vpn_status');
+    vpnBkState = null; vpnPickerBucket = null; // fresh editor state per visit
     this.selCountry = undefined;
     let h = `<div id="vpnTop">${vpnTopHTML(st)}</div>`;
     h += card('Добавить подписку', `
@@ -241,7 +290,7 @@ ZM.page('vpn', {
     set('vpnSubs', vpnSubsHTML(st));
     set('vpnNodes', vpnNodesHTML(st, this.selCountry));
     const bw = document.getElementById('vpnBuckets');
-    if (bw && !bw.contains(document.activeElement)) bw.innerHTML = vpnBucketsHTML(st);
+    if (bw && !vpnBkDirty && !vpnPickerBucket && !bw.contains(document.activeElement)) { vpnBkState = null; bw.innerHTML = vpnBucketsHTML(st); }
   },
   act: Object.assign({}, rtActs, {
     vpnOnOff(b) { ZM.call('vpn_enable', { on: b.checked }, { title: 'VPN', mode: 'quiet', busy: b }); },
@@ -302,8 +351,24 @@ ZM.page('vpn', {
       catch (e) { ZM.toast(e.message, 'err'); }
       await this.update();
     },
-    vpnBucketsSave() {
-      ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация', mode: 'auto' });
+    vpnBucketsSave() { vpnBkSave('auto'); },
+    vpnBkTog(b) {
+      const e = vpnBkState && vpnBkState[b.dataset.bucket][+b.dataset.i];
+      if (e) { e.on = b.checked; vpnBkDirty = true; vpnBkRerender(this.st); }
+    },
+    vpnBkDel(b) {
+      if (!vpnBkState) return;
+      vpnBkState[b.dataset.bucket].splice(+b.dataset.i, 1);
+      vpnBkDirty = true;
+      vpnBkRerender(this.st);
+    },
+    vpnBkAdd(b) {
+      const inp = document.getElementById('bkAdd-' + b.dataset.bucket);
+      const v = inp ? inp.value.trim() : '';
+      if (!v) { ZM.toast('Впишите сайт или программу', 'err'); return; }
+      vpnBkState[b.dataset.bucket].push({ text: v, on: true });
+      vpnBkDirty = true;
+      vpnBkRerender(this.st);
     },
     async vpnPickApp(b) {
       vpnPickerBucket = b.dataset.bucket;
@@ -326,15 +391,14 @@ ZM.page('vpn', {
       if (e) e.innerHTML = '';
     },
     vpnAppToggle(b) {
-      const id = vpnBucketIDs[b.dataset.bucket];
-      const ta = document.getElementById(id);
-      if (!ta) return;
+      if (!vpnBkState) return;
+      const list = vpnBkState[b.dataset.bucket];
       const exe = b.dataset.exe;
-      let lines = ta.value.split('\n').map(s => s.trim()).filter(Boolean);
-      if (lines.some(l => l.toLowerCase() === exe.toLowerCase())) lines = lines.filter(l => l.toLowerCase() !== exe.toLowerCase());
-      else lines.push(exe);
-      ta.value = lines.join('\n');
-      ZM.call('vpn_buckets', { buckets: { vpn: val('bkV'), direct: val('bkD'), zapret: val('bkZ') } }, { title: 'Маршрутизация', mode: 'quiet' });
+      const i = list.findIndex(e => e.text.toLowerCase() === exe.toLowerCase());
+      if (i >= 0) list.splice(i, 1);
+      else list.push({ text: exe, on: true });
+      vpnBkSave('quiet');
+      vpnBkRerender(this.st);
       const e = document.getElementById('appPicker');
       if (e) e.innerHTML = appPickerHTML();
     },

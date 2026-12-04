@@ -891,7 +891,11 @@ func register() {
 			if err := a.Into("buckets", &b); err != nil {
 				return err
 			}
-			return routing.VPNSetBuckets(j.Ctx(), b)
+			// off (1.3.13): the switched-off entries. Optional — a
+			// caller that sends none means «everything on».
+			var off routing.VPNBuckets
+			_ = a.Into("off", &off)
+			return routing.VPNSetBuckets(j.Ctx(), b, off)
 		})
 	})
 	reg("vpn_auto", func(ctx context.Context, a Args) (any, error) {

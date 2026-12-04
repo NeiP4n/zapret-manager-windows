@@ -477,13 +477,14 @@ func ExplainRouteProg(target, program string) Explain {
 		r.Route, r.Reason = "напрямую", "приватный диапазон — всегда напрямую"
 		return r
 	}
+	bk := c.activeBuckets() // switched-off entries explain nothing (1.3.13)
 	snap := LoadForeignSnapshot()
 	if prog != "" && !c.ForeignVPNOff {
 		for _, exe := range snap.Exes {
 			if strings.EqualFold(exe, prog) {
 				r.Route = "напрямую"
 				r.Reason = "другой VPN (" + foreignName(exe) + ") — всегда напрямую, автоматически"
-				if c.VPN.Enabled && (bucketHasProg(c.VPN.Buckets.VPN, prog) || bucketHasProg(c.VPN.Buckets.Zapret, prog) || bucketHasProg(c.VPN.Buckets.Direct, prog)) {
+				if c.VPN.Enabled && (bucketHasProg(bk.VPN, prog) || bucketHasProg(bk.Zapret, prog) || bucketHasProg(bk.Direct, prog)) {
 					r.Reason += "; ваша строка в списке ниже не сработает — это правило стоит раньше списков"
 				}
 				return r
@@ -496,7 +497,7 @@ func ExplainRouteProg(target, program string) Explain {
 		// the VPN bucket exists only when its group does (len(grps) > 0)
 		_, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
 		vpnGroupLive = len(grps) > 0
-		if matchBucket(c.VPN.Buckets.VPN, t, ip, prog) {
+		if matchBucket(bk.VPN, t, ip, prog) {
 			if len(grps) > 0 {
 				r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
 			} else {
@@ -504,11 +505,11 @@ func ExplainRouteProg(target, program string) Explain {
 			}
 			return r
 		}
-		if matchBucket(c.VPN.Buckets.Zapret, t, ip, prog) {
+		if matchBucket(bk.Zapret, t, ip, prog) {
 			r.Route, r.Reason = "Zapret", "список «Через Zapret» на странице VPN — напрямую, а Zapret обрабатывает трафик сам"
 			return r
 		}
-		if matchBucket(c.VPN.Buckets.Direct, t, ip, prog) {
+		if matchBucket(bk.Direct, t, ip, prog) {
 			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN"
 			return r
 		}

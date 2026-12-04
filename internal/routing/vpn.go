@@ -58,6 +58,13 @@ type VPNConfig struct {
 	AutoUpdate string     `json:"auto_update"` // "" | 6h | 12h | 24h
 	LastAuto   int64      `json:"last_auto"`
 	Buckets    VPNBuckets `json:"buckets"`
+	// BucketsOff (1.3.13): the bucket entries the user switched off —
+	// the same line format as Buckets, matched case-insensitively.
+	// A parallel list (not a flag on the entry) keeps the storage a
+	// plain string list: old configs simply have no off-list, which
+	// migrates losslessly to «everything on», and the routing.json
+	// file — hence every .zmb backup — carries the state as-is.
+	BucketsOff VPNBuckets `json:"buckets_off"`
 	// BucketWarnings holds the unrecognized lines of the last bucket save
 	// so the page can show them after the apply job finishes.
 	BucketWarnings []string `json:"bucket_warnings,omitempty"`
@@ -1108,6 +1115,74 @@ func bucketRules(list, target string) (rules []string, hasProc bool) {
 	return
 }
 
+// bucketOffKeys normalizes an off-list into a lookup set: entries
+// match by trimmed, case-folded line text (domains are case-folded by
+// normDomain at rule time, program names compare EqualFold too).
+func bucketOffKeys(off string) map[string]bool {
+	m := map[string]bool{}
+	for _, l := range splitLines(off) {
+		m[strings.ToLower(strings.TrimSpace(l))] = true
+	}
+	return m
+}
+
+// activeList returns the bucket list with the switched-off entries
+// removed — the only view generation and ExplainRoute may use (1.3.13).
+func activeList(list, off string) string {
+	if strings.TrimSpace(off) == "" {
+		return list
+	}
+	offKeys := bucketOffKeys(off)
+	var keep []string
+	for _, l := range splitLines(list) {
+		if !offKeys[strings.ToLower(strings.TrimSpace(l))] {
+			keep = append(keep, l)
+		}
+	}
+	return strings.Join(keep, "\n")
+}
+
+// activeBuckets applies the off-lists of all three buckets.
+func (c Config) activeBuckets() VPNBuckets {
+	return VPNBuckets{
+		VPN:    activeList(c.VPN.Buckets.VPN, c.VPN.BucketsOff.VPN),
+		Direct: activeList(c.VPN.Buckets.Direct, c.VPN.BucketsOff.Direct),
+		Zapret: activeList(c.VPN.Buckets.Zapret, c.VPN.BucketsOff.Zapret),
+	}
+}
+
+// validateBucketsOff cleans the off-lists against the already-cleaned
+// buckets: an off entry survives only while its line is a valid entry
+// of the same bucket (a deleted or edited line drops its off state
+// with it). Survivors take the bucket line's own spelling, so the
+// page can pair them back up exactly.
+func validateBucketsOff(b, off VPNBuckets) VPNBuckets {
+	cleanOne := func(list, offList string) string {
+		if strings.TrimSpace(offList) == "" {
+			return ""
+		}
+		byKey := map[string]string{}
+		for _, l := range splitLines(list) {
+			byKey[strings.ToLower(strings.TrimSpace(l))] = strings.TrimSpace(l)
+		}
+		var keep []string
+		seen := map[string]bool{}
+		for _, l := range splitLines(offList) {
+			k := strings.ToLower(strings.TrimSpace(l))
+			if main, ok := byKey[k]; ok && !seen[k] {
+				keep = append(keep, main)
+				seen[k] = true
+			}
+		}
+		return strings.Join(keep, "\n")
+	}
+	return VPNBuckets{
+		VPN:    cleanOne(b.VPN, off.VPN),
+		Direct: cleanOne(b.Direct, off.Direct),
+		Zapret: cleanOne(b.Zapret, off.Zapret),
+	}
+}
+
 // validateBuckets cleans the three lists and reports unrecognized lines.
 func validateBuckets(b VPNBuckets) (VPNBuckets, []string) {
 	clean := func(list string) string {
@@ -1133,14 +1208,16 @@ func validateBuckets(b VPNBuckets) (VPNBuckets, []string) {
 	return VPNBuckets{VPN: clean(b.VPN), Direct: clean(b.Direct), Zapret: clean(b.Zapret)}, warnings
 }
 
-// VPNSetBuckets saves the three routing lists and applies them; the
-// unrecognized lines are kept in the config for the page to display.
-func VPNSetBuckets(ctx context.Context, b VPNBuckets) error {
+// VPNSetBuckets saves the three routing lists with their off-lists
+// (1.3.13) and applies them; the unrecognized lines are kept in the
+// config for the page to display.
+func VPNSetBuckets(ctx context.Context, b, off VPNBuckets) error {
 	clean, warnings := validateBuckets(b)
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
 	c.VPN.Buckets = clean
+	c.VPN.BucketsOff = validateBucketsOff(clean, off)
 	c.VPN.BucketWarnings = warnings
 	return apply(ctx, c, nil)
 }
@@ -1362,6 +1439,7 @@ type VPNStatusInfo struct {
 	SelectionLost  bool          `json:"selection_lost"`
 	AutoUpdate     string        `json:"auto_update"`
 	Buckets        VPNBuckets    `json:"buckets"`
+	BucketsOff     VPNBuckets    `json:"buckets_off"`
 	BucketWarnings []string      `json:"bucket_warnings,omitempty"`
 	Subs           []VPNSub      `json:"subs"`
 	Nodes          []VPNNodeView `json:"nodes"`
@@ -1385,6 +1463,7 @@ func VPNStatus() VPNStatusInfo {
 		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
 		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
 		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
+		BucketsOff: c.VPN.BucketsOff,
 		BucketWarnings: c.VPN.BucketWarnings,
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
