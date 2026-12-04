@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -59,7 +60,7 @@ func Install(j *app.Job) error {
 		return err
 	}
 	defer os.Remove(tmp)
-	osx.ProcStop(procName)
+	stopEngine()
 	if _, err := app.Unzip(tmp, Dir(), func(n string) string {
 		if strings.HasSuffix(strings.ToLower(n), ".exe") {
 			return "mihomo.exe"
@@ -124,7 +125,7 @@ func InstallUI(j *app.Job) error {
 }
 
 func Remove(j *app.Job) error {
-	osx.ProcStop(procName)
+	stopEngine()
 	app.Remove(Dir(), warpKeysPath(), vpnDir())
 	mu.Lock()
 	_ = save(Config{})
@@ -813,7 +814,7 @@ func Restart() error {
 	// it via Config.Foreign below.
 	snap := RefreshForeign()
 	if app.S().DirectAll { // «Всё напрямую» (П11)
-		osx.ProcStop(procName)
+		stopEngine()
 		return nil
 	}
 	mu.Lock()
@@ -822,7 +823,7 @@ func Restart() error {
 	c.Foreign = &snap
 	mode := c.mode()
 	if mode == "off" || !Installed() {
-		osx.ProcStop(procName)
+		stopEngine()
 		return nil
 	}
 	conf := genConf()
@@ -850,11 +851,48 @@ func Restart() error {
 			return fmt.Errorf("mihomo отклонил конфигурацию: %s", lastLines(out, 4))
 		}
 	}
+	// No second instance: a stray from an earlier race would keep the
+	// controller port and the TUN, and the new process would start
+	// deaf (1.3.12). ProcStart stops the tracked one itself.
+	sweepStrays()
 	if err := osx.ProcStart(osx.ProcSpec{Name: procName, Exe: exe(), Args: args, Dir: Dir(), Restart: true}); err != nil {
 		return err
 	}
 	go applyPins(c)
 	return nil
+}
+
+// strayPids lists processes running our mihomo exe; killPid terminates
+// one. Variables so tests can stub them (the live lister needs Windows
+// process APIs).
+var (
+	strayPids = func() []int { return osx.PidsByPath(exe()) }
+	killPid   = osx.KillPID
+)
+
+// sweepStrays kills mihomo processes this host does not supervise. A
+// start/stop race inside one host once left an untracked mihomo holding
+// the controller port and the TUN while every later stop killed only
+// the tracked sibling (1.3.12, JEKA 2026-12-04: pids 1248/12348, same
+// parent). The supervised process is excluded — callers sweep around
+// starts and stops, never instead of ProcStop.
+func sweepStrays() {
+	tracked := osx.ProcStatus(procName).PID
+	for _, pid := range strayPids() {
+		if pid <= 0 || pid == tracked {
+			continue
+		}
+		app.Logf("routing: остановлен потерянный процесс mihomo (pid %d) — второй экземпляр не нужен", pid)
+		killPid(pid)
+	}
+}
+
+// stopEngine stops the supervised mihomo and sweeps any stray running
+// the same exe: a stop must finish the engine, not only the process
+// this host happens to track.
+func stopEngine() {
+	osx.ProcStop(procName)
+	sweepStrays()
 }
 
 func lastLines(s string, n int) string {
@@ -865,7 +903,7 @@ func lastLines(s string, n int) string {
 	return strings.Join(ls, " / ")
 }
 
-func Stop() { osx.ProcStop(procName) }
+func Stop() { stopEngine() }
 
 func Boot() {
 	if Installed() && Load().mode() != "off" {
@@ -891,11 +929,32 @@ func api(method, path string, body any, out any) error {
 	return apiCtx(context.Background(), method, path, body, out)
 }
 
-// apiCtx is api() with a caller context and a short per-call client: one
-// hanging controller call must not eat a whole readiness budget (the
-// shared client's 15 s timeout would). api() keeps its exact behaviour
-// for the existing callers by delegating with a background context.
-func apiCtx(ctx context.Context, method, path string, body any, out any) error {
+// ctrlTimeout bounds an ordinary controller call: one hanging call must
+// not eat a whole readiness budget (applyPins polls /version with it).
+const ctrlTimeout = 2 * time.Second
+
+// delayBudget bounds a delay-test call. Mihomo probes every group
+// member itself with a per-node timeout of 4 s and runs the probes in
+// parallel waves; with ~75 subscription nodes a healthy engine measured
+// ~4 s of wall time for one group test, and the worst case (several
+// waves plus DNS) sits an order of magnitude above ctrlTimeout — the
+// panel ping died at 2 s while mihomo was fine (1.3.12). 60 s covers
+// the worst case and still bounds a truly hung controller. Variable so
+// tests can shrink it.
+var delayBudget = 60 * time.Second
+
+// ctrlTransportError marks a controller call that never got an HTTP
+// response, so wrappers can word the failure honestly.
+type ctrlTransportError struct{ err error }
+
+func (e *ctrlTransportError) Error() string { return e.err.Error() }
+func (e *ctrlTransportError) Unwrap() error { return e.err }
+
+// doCtrl performs one controller call with an explicit client timeout.
+// A transport failure comes back as *ctrlTransportError (unwrapped by
+// apiCtx into the usual «mihomo не отвечает»); an HTTP error status is
+// a plain formatted error, exactly as before.
+func doCtrl(ctx context.Context, timeout time.Duration, method, path string, body any, out any) error {
 	c := Load()
 	var rd io.Reader
 	if body != nil {
@@ -905,9 +964,9 @@ func apiCtx(ctx context.Context, method, path string, body any, out any) error {
 	req, _ := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", c.CtrlPort, path), rd)
 	req.Header.Set("Authorization", "Bearer "+c.Secret)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}).Do(req)
+	resp, err := (&http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}).Do(req)
 	if err != nil {
-		return fmt.Errorf("mihomo не отвечает: %v", err)
+		return &ctrlTransportError{err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
@@ -918,6 +977,19 @@ func apiCtx(ctx context.Context, method, path string, body any, out any) error {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+// apiCtx is api() with a caller context and the short per-call budget:
+// one hanging controller call must not eat a whole readiness budget.
+// api() keeps its exact behaviour for the existing callers by
+// delegating with a background context.
+func apiCtx(ctx context.Context, method, path string, body any, out any) error {
+	err := doCtrl(ctx, ctrlTimeout, method, path, body, out)
+	var te *ctrlTransportError
+	if errors.As(err, &te) {
+		return fmt.Errorf("mihomo не отвечает: %v", te.err)
+	}
+	return err
 }
 
 type Node struct {
@@ -992,8 +1064,35 @@ func selectCtx(ctx context.Context, group, node string) error {
 
 func TestDelay(group string) (map[string]int, error) {
 	out := map[string]int{}
-	err := api("GET", "/group/"+url.PathEscape(group)+"/delay?url="+url.QueryEscape("https://www.gstatic.com/generate_204")+"&timeout=4000", nil, &out)
-	return out, err
+	err := doCtrl(context.Background(), delayBudget, "GET", "/group/"+url.PathEscape(group)+"/delay?url="+url.QueryEscape("https://www.gstatic.com/generate_204")+"&timeout=4000", nil, &out)
+	if err == nil {
+		return out, nil
+	}
+	var te *ctrlTransportError
+	if errors.As(err, &te) {
+		if isTimeoutErr(te.err) {
+			// The controller is probably still probing: /version
+			// answers instantly even while a group test is running.
+			// If it answers, the honest failure is the wait, not a
+			// dead mihomo (1.3.12).
+			var v struct {
+				Version string `json:"version"`
+			}
+			if api("GET", "/version", nil, &v) == nil {
+				return nil, fmt.Errorf("проверка серверов заняла слишком много времени — попробуйте ещё раз")
+			}
+		}
+		return nil, fmt.Errorf("mihomo не отвечает: %v", te.err)
+	}
+	return nil, err
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ue *url.Error
+	return errors.As(err, &ue) && ue.Timeout()
 }
 
 func RefreshProviders() error {

@@ -41,13 +41,23 @@ type proc struct {
 var (
 	procMu sync.Mutex
 	procs  = map[string]*proc{}
+	// procLifeMu serializes whole start/stop operations. Without it two
+	// concurrent ProcStarts for one name could both pass ProcStop before
+	// either registered its entry: the second registration overwrote the
+	// first in procs, and the first process became an untracked orphan
+	// that no later stop could kill (1.3.12, JEKA 2026-12-04: two
+	// mihomo from one host, the elder holding the ports). Lock order is
+	// always procLifeMu → procMu.
+	procLifeMu sync.Mutex
 )
 
 func LogPath(name string) string { return app.P("logs", name+".log") }
 
 // ProcStart (re)starts a supervised process.
 func ProcStart(spec ProcSpec) error {
-	ProcStop(spec.Name)
+	procLifeMu.Lock()
+	defer procLifeMu.Unlock()
+	procStopLocked(spec.Name)
 	if !app.Exists(spec.Exe) && !app.Dev {
 		return fmt.Errorf("не найден %s — переустановите компонент", filepath.Base(spec.Exe))
 	}
@@ -155,10 +165,24 @@ func (p *proc) watch() {
 		if backoff < 60*time.Second {
 			backoff *= 2
 		}
+		// Relaunch only while this entry is still the registered one
+		// and not being stopped: a replaced entry's process belongs to
+		// its successor, and resurrecting ours would recreate the
+		// two-instance split the lifecycle lock exists to prevent.
+		procLifeMu.Lock()
 		procMu.Lock()
-		p.restarts++
+		own := procs[p.spec.Name] == p && !p.stopping && !p.running
+		if own {
+			p.restarts++
+		}
 		procMu.Unlock()
-		if err := p.launch(); err != nil {
+		if !own {
+			procLifeMu.Unlock()
+			return
+		}
+		err := p.launch()
+		procLifeMu.Unlock()
+		if err != nil {
 			procMu.Lock()
 			p.lastErr = err.Error()
 			procMu.Unlock()
@@ -167,6 +191,13 @@ func (p *proc) watch() {
 }
 
 func ProcStop(name string) {
+	procLifeMu.Lock()
+	defer procLifeMu.Unlock()
+	procStopLocked(name)
+}
+
+// procStopLocked is ProcStop with procLifeMu already held.
+func procStopLocked(name string) {
 	procMu.Lock()
 	p := procs[name]
 	if p == nil {
@@ -231,6 +262,8 @@ func ProcRunning(name string) bool { return ProcStatus(name).Running }
 // elapsed time is logged so the shutdown budget is measurable on a live
 // machine instead of guessed.
 func StopAll() {
+	procLifeMu.Lock()
+	defer procLifeMu.Unlock()
 	procMu.Lock()
 	var names []string
 	for n := range procs {
@@ -243,7 +276,7 @@ func StopAll() {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
-			ProcStop(name)
+			procStopLocked(name)
 		}(n)
 	}
 	wg.Wait()

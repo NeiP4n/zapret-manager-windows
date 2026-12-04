@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,20 @@ func joinArgs(args []string) string {
 }
 
 // OpenURL opens a link in the default browser.
+// PidsByPath returns the PIDs of processes whose image path equals
+// path (case-insensitive). Candidates are pre-filtered by exe basename
+// from the process snapshot; a process whose image path cannot be
+// read is skipped — an unreadable path is not evidence it is ours.
+func PidsByPath(path string) []int {
+	var out []int
+	for _, pid := range Processes()[strings.ToLower(filepath.Base(path))] {
+		if strings.EqualFold(processImagePath(pid), path) {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
 func OpenURL(u string) {
 	verb, _ := windows.UTF16PtrFromString("open")
 	file, _ := windows.UTF16PtrFromString(u)

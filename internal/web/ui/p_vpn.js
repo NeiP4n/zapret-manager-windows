@@ -287,7 +287,7 @@ ZM.page('vpn', {
     },
     async vpnPing(b) {
       const old = b.innerHTML;
-      b.innerHTML = '<span class="spin"></span>';
+      b.innerHTML = '<span class="spin"></span> Проверяю…';
       try { await ZM.api('vpn_ping'); } catch (e) { ZM.toast(e.message, 'err'); }
       b.innerHTML = old; // the button lives outside the re-rendered containers
       await this.update();
