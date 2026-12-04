@@ -17,6 +17,7 @@ type SkinSlotDecl struct {
 	Kind       string   // назначение: background / portrait / logo / header / emblem
 	SteamCDN   string   // file name in the official Steam CDN library art; "" = not published there
 	SteamCache []string // candidate file names in the local Steam library cache
+	Builtin    string   // path under ui/ of the art shipped inside the binary ("" = none); served when the user has no file of his own (1.3.16)
 }
 
 type SkinDecl struct {
@@ -37,7 +38,7 @@ var skinDecls = []SkinDecl{
 		ID: "ultrakill", Name: "ULTRAKILL", Theme: "ultrakill", SteamAppID: "1229490",
 		Formats: skinImageFormats,
 		Slots: []SkinSlotDecl{
-			{ID: "bg", Label: "Фон", Kind: "background", SteamCDN: "library_hero.jpg", SteamCache: []string{"library_hero.jpg", "library_hero.png"}},
+			{ID: "bg", Label: "Фон", Kind: "background", SteamCDN: "library_hero.jpg", SteamCache: []string{"library_hero.jpg", "library_hero.png"}, Builtin: "art/uk-bg.jpg"},
 			{ID: "portrait", Label: "Портрет (боковая панель)", Kind: "portrait", SteamCDN: "library_600x900_2x.jpg", SteamCache: []string{"library_600x900.jpg", "library_600x900_2x.jpg", "library_capsule.jpg"}},
 			{ID: "logo", Label: "Логотип", Kind: "logo", SteamCDN: "logo.png", SteamCache: []string{"logo.png"}},
 			{ID: "header", Label: "Шапка", Kind: "header", SteamCDN: "header.jpg", SteamCache: []string{"header.jpg", "library_header.jpg"}},

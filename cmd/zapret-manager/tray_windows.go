@@ -375,6 +375,11 @@ func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
 }
 
 func trayLoop(b trayBackend) {
+	// 1.3.16: the tray is the program's permanent resident in the
+	// user's session — the right place to tell the shell once per
+	// version that the exe's icon changed (updated installs kept the
+	// generic placeholder from the icon cache otherwise).
+	osx.RefreshIconCacheOnce(app.ExePath(), app.Version)
 	tray.backend = b
 	tray.started = time.Now()
 	hinst, _, _ := procGetModuleHandle.Call(0)

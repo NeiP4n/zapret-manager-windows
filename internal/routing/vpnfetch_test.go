@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/byetube"
 )
 
 // dropConn closes the connection without any response — the client sees
@@ -121,7 +124,7 @@ func TestFetchSubDoHClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _, err, _ := fetchCascade(context.Background(), u.String(), subDoHClient(u, []string{"127.0.0.1"}))
+	body, _, err, _ := fetchCascade(context.Background(), u.String(), app.IPPathClient(u, []string{"127.0.0.1"}))
 	if err != nil {
 		t.Fatalf("cascade over the DoH client: %v", err)
 	}
@@ -200,10 +203,16 @@ func TestFetchSubViaSOCKS(t *testing.T) {
 	defer good.Close()
 	socksAddr, closeSocks := fakeSOCKS5(t, strings.TrimPrefix(good.URL, "http://"))
 	defer closeSocks()
-	oldDoH, oldSocks := subDoHLookup, subSOCKSAddr
-	subDoHLookup = func(ctx context.Context, host string) []string { return nil }
-	subSOCKSAddr = func() string { return socksAddr }
-	defer func() { subDoHLookup, subSOCKSAddr = oldDoH, oldSocks }()
+	// 1.3.16: the path providers live in app.Paths (wired by core in
+	// production); the test wires its own — no encrypted-DNS rescue,
+	// the fake ByeDPI as path 3.
+	oldPaths := app.Paths
+	app.Paths = app.PathDeps{
+		LookupIPs: func(ctx context.Context, host string) []string { return nil },
+		SOCKSAddr: func() string { return socksAddr },
+		DialSOCKS: byetube.DialSOCKS5,
+	}
+	defer func() { app.Paths = oldPaths }()
 	body, _, err := fetchSub(context.Background(), drop.URL+"/sub")
 	if err != nil {
 		t.Fatalf("fetchSub via SOCKS: %v", err)
@@ -223,10 +232,12 @@ func TestFetchSubAllPathsDeadHumanError(t *testing.T) {
 		dropConn(w)
 	}))
 	defer srv.Close()
-	oldDoH, oldSocks := subDoHLookup, subSOCKSAddr
-	subDoHLookup = func(ctx context.Context, host string) []string { return nil }
-	subSOCKSAddr = func() string { return "" }
-	defer func() { subDoHLookup, subSOCKSAddr = oldDoH, oldSocks }()
+	oldPaths := app.Paths
+	app.Paths = app.PathDeps{
+		LookupIPs: func(ctx context.Context, host string) []string { return nil },
+		SOCKSAddr: func() string { return "" },
+	}
+	defer func() { app.Paths = oldPaths }()
 	_, _, err := fetchSub(context.Background(), srv.URL+"/sub")
 	if err == nil {
 		t.Fatal("expected an error")

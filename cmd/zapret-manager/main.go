@@ -270,6 +270,7 @@ func install() error {
 			}
 		}
 		createShortcuts(dst, false)
+		osx.NotifyIconRefresh(dst) // 1.3.16: the shell must re-read the (possibly new) exe art
 		// Console mode: no logon tray companion (the console hosts its
 		// own tray); drop a Run entry a service era may have left.
 		_ = osx.TrayRunRemove()
@@ -296,6 +297,7 @@ func install() error {
 		}
 	}
 	createShortcuts(dst, true)
+	osx.NotifyIconRefresh(dst) // 1.3.16: the shell must re-read the (possibly new) exe art
 	// Service mode: the tray companion starts at logon (1.3.6). The
 	// entry goes under the interactive user's hive (Р-14) — install()
 	// runs elevated and its own HKCU may be the UAC confirmer's.
@@ -330,8 +332,10 @@ func copyFile(src, dst string) error {
 // semantics (panel only) would silently do nothing visible while no
 // host runs. The shortcut's icon comes from the exe's own resource,
 // so a self-update that swaps the exe refreshes the shortcut art by
-// itself (Windows may still show the old art until its icon cache
-// notices the new file — a shell matter, not a shortcut one).
+// itself — once the shell's icon cache is told (1.3.16:
+// osx.NotifyIconRefresh after install, osx.RefreshIconCacheOnce in
+// the tray; without the tell, Win10's cache kept serving the generic
+// placeholder it memorised for this path in the pre-icon era).
 func createShortcuts(target string, withOpen bool) {
 	args := ""
 	if withOpen {

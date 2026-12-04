@@ -44,8 +44,6 @@ func Mirrored(u string) string {
 	return u
 }
 
-var httpClient = &http.Client{Timeout: 0}
-
 // Offline disables all downloads (tests).
 var Offline = os.Getenv("ZM_OFFLINE") != ""
 
@@ -60,7 +58,15 @@ func newReq(ctx context.Context, method, u string) (*http.Request, error) {
 	return r, nil
 }
 
-// Fetch downloads a URL into memory (small files: lists, configs, versions).
+// Fetch downloads a URL into memory (small files: lists, configs,
+// versions). Since 1.3.16 it walks the fallback paths like every
+// other download in the program (see fetch.go): until then this was
+// the last fetcher on the bare default client — no transport
+// timeouts of its own, no second path when the direct road died.
+// The caller's timeout now budgets EACH path (a dead path usually
+// fails in milliseconds; the budget only bites on a true stall).
+// Errors come back classified — the URL is stripped, as with the
+// subscription fetcher.
 func Fetch(ctx context.Context, u string, timeout time.Duration) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -68,21 +74,34 @@ func Fetch(ctx context.Context, u string, timeout time.Duration) ([]byte, error)
 	if Offline {
 		return nil, errOffline
 	}
-	c, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := newReq(c, "GET", Mirrored(u))
+	mu := Mirrored(u)
+	var body []byte
+	_, err := WalkPaths(ctx, mu, PathBudgets{Direct: timeout, DoH: timeout, SOCKS: timeout},
+		PathNotes{}, nil, func(c context.Context, client *http.Client, _ PathKind) (FailClass, error) {
+			req, err := newReq(c, "GET", mu)
+			if err != nil {
+				return ClassAnswered, err
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				f := ClassifyError(err)
+				return f.Class, f
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				return ClassAnswered, fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
+			b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			if err != nil {
+				return ClassTransport, &Fail{Next: true, Class: ClassTransport, Err: err}
+			}
+			body = b
+			return ClassAnswered, nil
+		})
 	if err != nil {
 		return nil, err
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return body, nil
 }
 
 // FetchText fetches and rejects HTML error pages (router: grep -qi '<html').
@@ -98,7 +117,15 @@ func FetchText(ctx context.Context, u string, timeout time.Duration) (string, er
 	return strings.ReplaceAll(string(b), "\r", ""), nil
 }
 
-// Download saves a URL to dst with retries (router: wget in a 5-attempt loop).
+// Download saves a URL to dst. The direct path gets `attempts` tries
+// (router: wget in a 5-attempt loop); when the connection itself is
+// dead the walk continues over the fallback paths (1.3.16, see
+// fetch.go) with one try each — before 1.3.16 components had only the
+// direct road, with a 10-minute timeout per try, and a stalled server
+// left installs hanging on "Скачиваем…" for tens of minutes. Every
+// try is now bounded by DownloadAttemptTimeout and the hardened
+// client's header timeout, and the final error says what happened
+// and what to do.
 func Download(ctx context.Context, u, dst string, attempts int, j *Job) error {
 	if attempts < 1 {
 		attempts = 1
@@ -106,37 +133,82 @@ func Download(ctx context.Context, u, dst string, attempts int, j *Job) error {
 	if Offline {
 		return errOffline
 	}
-	var last error
-	for i := 1; i <= attempts; i++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		last = downloadOnce(ctx, u, dst)
-		if last == nil {
-			return nil
-		}
+	mu := Mirrored(u)
+	note := func(format string, a ...any) {
 		if j != nil {
-			j.Say("!! Попытка %d из %d: %v", i, attempts, last)
+			j.Say(format, a...)
+		} else {
+			Logf(format, a...)
 		}
-		time.Sleep(time.Duration(i) * time.Second)
 	}
-	return fmt.Errorf("не удалось скачать %s: %v", u, last)
+	var last error
+	done := false
+	class, walkErr := WalkPaths(ctx, mu, PathBudgets{}, PathNotes{
+		ToDoH:   "==> Скачивание напрямую не удалось — пробуем через зашифрованный DNS",
+		ToSOCKS: "==> Пробуем скачать через ByeDPI",
+	}, note, func(c context.Context, client *http.Client, path PathKind) (FailClass, error) {
+		tries := 1
+		if path == PathDirect {
+			tries = attempts
+		}
+		for i := 1; i <= tries; i++ {
+			if c.Err() != nil {
+				return ClassTransport, c.Err()
+			}
+			err := downloadOnce(c, client, mu, dst)
+			if err == nil {
+				done = true
+				return ClassAnswered, nil
+			}
+			f, ok := err.(*Fail)
+			if !ok {
+				return ClassAnswered, err
+			}
+			last = f.Err
+			if f.Class == ClassAnswered {
+				return ClassAnswered, f
+			}
+			if i < tries {
+				if j != nil {
+					j.Say("!! Попытка %d из %d: %v", i, tries, f.Err)
+				}
+				select {
+				case <-c.Done():
+					return ClassTransport, c.Err()
+				case <-time.After(time.Duration(i) * time.Second):
+				}
+			}
+		}
+		return ClassTransport, last
+	})
+	if done {
+		return nil
+	}
+	if last == nil {
+		last = walkErr
+	}
+	if class == ClassAnswered {
+		return fmt.Errorf("не удалось скачать %s: %v", u, last)
+	}
+	return fmt.Errorf("не удалось скачать %s: соединение обрывается на всех путях (%v). Проверьте интернет и попробуйте ещё раз", u, last)
 }
 
-func downloadOnce(ctx context.Context, u, dst string) error {
-	c, cancel := context.WithTimeout(ctx, 10*time.Minute)
+// downloadOnce is a single bounded download attempt over one path's
+// client; failures come back classified (see fetch.go).
+func downloadOnce(ctx context.Context, client *http.Client, u, dst string) error {
+	c, cancel := context.WithTimeout(ctx, DownloadAttemptTimeout)
 	defer cancel()
-	req, err := newReq(c, "GET", Mirrored(u))
+	req, err := newReq(c, "GET", u)
 	if err != nil {
 		return err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return ClassifyError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return &Fail{Class: ClassAnswered, Err: fmt.Errorf("HTTP %d", resp.StatusCode)}
 	}
 	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
 	tmp := dst + ".part"
@@ -148,35 +220,50 @@ func downloadOnce(ctx context.Context, u, dst string) error {
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return &Fail{Next: true, Class: ClassTransport, Err: err}
 	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("файл скачан не целиком")
+		return &Fail{Next: true, Class: ClassTransport, Err: fmt.Errorf("файл скачан не целиком")}
 	}
 	return os.Rename(tmp, dst)
 }
 
 // LatestTag resolves a repo's latest release tag through the /releases/latest redirect
 // (no GitHub API, so no rate limits — same trick as the router backend).
+// Since 1.3.16 the check walks the fallback paths too: a dead direct
+// road used to leave every component on its pinned fallback version
+// ("Не удалось определить версию") even when the net was fine through
+// another path. Any failure still returns "" — callers fall back to
+// their pinned versions, exactly as before.
 func LatestTag(ctx context.Context, repo string) string {
-	c, cancel := context.WithTimeout(ctxOr(ctx), 12*time.Second)
-	defer cancel()
-	req, err := newReq(c, "HEAD", Mirrored(GHMain+"/"+repo+"/releases/latest"))
-	if err != nil {
-		return ""
-	}
-	cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := cl.Do(req)
-	if err != nil {
-		return ""
-	}
-	resp.Body.Close()
-	loc := resp.Header.Get("Location")
-	if i := strings.LastIndex(loc, "/tag/"); i >= 0 {
-		return loc[i+5:]
-	}
-	return ""
+	u := Mirrored(GHMain + "/" + repo + "/releases/latest")
+	var tag string
+	_, _ = WalkPaths(ctxOr(ctx), u, PathBudgets{
+		Direct: LatestTagDirectBudget,
+		DoH:    LatestTagFallbackBudget,
+		SOCKS:  LatestTagFallbackBudget,
+	}, PathNotes{}, nil, func(c context.Context, client *http.Client, _ PathKind) (FailClass, error) {
+		req, err := newReq(c, "HEAD", u)
+		if err != nil {
+			return ClassAnswered, err
+		}
+		cl := *client
+		cl.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := cl.Do(req)
+		if err != nil {
+			f := ClassifyError(err)
+			return f.Class, f
+		}
+		defer resp.Body.Close()
+		loc := resp.Header.Get("Location")
+		if i := strings.LastIndex(loc, "/tag/"); i >= 0 {
+			tag = loc[i+5:]
+			return ClassAnswered, nil
+		}
+		return ClassAnswered, fmt.Errorf("сервер не вернул версию")
+	})
+	return tag
 }
 
 func ctxOr(ctx context.Context) context.Context {

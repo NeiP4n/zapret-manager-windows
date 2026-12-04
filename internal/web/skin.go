@@ -18,6 +18,8 @@ func osxPS(script string) (string, error) { return osx.PS(nil, 15e9, script) }
 
 // User images for UI skins (e.g. the ULTRAKILL skin's background, portrait and rank art). They are
 // supplied by the user and stay on this PC in %ProgramData%\ZapretManager\skins\<skin>\.
+// Slots declared with a Builtin (skin_slots.go) additionally ship a
+// default inside the binary — see skin_builtin.go (1.3.16).
 
 var (
 	skinRx = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
@@ -46,19 +48,26 @@ func slotFile(skin, slot string) string {
 }
 
 // skinHandler serves /skin/<skin>/<slot> (auth required, same as the panel).
+// The user's own file wins; a slot with a shipped builtin (1.3.16)
+// falls back to the embedded default art, so the endpoint answers
+// on a clean install too.
 func skinHandler(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/skin/"), "/")
 	if len(parts) != 2 || !skinRx.MatchString(parts[0]) || !slotOK(parts[0], parts[1]) {
 		http.NotFound(w, r)
 		return
 	}
-	p := slotFile(parts[0], parts[1])
-	if p == "" {
-		http.NotFound(w, r)
+	w.Header().Set("Cache-Control", "no-cache")
+	if p := slotFile(parts[0], parts[1]); p != "" {
+		http.ServeFile(w, r, p)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeFile(w, r, p)
+	if b, ok := builtinSlotArt(parts[0], parts[1]); ok {
+		w.Header().Set("Content-Type", builtinContentType(parts[0], parts[1]))
+		_, _ = w.Write(b)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func registerSkin() {
@@ -69,7 +78,7 @@ func registerSkin() {
 		have := map[string]bool{}
 		for _, s := range d.Slots {
 			slots = append(slots, M{"id": s.ID, "label": s.Label, "kind": s.Kind})
-			have[s.ID] = slotFile(skin, s.ID) != ""
+			have[s.ID] = slotArtPresent(skin, s.ID)
 		}
 		return M{"slots": slots, "have": have}, nil
 	})

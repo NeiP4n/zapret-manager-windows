@@ -2,9 +2,7 @@ package routing
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,8 +15,6 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
-	"github.com/zapretmanager/zmwin/internal/byetube"
-	"github.com/zapretmanager/zmwin/internal/doh"
 	"github.com/zapretmanager/zmwin/internal/osx"
 	"github.com/zapretmanager/zmwin/internal/zapret"
 )
@@ -301,52 +297,35 @@ var subUserAgents = []string{
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 }
 
-// fetchFail is one failed fetchSub attempt; next=true means another
-// identity (or one retry of the same one, for transport failures) may
-// still succeed. class says HOW the attempt ended — it drives the
-// fallback paths in fetchSubSay: an answer from the provider is final
-// (another path gets the same answer), a dead connection or a failed
-// name lookup is exactly what another path can fix.
-type fetchFail struct {
-	next  bool
-	class fetchClass
-	err   error
-}
+// The fetch machinery — failure classes, the hardened HTTP/1.1
+// client, the three download paths — lives in internal/app since
+// 1.3.16 (app.Fail / app.ClassifyError / app.WalkPaths), shared with
+// component downloads and version checks. The aliases keep this
+// file's cascade code reading as it did in 1.3.9, when the machinery
+// was born here: fetchFail is one failed attempt; next=true means
+// another identity (or one retry of the same one, for transport
+// failures) may still succeed; class says HOW the attempt ended —
+// an answer from the provider is final (another path gets the same
+// answer), a dead connection or a failed name lookup is exactly
+// what another path can fix.
+type fetchFail = app.Fail
 
-func (f *fetchFail) Error() string { return f.err.Error() }
-
-type fetchClass int
+type fetchClass = app.FailClass
 
 const (
-	fetchAnswered  fetchClass = iota // the provider answered (status, page, bad body)
-	fetchTransport                   // the connection died before/between bytes (EOF, reset, timeout)
-	fetchDNS                         // the host name did not resolve
+	fetchAnswered  = app.ClassAnswered
+	fetchTransport = app.ClassTransport
+	fetchDNS       = app.ClassDNS
 )
 
-// subHTTPClient builds the client for one subscription fetch path.
-// HTTP/1.1 only, on purpose: the 1.3.8 fetcher used the default client,
-// whose HTTP/2 negotiation some provider fronts drop mid-handshake —
-// the connection dies before any response byte (a bare EOF), and no
-// User-Agent in the cascade can change that, because the cut happens
-// below HTTP. No environment proxies either: the manager IS the proxy
-// layer, a stray HTTP_PROXY in the service's environment must not
-// reroute (or kill) subscription downloads.
-func subHTTPClient(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
-	tr := &http.Transport{
-		Proxy:               nil,
-		ForceAttemptHTTP2:   false,
-		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
-		TLSHandshakeTimeout: 15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		MaxIdleConns:          2,
-	}
-	if dial != nil {
-		tr.DialContext = dial
-	} else {
-		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	}
-	return &http.Client{Transport: tr}
-}
+// Per-path total budgets of one subscription fetch (the 1.3.9 values,
+// named in 1.3.16): the direct path gets the longest, the fallbacks
+// are rescue attempts, not second full downloads.
+const (
+	subFetchDirectBudget = 60 * time.Second
+	subFetchDoHBudget    = 30 * time.Second
+	subFetchSOCKSBudget  = 45 * time.Second
+)
 
 // fetchSubOnce makes a single download attempt with one User-Agent
 // over one path's client.
@@ -354,43 +333,32 @@ func fetchSubOnce(ctx context.Context, rawurl, ua string, client *http.Client) (
 	var info VPNSub
 	req, err := http.NewRequestWithContext(ctx, "GET", rawurl, nil)
 	if err != nil {
-		return "", info, &fetchFail{err: err}
+		return "", info, &fetchFail{Err: err}
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.7")
 	resp, err := client.Do(req)
 	if err != nil {
-		// *url.Error embeds the full URL — keep only the cause.
-		cause := err
-		if ue, ok := err.(*url.Error); ok {
-			cause = ue.Err
-		}
-		class := fetchTransport
-		var dnsErr *net.DNSError
-		if errors.As(cause, &dnsErr) {
-			class = fetchDNS
-		}
-		if errors.Is(cause, io.EOF) || errors.Is(cause, io.ErrUnexpectedEOF) {
-			// The live 1.3.8 symptom, in plain words at the source.
-			return "", info, &fetchFail{next: true, class: class, err: fmt.Errorf("соединение не удалось: сервер закрыл соединение")}
-		}
-		return "", info, &fetchFail{next: true, class: class, err: fmt.Errorf("соединение не удалось: %v", cause)}
+		// The shared classifier (app.ClassifyError): *url.Error embeds
+		// the full URL — it keeps only the cause, classes a dead name
+		// lookup as DNS and words a bare EOF in plain Russian.
+		return "", info, app.ClassifyError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", info, &fetchFail{next: true, err: fmt.Errorf("провайдер подписки ответил HTTP %d", resp.StatusCode)}
+		return "", info, &fetchFail{Next: true, Err: fmt.Errorf("провайдер подписки ответил HTTP %d", resp.StatusCode)}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
-		return "", info, &fetchFail{next: true, class: fetchTransport, err: fmt.Errorf("сервер оборвал загрузку: %v", err)}
+		return "", info, &fetchFail{Next: true, Class: fetchTransport, Err: fmt.Errorf("сервер оборвал загрузку: %v", err)}
 	}
 	if len(b) > 8<<20 {
 		return "", info, fmt.Errorf("подписка слишком большая (больше 8 МБ)")
 	}
 	head := strings.ToLower(string(b[:min(len(b), 512)]))
 	if strings.Contains(head, "<html") || strings.Contains(head, "<!doctype") {
-		return "", info, &fetchFail{next: true, err: fmt.Errorf("по ссылке пришла веб-страница, а не подписка")}
+		return "", info, &fetchFail{Next: true, Err: fmt.Errorf("по ссылке пришла веб-страница, а не подписка")}
 	}
 	info.Up, info.Down, info.Total, info.Expire = parseSubInfo(resp.Header.Get("subscription-userinfo"))
 	return strings.ReplaceAll(string(b), "\r", ""), info, nil
@@ -413,20 +381,20 @@ func fetchCascade(ctx context.Context, rawurl string, client *http.Client) (stri
 			}
 			last = err
 			ff, ok := err.(*fetchFail)
-			if !ok || !ff.next {
+			if !ok || !ff.Next {
 				return "", info, err, fetchAnswered
 			}
-			lastClass = ff.class
+			lastClass = ff.Class
 			// A server that answered (HTTP status, web page) will not
 			// change its mind for the same identity — move on. A
 			// transport failure earns one retry first.
-			if ff.class == fetchAnswered {
+			if ff.Class == fetchAnswered {
 				break
 			}
 			if try == 0 {
 				select {
 				case <-ctx.Done():
-					return "", info, &fetchFail{class: lastClass, err: fmt.Errorf("превышено время ожидания")}, lastClass
+					return "", info, &fetchFail{Class: lastClass, Err: fmt.Errorf("превышено время ожидания")}, lastClass
 				case <-time.After(600 * time.Millisecond):
 				}
 			}
@@ -438,70 +406,11 @@ func fetchCascade(ctx context.Context, rawurl string, client *http.Client) (stri
 // subDoHLookup resolves the subscription host through encrypted DNS
 // (the doh package's machinery), bypassing a poisoned or hijacked
 // system resolver. Best effort: nil on any failure. A package var so
-// tests can stand in for the network.
-var subDoHLookup = func(ctx context.Context, host string) []string {
-	if net.ParseIP(host) != nil {
-		return nil
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	ips, err := doh.Query(cctx, "https://dns.google/dns-query", host, []string{"8.8.8.8", "1.1.1.1"})
-	if err != nil {
-		return nil
-	}
-	return ips
-}
-
-// subDoHClient dials the DoH-resolved addresses directly while TLS
-// keeps the real host name (SNI + certificate check) — the system
-// resolver's answer is never consulted on this path.
-func subDoHClient(u *url.URL, ips []string) *http.Client {
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	client := subHTTPClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
-		d := &net.Dialer{Timeout: 10 * time.Second}
-		var lastErr error
-		for _, ip := range ips {
-			conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-		}
-		return nil, lastErr
-	})
-	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: u.Hostname(),
-		NextProtos: []string{"http/1.1"},
-	}
-	return client
-}
-
-// subSOCKSAddr is the local ByeDPI (ciadpi) SOCKS5 address when
-// ByeTube is up, "" when it is not. A package var for tests.
-var subSOCKSAddr = func() string {
-	st := byetube.Status()
-	if st.Running && st.Config.Port > 0 {
-		return "127.0.0.1:" + strconv.Itoa(st.Config.Port)
-	}
-	return ""
-}
-
-// subSOCKSClient fetches through the local ciadpi: its desync splits
-// the TLS ClientHello, so an ISP that cuts the subscription host by
-// SNI never sees the name in one piece.
-func subSOCKSClient(addr string) *http.Client {
-	return subHTTPClient(func(ctx context.Context, _, target string) (net.Conn, error) {
-		return byetube.DialSOCKS5(ctx, addr, target)
-	})
-}
+// The path providers (encrypted-DNS lookup, the local ByeDPI
+// address and its SOCKS dial) are wired into app.Paths by core —
+// since 1.3.16 the walk itself is the shared app.WalkPaths; the
+// implementations that lived here in 1.3.9 moved to
+// internal/core/wiring.go unchanged.
 
 // humanFetchError renders the final fetch failure in plain words with
 // the next action — the panel shows it verbatim on the sub's card.
@@ -525,13 +434,10 @@ func humanFetchError(rawurl string, err error, class fetchClass) error {
 // user's own, from his panel. Every error it returns is scrubbed of
 // the URL: the token never reaches a log or LastError.
 //
-// Paths, in order (1.3.9 — the 1.3.8 fetcher had only the first, and
-// the user's provider cut every one of its attempts with a bare EOF):
-//  1. direct, over the hardened HTTP/1.1 client, UA cascade;
-//  2. direct again, but to addresses resolved through encrypted DNS —
-//     a poisoned system resolver never gets a say;
-//  3. through the local ByeDPI, when ByeTube is running — its desync
-//     defeats an SNI cut on the subscription host.
+// The walk over the three paths (direct / encrypted-DNS addresses /
+// local ByeDPI) is the shared app.WalkPaths since 1.3.16; what stays
+// subscription-specific here is the attempt itself — the User-Agent
+// cascade (fetchCascade) — and the human wording of the final error.
 // A path is only tried when the previous one died at the connection
 // level; once the provider ANSWERS (any status, a web page), that
 // answer is final and is what the user sees.
@@ -555,42 +461,26 @@ func fetchSubSay(ctx context.Context, rawurl string, say func(string, ...any)) (
 			app.Logf(format, a...)
 		}
 	}
-	dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	body, got, err, class := fetchCascade(dctx, rawurl, subHTTPClient(nil))
-	cancel()
+	var body string
+	var got VPNSub
+	class, err := app.WalkPaths(ctx, rawurl, app.PathBudgets{
+		Direct: subFetchDirectBudget,
+		DoH:    subFetchDoHBudget,
+		SOCKS:  subFetchSOCKSBudget,
+	}, app.PathNotes{
+		ToDoH:   "==> Обычное соединение с провайдером подписки не удалось — пробуем через зашифрованный DNS",
+		ToSOCKS: "==> Пробуем скачать подписку через ByeDPI",
+	}, note, func(c context.Context, client *http.Client, _ app.PathKind) (app.FailClass, error) {
+		b, g, e, cl := fetchCascade(c, rawurl, client)
+		if e == nil {
+			body, got = b, g
+		}
+		return cl, e
+	})
 	if err == nil {
 		return body, got, nil
 	}
-	if class == fetchAnswered {
-		return "", info, humanFetchError(rawurl, err, class)
-	}
-	if ips := subDoHLookup(ctx, u.Hostname()); len(ips) > 0 {
-		note("==> Обычное соединение с провайдером подписки не удалось — пробуем через зашифрованный DNS")
-		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		body, got, err2, class2 := fetchCascade(hctx, rawurl, subDoHClient(u, ips))
-		cancel()
-		if err2 == nil {
-			return body, got, nil
-		}
-		if class2 == fetchAnswered {
-			return "", info, humanFetchError(rawurl, err2, class2)
-		}
-		err, class = err2, class2
-	}
-	if addr := subSOCKSAddr(); addr != "" {
-		note("==> Пробуем скачать подписку через ByeDPI")
-		sctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		body, got, err3, class3 := fetchCascade(sctx, rawurl, subSOCKSClient(addr))
-		cancel()
-		if err3 == nil {
-			return body, got, nil
-		}
-		if class3 == fetchAnswered {
-			return "", info, humanFetchError(rawurl, err3, class3)
-		}
-		err, class = err3, class3
-	}
-	return "", info, humanFetchError(rawurl, err, class)
+	return "", info, humanFetchError(rawurl, err, fetchClass(class))
 }
 
 // parseSubInfo parses "upload=…; download=…; total=…; expire=…".
