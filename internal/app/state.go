@@ -39,6 +39,8 @@ type Settings struct {
 	// Zapret2 (winws2)
 	Zapret2Enabled bool   `json:"zapret2_enabled"`
 	Zapret2Version string `json:"zapret2_version"`
+	Flowseal2Name  string `json:"flowseal2_name"` // applied Flowseal 2.0.0 strategy (Zapret2 contour)
+	YoutubeWS      string `json:"youtube_ws"`     // Flowseal Youtube WS mode: "" = ws-disorder (2.0.0 default), off|ws-fake|ws-disorder2
 
 	// Schedules
 	ExclAuto     string `json:"excl_auto"`     // off|h2|h4|h6|h12

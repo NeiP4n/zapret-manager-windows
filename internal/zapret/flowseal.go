@@ -119,6 +119,8 @@ var fsRefreshFakes = map[string]bool{
 	"tls_clienthello_sochi_park.bin": true, "tls_clienthello_steam_chat_com.bin": true,
 	"tls_clienthello_steamstatic_com.bin": true, "tls_clienthello_teamspeak_com.bin": true,
 	"tls_clienthello_www_sferum_ru.bin": true, "tls_clienthello_www_google_com_2.bin": true,
+	"quic_initial_www_google_com_2.bin": true, "quic_initial_www_google_com_3.bin": true,
+	"tls_clienthello_www_google_com_3.bin": true,
 }
 
 // zipIntact verifies an archive the way the router's `unzip -tq` does: every

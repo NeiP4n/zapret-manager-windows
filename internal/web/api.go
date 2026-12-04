@@ -191,6 +191,14 @@ func register() {
 				return job("flowseal_download", "Загрузка стратегий Flowseal", zapret.DownloadFlowseal)
 			}
 			return M{"items": zapret.FlowsealList()}, nil
+		case "flowseal2":
+			if a.B("peek") {
+				return M{"items": zapret.Flowseal2List()}, nil
+			}
+			if a.B("refresh") || len(zapret.Flowseal2List()) == 0 {
+				return job("flowseal2_download", "Загрузка стратегий Flowseal 2.0", zapret.DownloadFlowseal2)
+			}
+			return M{"items": zapret.Flowseal2List()}, nil
 		case "youtube":
 			if a.B("peek") {
 				return M{"items": zapret.YoutubeList()}, nil
@@ -219,6 +227,11 @@ func register() {
 			err = zapret.SetV(a.I("id"))
 		case "flowseal":
 			err = zapret.SetFlowseal(a.S("id"))
+		case "flowseal2":
+			if err := zapret.SetFlowseal2(a.S("id")); err != nil {
+				return nil, err
+			}
+			return zapret.GetStatus2(), nil
 		case "youtube":
 			err = zapret.SetYoutube(a.S("id"))
 		default:
@@ -395,6 +408,8 @@ func register() {
 			return nil, zapret.SetEnabled2(true)
 		case "stop":
 			return nil, zapret.SetEnabled2(false)
+		case "youtube_ws":
+			return nil, zapret.SetYoutubeWS(a.S("mode"))
 		}
 		return nil, fmt.Errorf("неизвестное действие")
 	})

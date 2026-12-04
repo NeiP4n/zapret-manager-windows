@@ -344,7 +344,15 @@ ZM.page('zapret2', {
       <p><b>winws2</b> — новое поколение zapret: стратегии описываются lua-программами (<span class="mono">--lua-desync</span>). Несовместим с основным Zapret: оба перехватывают один и тот же трафик.</p>
       ${s.zapret_installed && !s.expert ? notice('warn', 'Стоит Zapret — он несовместим с Zapret2. Удалите Zapret или включите Expert mode в «Системе».') : ''}
       <div class="zm-actions">${btn('install', 'Установить Zapret2', 'pri')}</div>`, badge('off', 'не установлен'));
-    const [opt, lst, bl, p] = await Promise.all([ZM.api('z2_opt_get'), ZM.api('z2_list_get'), ZM.api('z2_blob_get'), ZM.api('z2_ports_get')]);
+    const [opt, lst, bl, p, fs2] = await Promise.all([ZM.api('z2_opt_get'), ZM.api('z2_list_get'), ZM.api('z2_blob_get'), ZM.api('z2_ports_get'), ZM.api('strategy_list', { kind: 'flowseal2', peek: true })]);
+    const fs2Items = fs2.items || [];
+    const fs2Card = card('Flowseal 2.0.0', fs2Items.length
+      ? `<p class="hint">Стратегии zapret-discord-youtube 2.0.0 для winws2 (контур Zapret2). Применение заменяет текущий список профилей выше.${s.flowseal2 ? ` Сейчас применена: <b>${esc(s.flowseal2)}</b>` : ''}</p>
+         <div class="zm-row">${sel('fs2Sel', fs2Items, s.flowseal2)}${btn('fs2set', 'Применить', 'pri')}</div>`
+      : `<p class="hint">Список ещё не загружен. Загрузка поставит стратегии, fake-файлы, списки и lua для Youtube WS с тега 2.0.0.</p>`, btn('fs2load', fs2Items.length ? 'Обновить' : 'Загрузить', 'sm'));
+    const ywsCard = card('Youtube WS', `
+      <p class="hint">Режим Flowseal 2.0.0: wssize-профиль для googlevideo поверх любой стратегии — чинит прогрузку видео YouTube ценой скорости. По умолчанию — ws-disorder, как в самом Flowseal.</p>
+      <div class="zm-row">${sel('ywsSel', [['off', 'Выключен'], ['ws-disorder', 'ws-disorder'], ['ws-disorder2', 'ws-disorder2'], ['ws-fake', 'ws-fake']], s.youtube_ws)}${btn('ywsset', 'Применить', 'pri')}</div>`);
     this.p2info = p;
     if (!this.z2l) { this.z2l = (lst.items || []).map(x => ({ i: x.i, on: x.on, label: x.label, text: x.text })); this.z2lorig = JSON.stringify(this.z2l.map(x => [x.i, x.on])); }
     if (!this.z2b) { this.z2b = {}; (bl.items || []).forEach(x => { this.z2b[x.name] = x.on; }); this.z2borig = JSON.stringify(this.z2b); }
@@ -406,6 +414,10 @@ ZM.page('zapret2', {
       ${blobCard}
     </div>
     <div class="zm-cards c2">
+      ${fs2Card}
+      ${ywsCard}
+    </div>
+    <div class="zm-cards c2">
       ${card('Стратегия целиком (NFQWS2_OPT)', `<p class="hint">&lt;HOSTLIST&gt; заменяется на исключения из списков Zapret. lua-библиотеки подключаются автоматически. Выключенный профиль — его строки закомментированы (<span class="mono">#</span>).</p>
         <textarea class="mono" id="z2opt" style="min-height:280px">${esc(opt.content)}</textarea><div class="zm-actions">${btn('save', 'Сохранить и перезапустить', 'pri')}</div>`)}
       ${portsCard}
@@ -419,6 +431,9 @@ ZM.page('zapret2', {
     stop() { ZM.call('z2_action', { action: 'stop' }, { ok: 'Остановлен' }); },
     log() { logViewer('winws2'); },
     save() { this.z2l = null; ZM.call('z2_opt_set', { content: val('z2opt') }, { ok: 'Сохранено' }); },
+    fs2set() { this.z2l = null; ZM.call('strategy_set', { kind: 'flowseal2', id: val('fs2Sel') }, { ok: 'Применена ' + val('fs2Sel') }); },
+    fs2load() { ZM.call('strategy_list', { kind: 'flowseal2', refresh: true }, { title: 'Загрузка стратегий Flowseal 2.0', mode: 'auto' }); },
+    ywsset() { ZM.call('z2_action', { action: 'youtube_ws', mode: val('ywsSel') }, { ok: 'Режим Youtube WS: ' + val('ywsSel') }); },
     // --- strategy list editor ---
     z2q(b) { this.z2q = b.value; ZM.refresh(); },
     z2lon(b) { const x = this.z2l[+b.dataset.pos]; if (x) { x.on = b.checked; const c = document.getElementById('z2cnt'); if (c) c.textContent = `Включено ${this.z2l.filter(y => y.on).length} из ${this.z2l.length}`; } },

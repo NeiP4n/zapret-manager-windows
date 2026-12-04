@@ -151,6 +151,7 @@ func ListsInfo() []StrListInfo {
 		info("Стратегии YouTube (StrYoutube)", youtubeFile(), len(YoutubeList())),
 		info("Стратегии gVideo (StrGVideo)", gvideoFile(), len(GVideoList())),
 		info("Стратегии Flowseal", flowsealFile(), len(FlowsealList())),
+		info("Стратегии Flowseal 2.0 (Zapret2)", flowseal2File(), len(Flowseal2List())),
 	}
 }
 

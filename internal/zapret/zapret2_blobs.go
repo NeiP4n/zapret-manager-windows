@@ -216,7 +216,8 @@ func Blobs2Set(on map[string]bool) error {
 }
 
 // blobArgs builds the --blob definitions for winws2: enabled blobs whose
-// file is present, in registry order.
+// file is present, in registry order, plus the Flowseal 2.0.0 blob names
+// (flowseal2.go) whose payload is present.
 func blobArgs() []string {
 	st := loadBlobState()
 	var args []string
@@ -225,7 +226,7 @@ func blobArgs() []string {
 			args = append(args, "--blob="+d.Name+":@"+filepath.Join(app.FakeDir, d.File))
 		}
 	}
-	return args
+	return append(args, fsBlobArgs()...)
 }
 
 type blobCheckResult struct {

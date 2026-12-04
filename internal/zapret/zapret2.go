@@ -138,6 +138,8 @@ type Status2 struct {
 	DefenderBlocked bool          `json:"defender_blocked"`
 	Zapret          bool          `json:"zapret_installed"`
 	Expert          bool          `json:"expert"`
+	Flowseal2       string        `json:"flowseal2"`
+	YoutubeWS       string        `json:"youtube_ws"`
 	Ports           Ports2        `json:"ports"`
 	Proc            osx.ProcState `json:"proc"`
 }
@@ -146,6 +148,7 @@ func GetStatus2() Status2 {
 	s := app.S()
 	st := Status2{Installed: Installed2(), Enabled: s.Zapret2Enabled, Version: s.Zapret2Version,
 		Zapret: Installed(), Expert: s.Expert, Ports: GetPorts2(), Proc: osx.ProcStatus(Proc2Name),
+		Flowseal2: s.Flowseal2Name, YoutubeWS: YoutubeWSMode(),
 		DefenderBlocked: DefenderBlocked2()}
 	st.Running = st.Proc.Running
 	return st
@@ -167,13 +170,30 @@ func build2Args() ([]string, error) {
 	if app.S().DisableIPv6 {
 		args = append(args, "--wf-l3=ipv4")
 	}
+	// Youtube WS (Flowseal 2.0.0): global wssize options + the two wssize
+	// lua inits; the GooglevideoWS profile itself is prepended to the body
+	// lines below. Without the delivered lua files the mode is inert.
+	wsMode := YoutubeWSMode()
+	wsOn := wsMode != "off" && youtubeWSReady()
+	if wsOn {
+		args = append(args, youtubeWSGlobals(wsMode)...)
+	}
 	for _, f := range []string{"zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"} {
 		args = append(args, "--lua-init=@"+filepath.Join(lua, f))
+	}
+	if wsOn {
+		for _, f := range []string{"wssize-compensate.lua", "wssize-retry.lua"} {
+			args = append(args, "--lua-init=@"+filepath.Join(lua, f))
+		}
 	}
 	args = append(args, blobArgs()...)
 	n := 0
 	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
-	for _, l := range Lines(Opt2Get()) {
+	bodyLines := Lines(Opt2Get())
+	if wsOn {
+		bodyLines = append([]string{youtubeWSProfile(wsMode)}, bodyLines...)
+	}
+	for _, l := range bodyLines {
 		t := strings.TrimSpace(l)
 		if strings.HasPrefix(t, "#") {
 			continue
