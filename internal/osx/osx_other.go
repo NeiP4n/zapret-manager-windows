@@ -72,6 +72,7 @@ func ServiceStartType(name string) (SvcStartType, error) {
 	return StartTypeUnknown, nil
 }
 func ServiceSetAutomatic(name string) error { return nil }
+func ServiceSetManual(name string) error    { return nil }
 func ProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false

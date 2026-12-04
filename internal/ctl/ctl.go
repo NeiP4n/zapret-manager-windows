@@ -5,7 +5,7 @@
 // tiny front-end over the same core, never a parallel implementation.
 // The pipe (not the panel token) is the channel on purpose: the token
 // opens the whole panel API to any process that reads it, the pipe
-// accepts only the five commands below.
+// accepts only the fixed commands below.
 package ctl
 
 import (
@@ -29,6 +29,9 @@ const (
 	CmdVPNOn     = "vpn_on"
 	CmdVPNOff    = "vpn_off"
 	CmdShutdown  = "shutdown"
+	// 1.3.10: the tray's «Автозапуск» checkbox.
+	CmdAutostartOn  = "autostart_on"
+	CmdAutostartOff = "autostart_off"
 )
 
 // PipeName is the host's control pipe (one host per machine).
@@ -51,6 +54,12 @@ type Status struct {
 	ZapretOn   bool   `json:"zapret_on"`
 	VPNOn      bool   `json:"vpn_on"`
 	Label      string `json:"label"`
+	// Autostart is the host mode's boot state, read live from the
+	// system (1.3.10): the service's start type, or the tray host's
+	// logon Run entry. AutostartKnown=false means the fact could not
+	// be read — the menu disables the item instead of guessing.
+	Autostart      bool `json:"autostart"`
+	AutostartKnown bool `json:"autostart_known"`
 }
 
 // PickZapretTarget decides which engine the tray's single «Zapret»
@@ -96,7 +105,57 @@ func HostStatus() Status {
 	}
 	st.VPNOn = routing.Load().VPN.Enabled && routing.Status().Running
 	st.Label = st.ZapretName + onOff(st.ZapretOn) + " · VPN" + onOff(st.VPNOn)
+	st.Autostart, st.AutostartKnown = AutostartState()
 	return st
+}
+
+// HostRunAutostart interprets the logon Run entry's value for tray
+// mode: autostart is on only when the entry raises the HOST itself
+// (the no-arg form for the installed exe). A leftover companion-form
+// entry ("<exe>" tray) belongs to the service era — it would raise an
+// icon with no host behind it, so it honestly reads as off; toggling
+// on overwrites it with the host form. Pure.
+func HostRunAutostart(value, exe string) bool {
+	return value == `"`+exe+`"`
+}
+
+// AutostartState reads the REAL autostart state of the current host
+// mode from the system, never from a settings flag (1.3.10): service
+// mode — the service's start type (Automatic = on; Manual/Disabled =
+// off); tray mode — the host's logon Run entry in the interactive
+// user's hive. known=false when the fact cannot be read.
+func AutostartState() (on, known bool) {
+	if app.ServiceMode {
+		st, err := osx.ServiceStartType(app.ServiceName)
+		if err != nil {
+			return false, false
+		}
+		return st == osx.StartTypeAutomatic, true
+	}
+	v, err := osx.TrayRunGet()
+	if err != nil {
+		return false, false
+	}
+	return HostRunAutostart(v, app.ExePath()), true
+}
+
+// SetAutostart flips the current host mode's autostart, executed by
+// the HOST (the ctl channel's rule): in service mode the service
+// (SYSTEM) changes its own start type through the SCM — off means
+// Manual, the service itself keeps running; in tray mode the host
+// writes or removes its logon Run entry in the interactive user's
+// hive (the 1.3.7 openRunKey path).
+func SetAutostart(on bool) error {
+	if app.ServiceMode {
+		if on {
+			return osx.ServiceSetAutomatic(app.ServiceName)
+		}
+		return osx.ServiceSetManual(app.ServiceName)
+	}
+	if on {
+		return osx.TrayRunSetHost(app.ExePath())
+	}
+	return osx.TrayRunRemove()
 }
 
 func onOff(on bool) string {
@@ -132,6 +191,11 @@ func Execute(cmd string) (Status, error) {
 		err := routing.VPNEnable(context.Background(), cmd == CmdVPNOn,
 			func(format string, a ...any) { app.Logf(format, a...) })
 		if err != nil {
+			return HostStatus(), err
+		}
+		return HostStatus(), nil
+	case CmdAutostartOn, CmdAutostartOff:
+		if err := SetAutostart(cmd == CmdAutostartOn); err != nil {
 			return HostStatus(), err
 		}
 		return HostStatus(), nil
@@ -220,13 +284,13 @@ func CompanionShouldExit(f HostFacts, age, transitionalFor time.Duration, deadSt
 // ---------------- tray menu model ----------------
 
 type MenuItem struct {
-	ID      string // status | open | zapret | vpn | shutdown
+	ID      string // status | open | zapret | vpn | autostart | shutdown
 	Label   string
 	Checked bool
 	Enabled bool
 }
 
-// MenuModel composes the tray's five items from a status. When the
+// MenuModel composes the tray's six items from a status. When the
 // channel is unreachable at a live host (reachable=false, D4) the
 // toggles disable and only «Открыть панель» works — the tray degrades
 // to a shortcut instead of lying about state it cannot read. downNote
@@ -245,6 +309,7 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "open", Label: "Открыть панель", Enabled: true},
 			{ID: "zapret", Label: "Zapret", Enabled: false},
 			{ID: "vpn", Label: "VPN", Enabled: false},
+			{ID: "autostart", Label: "Автозапуск", Enabled: false},
 			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
 		}
 	}
@@ -253,6 +318,9 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 		{ID: "open", Label: "Открыть панель", Enabled: true},
 		{ID: "zapret", Label: st.ZapretName + onOff(st.ZapretOn), Checked: st.ZapretOn, Enabled: true},
 		{ID: "vpn", Label: "VPN" + onOff(st.VPNOn), Checked: st.VPNOn, Enabled: true},
+		// The checkbox carries the state; an unreadable state disables
+		// the item rather than showing a guessed check (1.3.10).
+		{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: st.AutostartKnown},
 		{ID: "shutdown", Label: "Выключить всё", Enabled: true},
 	}
 }

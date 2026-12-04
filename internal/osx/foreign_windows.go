@@ -260,6 +260,40 @@ func TrayRunSet(exe string) error {
 	return k.SetStringValue(trayRunValue, `"`+exe+`" tray`)
 }
 
+// TrayRunGet returns the current logon entry value ("" when the entry
+// is absent). Read through the same hive openRunKey writes to, so the
+// tray's «Автозапуск» state (1.3.10) is the machine's fact, not a
+// settings flag.
+func TrayRunGet() (string, error) {
+	k, err := openRunKey(registry.QUERY_VALUE)
+	if err != nil {
+		return "", err
+	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(trayRunValue)
+	if err == registry.ErrNotExist {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// TrayRunSetHost writes the logon entry that raises the tray-mode HOST
+// itself: a no-arg launch of the installed exe resolves to the console
+// host. Same key and value name as the companion entry — the host mode
+// decides which form is live; install() and the tray toggle keep
+// exactly one form in place.
+func TrayRunSetHost(exe string) error {
+	k, err := openRunKey(registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetStringValue(trayRunValue, `"`+exe+`"`)
+}
+
 // TrayRunRemove deletes the logon entry (console mode, uninstall).
 func TrayRunRemove() error {
 	k, err := openRunKey(registry.SET_VALUE)

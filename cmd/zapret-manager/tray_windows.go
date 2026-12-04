@@ -16,7 +16,7 @@ import (
 
 // The tray (1.3.6, part D-final): the SAME exe under the hidden `tray`
 // command. Pure WinAPI — a message-only window, one Shell_NotifyIcon
-// icon, a five-item menu rebuilt from live facts at every open. The
+// icon, a six-item menu rebuilt from live facts at every open. The
 // icon exists only while the program works: «Выключить всё» stops the
 // host and the companion leaves with it; a host that dies from outside
 // is noticed by the poll (grace period + two dead readings, НМ1).
@@ -74,10 +74,11 @@ const (
 	tpmReturnCmd = 0x0100
 	tpmRightBtn  = 0x0002
 
-	menuOpen     = 1002
-	menuZapret   = 1003
-	menuVPN      = 1004
-	menuShutdown = 1005
+	menuOpen      = 1002
+	menuZapret    = 1003
+	menuVPN       = 1004
+	menuShutdown  = 1005
+	menuAutostart = 1006
 )
 
 type notifyIconData struct {
@@ -299,6 +300,8 @@ func trayShowMenu() {
 			appendItem(menu, menuZapret, flags, it.Label)
 		case "vpn":
 			appendItem(menu, menuVPN, flags, it.Label)
+		case "autostart":
+			appendItem(menu, menuAutostart, flags, it.Label)
 		case "shutdown":
 			procAppendMenu.Call(menu, mfSeparator, 0, 0)
 			appendItem(menu, menuShutdown, flags, it.Label)
@@ -327,6 +330,12 @@ func trayShowMenu() {
 			tray.backend.Do(ctl.CmdVPNOff)
 		} else {
 			tray.backend.Do(ctl.CmdVPNOn)
+		}
+	case menuAutostart:
+		if st.Autostart {
+			tray.backend.Do(ctl.CmdAutostartOff)
+		} else {
+			tray.backend.Do(ctl.CmdAutostartOn)
 		}
 	case menuShutdown:
 		if tray.backend.Do(ctl.CmdShutdown) {

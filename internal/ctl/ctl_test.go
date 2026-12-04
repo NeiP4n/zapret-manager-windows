@@ -63,17 +63,46 @@ func TestCompanionShouldExit(t *testing.T) {
 	}
 }
 
+func TestHostRunAutostart(t *testing.T) {
+	exe := `C:\ProgramData\ZapretManager\ZapretManager.exe`
+	for _, tc := range []struct {
+		name, value string
+		want        bool
+	}{
+		{"запись хоста — вкл", `"` + exe + `"`, true},
+		{"записи нет — выкл", "", false},
+		{"остаток формы компаньона — честно выкл", `"` + exe + `" tray`, false},
+		{"чужой путь — выкл", `"C:\elsewhere\ZapretManager.exe"`, false},
+		{"без кавычек — выкл", exe, false},
+	} {
+		if got := HostRunAutostart(tc.value, exe); got != tc.want {
+			t.Errorf("%s: HostRunAutostart(%q) = %v, want %v", tc.name, tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestMenuModel(t *testing.T) {
-	st := Status{ZapretName: "Zapret2", ZapretOn: true, VPNOn: false, Label: "Zapret2: включён · VPN: выключен"}
+	st := Status{ZapretName: "Zapret2", ZapretOn: true, VPNOn: false, Label: "Zapret2: включён · VPN: выключен",
+		Autostart: true, AutostartKnown: true}
 	items := MenuModel(st, true, "")
-	if len(items) != 5 {
-		t.Fatalf("items = %d, want 5", len(items))
+	if len(items) != 6 {
+		t.Fatalf("items = %d, want 6", len(items))
 	}
 	if items[2].Label != "Zapret2: включён" || !items[2].Checked {
 		t.Errorf("zapret item = %+v", items[2])
 	}
 	if items[3].Label != "VPN: выключен" || items[3].Checked {
 		t.Errorf("vpn item = %+v", items[3])
+	}
+	if items[4].ID != "autostart" || items[4].Label != "Автозапуск" || !items[4].Checked || !items[4].Enabled {
+		t.Errorf("autostart item = %+v", items[4])
+	}
+	// Unreadable autostart state: the item shows disabled, never a
+	// guessed check.
+	st.Autostart, st.AutostartKnown = false, false
+	items = MenuModel(st, true, "")
+	if items[4].Enabled || items[4].Checked {
+		t.Errorf("autostart unknown must be disabled+unchecked: %+v", items[4])
 	}
 	deg := MenuModel(st, false, "")
 	if deg[1].ID != "open" || !deg[1].Enabled {

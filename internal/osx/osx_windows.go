@@ -380,6 +380,32 @@ func ServiceSetAutomatic(name string) error {
 	return s.UpdateConfig(cfg)
 }
 
+// ServiceSetManual switches a service to manual start WITHOUT stopping
+// it (1.3.10): the tray's «Автозапуск» toggle off. ServiceDisable is
+// the wrong tool here — it also stops the service, while the toggle
+// only decides whether the service rises at boot.
+func ServiceSetManual(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	cfg, err := s.Config()
+	if err != nil {
+		return err
+	}
+	if cfg.StartType == mgr.StartManual {
+		return nil
+	}
+	cfg.StartType = mgr.StartManual
+	return s.UpdateConfig(cfg)
+}
+
 // ProcessAlive reports whether a process with this pid exists.
 func ProcessAlive(pid int) bool {
 	if pid <= 0 {

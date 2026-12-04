@@ -12,6 +12,8 @@ func ListServices() []string            { return nil }
 func ServiceStopSelf() error            { return nil }
 func InteractiveUserSID() string        { return "" }
 func TrayRunSet(string) error           { return nil }
+func TrayRunSetHost(string) error       { return nil }
+func TrayRunGet() (string, error)       { return "", nil }
 func TrayRunRemove() error              { return nil }
 func TrayRunEnsureSelf(string)          {}
 func ConnEndpoints(pids []int) []string { return nil }
