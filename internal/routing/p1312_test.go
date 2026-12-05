@@ -49,6 +49,9 @@ const p1312Proxies = `{"proxies":{
 // generous budget answered 200 in 4046 ms).
 func TestVPNPingSlowController(t *testing.T) {
 	p1312Base(t)
+	oldProc := engineProcRunning
+	engineProcRunning = func() bool { return true }
+	defer func() { engineProcRunning = oldProc }()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, p1312Proxies)

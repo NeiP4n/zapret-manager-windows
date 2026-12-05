@@ -20,6 +20,7 @@ function vpnStatusLine(st) {
   const good = (st.nodes || []).filter(n => !n.bad).length;
   if (!good) return 'Нет ни одного рабочего сервера — добавьте подписку ниже.';
   if (!st.running) return 'Движок не запущен — серверы применятся при запуске.';
+  if (!st.ready) return 'Движок запущен, но контроллер пока не отвечает — подождите несколько секунд.';
   let s = st.active_label ? `Сейчас: ${esc(st.active_label)}` : 'Сейчас: автовыбор самого быстрого сервера';
   if (st.best_delay) s += ` · лучший пинг ${st.best_delay} мс`;
   else if (st.pinged_at) s += ' · пинг проверялся';
@@ -37,7 +38,8 @@ function vpnTopHTML(st) {
   if (st.foreign && st.foreign.foreign_tun && st.mode === 'generated') h += notice('warn', 'На компьютере работает другой VPN со своим туннелем, и наш туннель включён одновременно. Два туннеля могут мешать друг другу — если сеть ведёт себя странно, выключите один из них.');
   h += tog('vpnOn', 'VPN включён', 'При включении и изменениях движок перезапускается — это занимает несколько секунд', st.enabled, 'vpnOnOff');
   h += `<p style="margin:8px 0 0">${vpnStatusLine(st)}</p>`;
-  return card('VPN', h, st.enabled ? stBadge(true, st.running) : badge('off', 'выключено'));
+  const vb = !st.running ? stBadge(true, false) : (st.ready ? stBadge(true, true) : badge('warn', 'не отвечает'));
+  return card('VPN', h, st.enabled ? vb : badge('off', 'выключено'));
 }
 
 function vpnSubsHTML(st) {

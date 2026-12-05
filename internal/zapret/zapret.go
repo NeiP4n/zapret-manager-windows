@@ -221,6 +221,11 @@ func buildArgs(body []string) ([]string, error) {
 			n++
 		}
 	}
+	// Traffic-mode scope (1.3.17): in the «Только VPN» / «Напрямую»
+	// modes the strategy first shrinks to the «Через Zapret» bucket.
+	if err := applyScope(&bodyArgs); err != nil {
+		return nil, err
+	}
 	// The tunnel exclusion lands in EVERY section (1.3.17), so it is
 	// inserted over the whole body stream, where section boundaries
 	// (the --new tokens) are visible — per line they are not.
@@ -286,6 +291,11 @@ func Restart() error {
 func SetEnabled(on bool) error {
 	if on && app.S().DirectAll {
 		return app.ErrDirectAll
+	}
+	if on {
+		if err := checkScope(); err != nil {
+			return err
+		}
 	}
 	if !Installed() {
 		return ErrNotInstalled

@@ -1,6 +1,7 @@
 package zapret
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -206,6 +207,10 @@ func build2Args() ([]string, error) {
 			n++
 		}
 	}
+	// Traffic-mode scope (1.3.17): same shrink as the winws1 contour.
+	if err := applyScope(&bodyArgs); err != nil {
+		return nil, err
+	}
 	// The tunnel exclusion lands in EVERY section (1.3.17): inserted
 	// over the whole body stream, where the --new boundaries are
 	// visible — per line they are not.
@@ -229,6 +234,11 @@ func Restart2() error {
 	}
 	args, err := build2Args()
 	if err != nil {
+		if errors.Is(err, errScopeEmpty) {
+			// The mode forbids this engine now: a winws2 left running
+			// with the old full strategy would break the mode's word.
+			osx.ProcStop(Proc2Name)
+		}
 		return err
 	}
 	if err := osx.ProcStart(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {
@@ -245,6 +255,11 @@ func Restart2() error {
 func SetEnabled2(on bool) error {
 	if on && app.S().DirectAll {
 		return app.ErrDirectAll
+	}
+	if on {
+		if err := checkScope(); err != nil {
+			return err
+		}
 	}
 	if !Installed2() {
 		return fmt.Errorf("Zapret2 не установлен")

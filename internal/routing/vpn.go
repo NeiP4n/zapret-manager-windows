@@ -917,12 +917,27 @@ var (
 	pingOnce sync.Once
 )
 
+// engineProcRunning reports whether the mihomo process exists at
+// all. A variable so tests can stub the process table (the pattern
+// of strayPids/killPid in engine.go).
+var engineProcRunning = func() bool { return osx.ProcStatus(procName).Running }
+
+// The ping readiness budget: right after a start the controller
+// needs seconds before /proxies answers, and one attempt gets only
+// the short ctrlTimeout — a single failed attempt is not a stopped
+// engine (the 2026-12-06 panel report). Variables so tests can
+// shrink them (the delayBudget pattern).
+var (
+	pingReadyBudget = 15 * time.Second
+	pingRetryDelay  = 750 * time.Millisecond
+)
+
 // VPNPing delay-tests every VPN node at once through the mihomo
 // controller (it probes the group members in parallel itself).
 func VPNPing() (map[string]int, error) {
-	groups, err := Groups()
+	groups, err := groupsForPing()
 	if err != nil {
-		return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+		return nil, err
 	}
 	found := false
 	for _, g := range groups {
@@ -941,6 +956,31 @@ func VPNPing() (map[string]int, error) {
 	pingRes, pingAt = d, time.Now().Unix()
 	pingMu.Unlock()
 	return d, nil
+}
+
+// groupsForPing polls Groups() until the controller answers or the
+// readiness budget runs out, telling «process is gone» apart from
+// «controller is not answering yet»: any single failed call used to
+// be reported as «движок не запущен» even with mihomo alive and
+// serving traffic (2026-12-06).
+func groupsForPing() ([]Group, error) {
+	if !engineProcRunning() {
+		return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+	}
+	deadline := time.Now().Add(pingReadyBudget)
+	for {
+		groups, err := Groups()
+		if err == nil {
+			return groups, nil
+		}
+		if !engineProcRunning() {
+			return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("движок запущен, но контроллер не отвечает — подождите несколько секунд и попробуйте ещё раз")
+		}
+		time.Sleep(pingRetryDelay)
+	}
 }
 
 func lastPing() (map[string]int, int64) {
@@ -1321,6 +1361,7 @@ type VPNNodeView struct {
 type VPNStatusInfo struct {
 	Installed      bool          `json:"installed"`
 	Running        bool          `json:"running"`
+	Ready          bool          `json:"ready"` // the controller answers, not just the process (1.3.17)
 	Mode           string        `json:"mode"`
 	MixomoOn       bool          `json:"mixomo_on"`
 	DirectAll      bool          `json:"direct_all"`
@@ -1351,6 +1392,7 @@ func VPNStatus() VPNStatusInfo {
 	s := app.S()
 	st := VPNStatusInfo{
 		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
+		Ready: ctrlReady(),
 		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
 		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
 		BucketsOff: c.VPN.BucketsOff,

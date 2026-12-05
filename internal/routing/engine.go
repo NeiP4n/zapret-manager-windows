@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -831,6 +832,9 @@ func Restart() error {
 	// The winws exclusion follows the tunnel set (1.3.17): refreshed
 	// here, where the fresh snapshot, config and caches meet.
 	applyTunnelExclude(c, snap)
+	// The Zapret scope follows the traffic mode + bucket (1.3.17):
+	// refreshed on the same apply paths.
+	WriteScope(c)
 	mode := c.mode()
 	if mode == "off" || !Installed() {
 		stopEngine()
@@ -1095,6 +1099,41 @@ func TestDelay(group string) (map[string]int, error) {
 		return nil, fmt.Errorf("mihomo не отвечает: %v", te.err)
 	}
 	return nil, err
+}
+
+// ---------------- controller readiness (status) ----------------
+
+var (
+	readyMu sync.Mutex
+	readyAt time.Time
+	readyOK bool
+)
+
+// readyCacheTTL bounds how often the status path probes the
+// controller: the panel polls status every few seconds, and a hung
+// engine must not stall every poll for a full controller timeout.
+const readyCacheTTL = 5 * time.Second
+
+// ctrlReady reports whether the controller actually answers — the
+// honest «engine works» signal for the VPN page badge. The mihomo
+// process can be alive while its controller is still warming up or
+// hung: the badge said «работает» while ping said «не запущен»
+// (2026-12-06).
+func ctrlReady() bool {
+	if !engineProcRunning() {
+		return false
+	}
+	readyMu.Lock()
+	defer readyMu.Unlock()
+	if time.Since(readyAt) < readyCacheTTL {
+		return readyOK
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	readyOK = api("GET", "/version", nil, &v) == nil
+	readyAt = time.Now()
+	return readyOK
 }
 
 func isTimeoutErr(err error) bool {
