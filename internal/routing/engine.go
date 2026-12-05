@@ -412,6 +412,12 @@ func groupName(s Section, used map[string]bool) string {
 	return n
 }
 
+// fakeIPRange is the pool mihomo hands out in fake-ip DNS mode. It is
+// also a winws exclusion (exclude.go): packets addressed to the pool
+// are on their way INTO the TUN — a leg that never leaves the machine —
+// and desyncing them poisons the tunnel's payload (1.3.17).
+const fakeIPRange = "198.18.0.1/16"
+
 func dnsBlock(c Config) M {
 	mode := c.DNSMode
 	if mode != "redir-host" {
@@ -419,7 +425,7 @@ func dnsBlock(c Config) M {
 	}
 	ns := []string{"https://1.1.1.1/dns-query", "https://dns.google/dns-query", "https://common.dot.dns.yandex.net/dns-query"}
 	return M{
-		"enable": true, "ipv6": !app.S().DisableIPv6, "enhanced-mode": mode, "fake-ip-range": "198.18.0.1/16",
+		"enable": true, "ipv6": !app.S().DisableIPv6, "enhanced-mode": mode, "fake-ip-range": fakeIPRange,
 		"fake-ip-filter": []string{"*.lan", "*.local", "*.localdomain", "+.msftconnecttest.com", "+.msftncsi.com",
 			"time.windows.com", "+.ntp.org", "+.pool.ntp.org", "stun.*.*", "stun.*.*.*", "+.stun.*.*", "localhost.ptlogin2.qq.com"},
 		"default-nameserver":      []string{"77.88.8.8", "1.1.1.1", "8.8.8.8"},
@@ -822,6 +828,9 @@ func Restart() error {
 	c := Load()
 	mu.Unlock()
 	c.Foreign = &snap
+	// The winws exclusion follows the tunnel set (1.3.17): refreshed
+	// here, where the fresh snapshot, config and caches meet.
+	applyTunnelExclude(c, snap)
 	mode := c.mode()
 	if mode == "off" || !Installed() {
 		stopEngine()

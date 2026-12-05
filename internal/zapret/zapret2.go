@@ -189,6 +189,7 @@ func build2Args() ([]string, error) {
 	args = append(args, blobArgs()...)
 	n := 0
 	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
+	var bodyArgs []string
 	bodyLines := Lines(Opt2Get())
 	if wsOn {
 		bodyLines = append([]string{youtubeWSProfile(wsMode)}, bodyLines...)
@@ -200,13 +201,15 @@ func build2Args() ([]string, error) {
 		}
 		t = strings.ReplaceAll(t, "<HOSTLIST_NOAUTO>", "--hostlist-exclude="+ExcludeList)
 		t = strings.ReplaceAll(t, "<HOSTLIST>", "--hostlist-exclude="+ExcludeList)
-		var fields []string
 		for _, f := range strings.Fields(t) {
-			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
+			bodyArgs = append(bodyArgs, absPathArg(strings.ReplaceAll(f, `"`, "")))
 			n++
 		}
-		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
+	// The tunnel exclusion lands in EVERY section (1.3.17): inserted
+	// over the whole body stream, where the --new boundaries are
+	// visible — per line they are not.
+	args = append(args, insertExcludeEverywhere(bodyArgs, ipsetArg)...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия Zapret2 пуста")
 	}

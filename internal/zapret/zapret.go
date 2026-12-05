@@ -209,19 +209,22 @@ func buildArgs(body []string) ([]string, error) {
 	}
 	n := 0
 	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
+	var bodyArgs []string
 	for _, l := range body {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
 		t = placeholderRx.ReplaceAllString(t, "--hostlist="+UserList+" --hostlist-exclude="+ExcludeList)
-		var fields []string
 		for _, f := range strings.Fields(t) {
-			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
+			bodyArgs = append(bodyArgs, absPathArg(strings.ReplaceAll(f, `"`, "")))
 			n++
 		}
-		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
+	// The tunnel exclusion lands in EVERY section (1.3.17), so it is
+	// inserted over the whole body stream, where section boundaries
+	// (the --new tokens) are visible — per line they are not.
+	args = append(args, insertExcludeEverywhere(bodyArgs, ipsetArg)...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия пуста — выберите стратегию")
 	}

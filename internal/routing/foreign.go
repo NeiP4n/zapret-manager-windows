@@ -12,7 +12,6 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/osx"
-	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 // Foreign VPNs (1.3.6, part B): other VPN clients working next to the
@@ -246,17 +245,16 @@ func LoadForeignSnapshot() ForeignSnapshot {
 }
 
 // SaveForeignSnapshot persists the snapshot and regenerates the winws
-// ipset-exclude file from it (B3б): the file's content is exactly the
-// snapshot's endpoints, one per line. zapret's builders only guarantee
-// the file's existence; the content is owned here (Р-11).
+// exclusion file (B3б). The file's content is the full tunnel set —
+// foreign endpoints + the manager's own tunnel endpoints + the fake-ip
+// pool — composed by the single writer in exclude.go (1.3.17; this
+// function used to write the foreign endpoints alone, which also
+// erased the tunnel entries on every refresh). zapret's builders only
+// guarantee the file's existence; the content is owned here (Р-11).
 func SaveForeignSnapshot(s ForeignSnapshot) {
 	b, _ := json.MarshalIndent(s, "", "  ")
 	_ = app.WriteFileAtomic(foreignSnapshotPath(), b)
-	content := ""
-	if len(s.Endpoints) > 0 {
-		content = strings.Join(s.Endpoints, "\n") + "\n"
-	}
-	_ = app.WriteText(zapret.ForeignExcludePath(), content)
+	WriteTunnelExclude(Load(), s)
 }
 
 // ForeignEqual compares two snapshots by what matters (Р-9): the process
