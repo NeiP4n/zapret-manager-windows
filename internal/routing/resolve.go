@@ -20,10 +20,13 @@ import (
 // resolves names at engine start; it does not — a hostname entry
 // silently excluded nothing, and the tunnel's transport to such a
 // node stayed inside the strategies' capture. Resolution therefore
-// happens here, when the exclusions are built: results are cached
-// for resolveCacheTTL and refreshed on every Restart, and a failed
-// lookup is logged and skipped — never written into the file as a
-// name.
+// happens here, when the exclusions are built: results — failures
+// included — are cached for resolveCacheTTL and refreshed on every
+// Restart, and a failed lookup is logged and skipped — never
+// written into the file as a name. Caching failures matters: the
+// exclusions are rebuilt far more often than Restart (panel polls,
+// writers), and an uncached dead name flooded the log with a
+// lookup line every couple of seconds (1.3.20).
 
 const (
 	resolveTimeout  = 3 * time.Second
@@ -86,6 +89,9 @@ func resolveEndpointIPs(server string) []string {
 	defer cancel()
 	addrs, err := resolveHost(ctx, host)
 	if err != nil {
+		resolveMu.Lock()
+		resolveCache[host] = resolveCacheEntry{ips: nil, at: time.Now()}
+		resolveMu.Unlock()
 		app.Logf("routing: не удалось разрешить адрес узла %s: %v — узел не попадёт в исключения winws", host, err)
 		return nil
 	}

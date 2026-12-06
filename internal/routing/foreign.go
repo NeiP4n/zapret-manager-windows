@@ -280,6 +280,25 @@ func ForeignEqual(a, b ForeignSnapshot) bool {
 	return a.ForeignTUN == b.ForeignTUN && eq(a.Names, b.Names) && eq(a.Exes, b.Exes) && eq(a.Endpoints, b.Endpoints)
 }
 
+// foreignMaterialEqual compares the parts of a snapshot whose change
+// justifies re-applying the engine: which foreign clients are present
+// and whether a foreign TUN is up. Endpoints are deliberately
+// excluded (see foreignTick).
+func foreignMaterialEqual(a, b ForeignSnapshot) bool {
+	eq := func(x, y []string) bool {
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if x[i] != y[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return a.ForeignTUN == b.ForeignTUN && eq(a.Names, b.Names) && eq(a.Exes, b.Exes)
+}
+
 var (
 	foreignMu       sync.Mutex
 	foreignDetectAt time.Time
@@ -308,18 +327,24 @@ func MaybeRefreshForeign() {
 }
 
 // foreignTick is the minute-Tick detection (Р-9): a material change of
-// the snapshot re-applies a generated engine; the comparison is against
-// the stored (= last applied) snapshot, so one change applies at most
-// once and the engine cannot flap.
+// the snapshot re-applies a generated engine. Material means the SET
+// of foreign clients or a foreign TUN appearing/disappearing — NOT
+// the endpoint list: a busy client's live connections churn every
+// minute, and comparing endpoints restarted the engine on almost
+// every tick while Clash Verge was in use, so a VPN switch never
+// settled (1.3.20, found live). Endpoint changes are saved with the
+// snapshot and take effect at the next natural Restart, which
+// re-detects anyway.
 func foreignTick() {
 	snap := Detect()
 	foreignMu.Lock()
 	foreignDetectAt = time.Now()
 	foreignMu.Unlock()
-	if ForeignEqual(snap, LoadForeignSnapshot()) {
+	material := !foreignMaterialEqual(snap, LoadForeignSnapshot())
+	SaveForeignSnapshot(snap)
+	if !material {
 		return
 	}
-	SaveForeignSnapshot(snap)
 	c := Load()
 	if c.mode() == "generated" && Installed() && !app.S().DirectAll {
 		_ = Restart()
