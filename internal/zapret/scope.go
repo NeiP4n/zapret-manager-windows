@@ -31,6 +31,15 @@ func ScopeHostlistPath() string { return app.P("state", "zapret-scope-hostlist.t
 // ScopeIpsetPath is the scope file with the bucket's IPs/CIDRs.
 func ScopeIpsetPath() string { return app.P("state", "zapret-scope-ipset.txt") }
 
+// VPNHostlistExcludePath is the state file routing fills with the
+// «Через VPN» bucket's domains (1.3.18). Unscoped builds insert it
+// as a --hostlist-exclude into every section: the bucket outranks
+// Zapret, so in the «Только Zapret» mode the full strategy must not
+// desync destinations mihomo sends into the tunnel. Scoped builds
+// never read it — the scope subtraction already removed the bucket
+// from the scope lists themselves.
+func VPNHostlistExcludePath() string { return app.P("state", "zapret-vpn-hostlist-exclude.txt") }
+
 // errScopeEmpty refuses an engine start in a scoped mode with an
 // empty «Через Zapret» bucket.
 var errScopeEmpty = errors.New("сейчас выбран режим трафика, где основной трафик идёт не через Zapret, поэтому Zapret может работать только по списку «Через Zapret» — а он пуст. Добавьте сайты в список «Через Zapret» на странице VPN или переключите режим трафика на «Только Zapret»")

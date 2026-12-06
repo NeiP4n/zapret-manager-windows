@@ -925,10 +925,17 @@ func register() {
 			if err := routing.CheckTrafficMode(mode); err != nil {
 				return err
 			}
-			if err := zapretForTrafficMode(mode); err != nil {
+			// Order matters (1.3.18): the routing half goes first —
+			// it persists the mode, rewrites the scope/exclude files
+			// and the mihomo config, and restarts a flagged-on Zapret
+			// engine onto the fresh files itself. Only then may the
+			// Zapret half start or stop an engine: starting one before
+			// the files were rewritten ran winws on the previous
+			// mode's scope.
+			if err := routing.SetTrafficMode(mode); err != nil {
 				return err
 			}
-			return routing.SetTrafficMode(mode)
+			return zapretForTrafficMode(mode)
 		})
 	})
 	// App picker (1.3.6, part A): running + installed programs for the
@@ -945,7 +952,8 @@ func register() {
 // one path carries the default traffic: «Только Zapret» turns the
 // target engine on (the same ladder the tray uses: Zapret2 when it
 // is installed, else Zapret; an engine already flagged on is left
-// alone), the other two modes turn Zapret off.
+// alone — the routing half, which runs first since 1.3.18, has
+// just restarted it onto the new scope files), the other two modes turn Zapret off.
 func zapretForTrafficMode(mode string) error {
 	s := app.S()
 	if mode == routing.TrafficModeZapret {

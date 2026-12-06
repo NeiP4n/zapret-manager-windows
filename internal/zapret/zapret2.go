@@ -1,7 +1,6 @@
 package zapret
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -214,7 +213,18 @@ func build2Args() ([]string, error) {
 	// The tunnel exclusion lands in EVERY section (1.3.17): inserted
 	// over the whole body stream, where the --new boundaries are
 	// visible — per line they are not.
-	args = append(args, insertExcludeEverywhere(bodyArgs, ipsetArg)...)
+	bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	// Unscoped builds also keep the «Через VPN» bucket's domains out
+	// of the strategy (1.3.18): the bucket outranks Zapret, and in
+	// the «Только Zapret» mode the full strategy would otherwise
+	// desync traffic mihomo sends into the tunnel. Scoped builds
+	// already subtracted the bucket from the scope itself.
+	if scoped, _, _ := scopeState(); !scoped {
+		if arg, ok := vpnHostlistExcludeArg(); ok {
+			bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
+		}
+	}
+	args = append(args, bodyArgs...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия Zapret2 пуста")
 	}
@@ -234,11 +244,12 @@ func Restart2() error {
 	}
 	args, err := build2Args()
 	if err != nil {
-		if errors.Is(err, errScopeEmpty) {
-			// The mode forbids this engine now: a winws2 left running
-			// with the old full strategy would break the mode's word.
-			osx.ProcStop(Proc2Name)
-		}
+		// Any build failure stops a running winws2 (1.3.18): the
+		// scope errors especially — errScopeNoSections used to leave
+		// the old wide strategy alive, breaking the mode's word.
+		// winws1's Restart has always stopped on any BuildArgs
+		// error; the contours now agree.
+		osx.ProcStop(Proc2Name)
 		return err
 	}
 	if err := osx.ProcStart(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {

@@ -186,6 +186,11 @@ type Config struct {
 	// NOT persisted in the routing KV — Restart fills it from
 	// state/foreignvpn.json; tests construct it by hand.
 	Foreign *ForeignSnapshot `json:"-"`
+	// OwnEndpoints is the resolved IP set of the manager's own
+	// tunnel endpoints (1.3.18), filled by Restart next to Foreign:
+	// Generate puts it into tun.route-exclude-address so the tunnel
+	// transport never routes into the tunnel itself. NOT persisted.
+	OwnEndpoints []string `json:"-"`
 }
 
 var (

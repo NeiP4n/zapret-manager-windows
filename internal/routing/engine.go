@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,7 +433,7 @@ func dnsBlock(c Config) M {
 		"default-nameserver":      []string{"77.88.8.8", "1.1.1.1", "8.8.8.8"},
 		"nameserver":              ns,
 		"proxy-server-nameserver": ns,
-		"respect-rules":           false,
+		"respect-rules":           true, // 1.3.18: mihomo's own DNS obeys the routing rules — in «Только VPN» the public DoH no longer leaks past the tunnel (and under winws filters)
 	}
 }
 
@@ -449,6 +450,20 @@ func baseConfig(c Config) M {
 		"dns": dnsBlock(c),
 	}
 	return m
+}
+
+// sortedUnique returns the list sorted and deduplicated.
+func sortedUnique(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Generate compiles Forkozz sections + Steer into a mihomo config.
@@ -516,10 +531,25 @@ func Generate(c Config) (M, error) {
 			rules = append(rules, "PROCESS-NAME,"+exe+",DIRECT")
 			procRules = true
 		}
-		if len(c.Foreign.Endpoints) > 0 {
-			if tun, ok := m["tun"].(M); ok {
-				tun["route-exclude-address"] = append([]string{}, c.Foreign.Endpoints...)
-			}
+	}
+	// Route exclusions for the TUN: the foreign ends (the peace
+	// above) plus the manager's OWN node IPs (1.3.18) — the tunnel's
+	// transport must reach its servers over the physical interface,
+	// never through the tunnel itself. Until 1.3.18 only the foreign
+	// ends were listed. Own endpoints arrive pre-resolved by Restart
+	// as plain IPs (the form the winws ipset file needs); mihomo
+	// parses route-exclude-address entries with netip.ParsePrefix
+	// and rejects a plain IP, failing the whole config test so the
+	// engine never starts (1.3.19). routePrefixes normalizes every
+	// entry for this field at write time.
+	var routeExclude []string
+	if !c.ForeignVPNOff && c.Foreign != nil {
+		routeExclude = append(routeExclude, c.Foreign.Endpoints...)
+	}
+	routeExclude = append(routeExclude, c.OwnEndpoints...)
+	if len(routeExclude) > 0 {
+		if tun, ok := m["tun"].(M); ok {
+			tun["route-exclude-address"] = sortedUnique(routePrefixes(routeExclude))
 		}
 	}
 
@@ -829,12 +859,25 @@ func Restart() error {
 	c := Load()
 	mu.Unlock()
 	c.Foreign = &snap
+	// The Zapret scope and the VPN-bucket hostlist exclusion follow
+	// the traffic mode + buckets (1.3.17/1.3.18): refreshed here,
+	// where the fresh snapshot, config and caches meet — and BEFORE
+	// the tunnel exclusion, whose engine restart must already read
+	// the fresh scope files. Until 1.3.18 the order was reversed,
+	// and a scope change alone never restarted a running engine at
+	// all: a bucket edit left winws on the old scope indefinitely.
+	scopeChanged := WriteScope(c)
+	vpnExcludeChanged := WriteVPNHostlistExclude(c)
+	// The generated config's route exclusions carry the manager's
+	// own node IPs next to the foreign ends (1.3.18).
+	c.OwnEndpoints = resolvedOwnEndpoints(c)
 	// The winws exclusion follows the tunnel set (1.3.17): refreshed
-	// here, where the fresh snapshot, config and caches meet.
-	applyTunnelExclude(c, snap)
-	// The Zapret scope follows the traffic mode + bucket (1.3.17):
-	// refreshed on the same apply paths.
-	WriteScope(c)
+	// here; when it restarts the engines, they pick up the fresh
+	// scope files too.
+	restarted := applyTunnelExclude(c, snap)
+	if (scopeChanged || vpnExcludeChanged) && !restarted {
+		restartZapretEngines()
+	}
 	mode := c.mode()
 	if mode == "off" || !Installed() {
 		stopEngine()
@@ -964,10 +1007,24 @@ type ctrlTransportError struct{ err error }
 func (e *ctrlTransportError) Error() string { return e.err.Error() }
 func (e *ctrlTransportError) Unwrap() error { return e.err }
 
+// ctrlStatusError is a controller call the mihomo API answered with
+// a non-2xx status. Typed (1.3.18) so callers can classify: the
+// readiness poll retries server errors while the controller warms
+// up, but a 401/403 or another client error will not heal by
+// waiting. The message format is the one doCtrl always produced.
+type ctrlStatusError struct {
+	code int
+	body string
+}
+
+func (e *ctrlStatusError) Error() string {
+	return fmt.Sprintf("mihomo: %d %s", e.code, e.body)
+}
+
 // doCtrl performs one controller call with an explicit client timeout.
 // A transport failure comes back as *ctrlTransportError (unwrapped by
 // apiCtx into the usual «mihomo не отвечает»); an HTTP error status is
-// a plain formatted error, exactly as before.
+// a *ctrlStatusError carrying the same message as before.
 func doCtrl(ctx context.Context, timeout time.Duration, method, path string, body any, out any) error {
 	c := Load()
 	var rd io.Reader
@@ -985,7 +1042,7 @@ func doCtrl(ctx context.Context, timeout time.Duration, method, path string, bod
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("mihomo: %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return &ctrlStatusError{code: resp.StatusCode, body: strings.TrimSpace(string(b))}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
@@ -1020,23 +1077,21 @@ type Group struct {
 	Nodes []Node `json:"nodes"`
 }
 
-// Groups lists selectable groups with their nodes and last delays (mixomo_proxies / forkop servers).
-func Groups() ([]Group, error) {
-	var r struct {
-		Proxies map[string]struct {
-			Name    string   `json:"name"`
-			Type    string   `json:"type"`
-			Now     string   `json:"now"`
-			All     []string `json:"all"`
-			Alive   bool     `json:"alive"`
-			History []struct {
-				Delay int `json:"delay"`
-			} `json:"history"`
-		} `json:"proxies"`
-	}
-	if err := api("GET", "/proxies", nil, &r); err != nil {
-		return nil, err
-	}
+// proxiesReply is the /proxies payload shape parseGroups reads.
+type proxiesReply struct {
+	Proxies map[string]struct {
+		Name    string   `json:"name"`
+		Type    string   `json:"type"`
+		Now     string   `json:"now"`
+		All     []string `json:"all"`
+		Alive   bool     `json:"alive"`
+		History []struct {
+			Delay int `json:"delay"`
+		} `json:"history"`
+	} `json:"proxies"`
+}
+
+func parseGroups(r proxiesReply) []Group {
 	var out []Group
 	for _, p := range r.Proxies {
 		if p.Type != "Selector" && p.Type != "URLTest" && p.Type != "Fallback" {
@@ -1057,7 +1112,27 @@ func Groups() ([]Group, error) {
 		out = append(out, g)
 	}
 	sortGroups(out)
-	return out, nil
+	return out
+}
+
+// Groups lists selectable groups with their nodes and last delays (mixomo_proxies / forkop servers).
+func Groups() ([]Group, error) {
+	var r proxiesReply
+	if err := api("GET", "/proxies", nil, &r); err != nil {
+		return nil, err
+	}
+	return parseGroups(r), nil
+}
+
+// groupsCtx is Groups over doCtrl with the caller's context, for
+// the readiness poll (1.3.18): unlike api() it keeps the error
+// types (transport vs status) the poll classifies retries on.
+func groupsCtx(ctx context.Context) ([]Group, error) {
+	var r proxiesReply
+	if err := doCtrl(ctx, ctrlTimeout, "GET", "/proxies", nil, &r); err != nil {
+		return nil, err
+	}
+	return parseGroups(r), nil
 }
 
 func sortGroups(g []Group) {

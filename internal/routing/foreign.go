@@ -253,7 +253,12 @@ func LoadForeignSnapshot() ForeignSnapshot {
 // guarantee the file's existence; the content is owned here (Р-11).
 func SaveForeignSnapshot(s ForeignSnapshot) {
 	b, _ := json.MarshalIndent(s, "", "  ")
-	_ = app.WriteFileAtomic(foreignSnapshotPath(), b)
+	if err := app.WriteFileAtomic(foreignSnapshotPath(), b); err != nil {
+		// Logged, never silent (1.3.18): a stale snapshot makes the
+		// page and the exclusions describe a machine that is no
+		// longer there.
+		app.Logf("routing: не удалось записать снимок чужих VPN %s: %v", foreignSnapshotPath(), err)
+	}
 	WriteTunnelExclude(Load(), s)
 }
 

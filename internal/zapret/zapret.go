@@ -229,7 +229,18 @@ func buildArgs(body []string) ([]string, error) {
 	// The tunnel exclusion lands in EVERY section (1.3.17), so it is
 	// inserted over the whole body stream, where section boundaries
 	// (the --new tokens) are visible — per line they are not.
-	args = append(args, insertExcludeEverywhere(bodyArgs, ipsetArg)...)
+	bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	// Unscoped builds also keep the «Через VPN» bucket's domains out
+	// of the strategy (1.3.18): the bucket outranks Zapret, and in
+	// the «Только Zapret» mode the full strategy would otherwise
+	// desync traffic mihomo sends into the tunnel. Scoped builds
+	// already subtracted the bucket from the scope itself.
+	if scoped, _, _ := scopeState(); !scoped {
+		if arg, ok := vpnHostlistExcludeArg(); ok {
+			bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
+		}
+	}
+	args = append(args, bodyArgs...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия пуста — выберите стратегию")
 	}

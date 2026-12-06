@@ -88,3 +88,66 @@ func insertExcludeEverywhere(fields []string, arg string) []string {
 	flush()
 	return out
 }
+
+// vpnHostlistExcludeArg returns the --hostlist-exclude argument for
+// the «Через VPN» bucket's domains when routing maintains a
+// non-empty file (1.3.18). Unlike foreignIpsetArg it does NOT
+// materialize the file: absence is meaningful — no live VPN group
+// or no domains in the bucket, nothing to exclude.
+func vpnHostlistExcludeArg() (string, bool) {
+	if !hasEntry(app.ReadText(VPNHostlistExcludePath())) {
+		return "", false
+	}
+	return "--hostlist-exclude=" + VPNHostlistExcludePath(), true
+}
+
+// insertHostlistExcludeEverywhere returns fields with arg inserted
+// into every section: right after the section's first --hostlist=
+// field when it has one, otherwise right after the section's first
+// field. A section already carrying this arg is left alone, and so
+// is a section with its own --hostlist-exclude (a strategy's own
+// list, or the user's exclude list from a <HOSTLIST> placeholder):
+// nfqws list options are not guaranteed to merge when repeated,
+// and the strategy author's exclusions win over the manager's
+// addition — a recorded limitation: the VPN bucket's domains are
+// not appended to such sections.
+func insertHostlistExcludeEverywhere(fields []string, arg string) []string {
+	var out []string
+	var sec []string
+	flush := func() {
+		if len(sec) == 0 {
+			return
+		}
+		hasArg, hlAt := false, -1
+		for i, f := range sec {
+			if f == arg || strings.HasPrefix(f, "--hostlist-exclude") {
+				hasArg = true
+			}
+			if hlAt < 0 && strings.HasPrefix(f, "--hostlist=") {
+				hlAt = i
+			}
+		}
+		switch {
+		case hasArg:
+			out = append(out, sec...)
+		case hlAt >= 0:
+			out = append(out, sec[:hlAt+1]...)
+			out = append(out, arg)
+			out = append(out, sec[hlAt+1:]...)
+		default:
+			out = append(out, sec[0], arg)
+			out = append(out, sec[1:]...)
+		}
+		sec = nil
+	}
+	for _, f := range fields {
+		if f == "--new" {
+			flush()
+			out = append(out, f)
+			continue
+		}
+		sec = append(sec, f)
+	}
+	flush()
+	return out
+}

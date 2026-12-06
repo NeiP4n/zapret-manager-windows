@@ -12,9 +12,10 @@ import (
 func TestTunnelExcludeContent(t *testing.T) {
 	got := tunnelExcludeContent(
 		[]string{"10.0.0.9", " 10.0.0.9 ", "", "193.32.16.5"},
-		[]string{"87.242.102.192", "node.example.com", "10.0.0.9"},
+		[]string{"87.242.102.192", "10.0.0.9"},
+		[]string{"203.0.113.7", "87.242.102.192"},
 	)
-	want := "10.0.0.9\n193.32.16.5\n198.18.0.1/16\n87.242.102.192\nnode.example.com\n"
+	want := "10.0.0.9\n193.32.16.5\n198.18.0.1/16\n203.0.113.7\n87.242.102.192\n"
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
@@ -26,7 +27,7 @@ func TestTunnelExcludeContent(t *testing.T) {
 // Even with nothing detected and no subscriptions, the pool is there:
 // an empty-looking file would leave the TUN leg unprotected.
 func TestTunnelExcludeContentEmptyInputs(t *testing.T) {
-	if got := tunnelExcludeContent(nil, nil); got != fakeIPRange+"\n" {
+	if got := tunnelExcludeContent(nil, nil, nil); got != fakeIPRange+"\n" {
 		t.Fatalf("got %q, want just the fake-ip pool", got)
 	}
 }

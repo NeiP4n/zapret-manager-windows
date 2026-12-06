@@ -135,7 +135,7 @@ func TestGenerateForeign(t *testing.T) {
 	}
 	tun, _ := m["tun"].(M)
 	excl, _ := tun["route-exclude-address"].([]string)
-	if len(excl) != 1 || excl[0] != "203.0.113.5" {
+	if len(excl) != 1 || excl[0] != "203.0.113.5/32" {
 		t.Fatalf("route-exclude-address = %v", tun["route-exclude-address"])
 	}
 

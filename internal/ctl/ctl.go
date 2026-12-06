@@ -389,7 +389,7 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "zapret", Label: "Zapret", Enabled: false},
 			{ID: "vpn", Label: "VPN", Enabled: false},
 			{ID: "autostart", Label: "Автозапуск", Enabled: false},
-			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+			{ID: "shutdown", Label: "Выключить приложение", Enabled: false},
 		}
 	}
 	if st.Light {
@@ -403,7 +403,7 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "zapret", Label: st.ZapretName + onOff(st.ZapretOn), Checked: st.ZapretOn, Enabled: false},
 			{ID: "vpn", Label: "VPN" + onOff(st.VPNOn), Checked: st.VPNOn, Enabled: false},
 			{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: false},
-			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+			{ID: "shutdown", Label: "Выключить приложение", Enabled: false},
 		}
 	}
 	return []MenuItem{
@@ -414,6 +414,6 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 		// The checkbox carries the state; an unreadable state disables
 		// the item rather than showing a guessed check (1.3.10).
 		{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: st.AutostartKnown},
-		{ID: "shutdown", Label: "Выключить всё", Enabled: true},
+		{ID: "shutdown", Label: "Выключить приложение", Enabled: true},
 	}
 }

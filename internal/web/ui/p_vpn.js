@@ -241,8 +241,8 @@ function vpnTechHTML(st) {
 // each mode does to Zapret, because the switch moves it too.
 function vpnModeHTML(st) {
   const modes = [
-    ['vpn', 'Только VPN', 'Всё, что не в списках ниже, идёт через выбранный сервер VPN. Zapret при этом выключается.'],
-    ['direct', 'Напрямую', 'Обычный интернет без обработки: ни VPN, ни Zapret.'],
+    ['vpn', 'Только VPN', 'Всё, что не в списках ниже, идёт через выбранный сервер VPN. Zapret в этом режиме работает только по списку «Через Zapret» ниже.'],
+    ['direct', 'Напрямую', 'Всё, что не в списках ниже, идёт напрямую, без VPN. Zapret в этом режиме работает только по списку «Через Zapret» ниже.'],
     ['zapret', 'Только Zapret', 'Без туннеля: всё идёт напрямую, а заблокированные сайты открывает Zapret.'],
   ];
   const cur = st.traffic_mode || '';

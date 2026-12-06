@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -958,29 +959,59 @@ func VPNPing() (map[string]int, error) {
 	return d, nil
 }
 
-// groupsForPing polls Groups() until the controller answers or the
+// groupsForPing polls the controller until it answers or the
 // readiness budget runs out, telling «process is gone» apart from
 // «controller is not answering yet»: any single failed call used to
 // be reported as «движок не запущен» even with mihomo alive and
-// serving traffic (2026-12-06).
+// serving traffic (2026-12-06). Only failures that can heal by
+// waiting are retried (1.3.18): a transport error (nobody listening
+// yet) and a 5xx (the API still warming up). A 401/403, another 4xx
+// or an undecodable answer will not heal — the poll returns at
+// once instead of burning the whole budget on a hopeless wait. The
+// budget itself is a context deadline, so an in-flight call is
+// bounded by it too.
 func groupsForPing() ([]Group, error) {
 	if !engineProcRunning() {
 		return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
 	}
-	deadline := time.Now().Add(pingReadyBudget)
+	ctx, cancel := context.WithTimeout(context.Background(), pingReadyBudget)
+	defer cancel()
 	for {
-		groups, err := Groups()
+		groups, err := groupsCtx(ctx)
 		if err == nil {
 			return groups, nil
 		}
 		if !engineProcRunning() {
 			return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("движок запущен, но контроллер не отвечает — подождите несколько секунд и попробуйте ещё раз")
+		if !pingRetryable(err) {
+			var se *ctrlStatusError
+			if errors.As(err, &se) {
+				return nil, fmt.Errorf("контроллер отклонил запрос: %v", err)
+			}
+			return nil, fmt.Errorf("контроллер вернул непонятный ответ: %v", err)
 		}
-		time.Sleep(pingRetryDelay)
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("движок запущен, но контроллер не отвечает — подождите несколько секунд и попробуйте ещё раз")
+		case <-time.After(pingRetryDelay):
+		}
 	}
+}
+
+// pingRetryable classifies a controller failure for the readiness
+// poll: transport errors and 5xx statuses may heal while mihomo
+// warms up; everything else (4xx, undecodable answers) is final.
+func pingRetryable(err error) bool {
+	var te *ctrlTransportError
+	if errors.As(err, &te) {
+		return true
+	}
+	var se *ctrlStatusError
+	if errors.As(err, &se) {
+		return se.code >= 500
+	}
+	return false
 }
 
 func lastPing() (map[string]int, int64) {
@@ -1393,9 +1424,9 @@ func VPNStatus() VPNStatusInfo {
 	st := VPNStatusInfo{
 		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
 		Ready: ctrlReady(),
-		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
+		Mode:  c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
 		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
-		BucketsOff: c.VPN.BucketsOff,
+		BucketsOff:     c.VPN.BucketsOff,
 		BucketWarnings: c.VPN.BucketWarnings,
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
