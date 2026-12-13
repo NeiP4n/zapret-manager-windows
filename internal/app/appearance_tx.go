@@ -30,6 +30,26 @@ func (e *RecoveryRequiredError) Error() string {
 }
 func (e *RecoveryRequiredError) Unwrap() error { return e.Cause }
 
+// RecoveryUnavailableError reports failed rollback when no independently
+// verified recovery file could be published. Never attach an untrusted
+// RecoveryPath to this failure.
+type RecoveryUnavailableError struct {
+	Cause    error
+	Rollback error
+	Rescue   error
+}
+
+func (e *RecoveryUnavailableError) Error() string {
+	return fmt.Sprintf("RecoveryUnavailable: операция не завершена (%v); откат не завершён (%v); проверенный снимок недоступен (%v)", e.Cause, e.Rollback, e.Rescue)
+}
+func (e *RecoveryUnavailableError) Unwrap() error {
+	return errors.Join(e.Cause, e.Rollback, e.Rescue)
+}
+
+// Production uses the verified handle-relative rescue publisher. The hook
+// permits deterministic fault injection without changing Windows networking.
+var appearancePublishRollbackRecovery = appearancePublishVerifiedRecovery
+
 // FileChange is a fully prepared write or removal, not an archive-supplied path.
 type FileChange struct {
 	Path   string
@@ -342,8 +362,16 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 			}
 		}
 		if len(failures) != 0 {
-			retain = true
-			return &RecoveryRequiredError{Cause: cause, Rollback: errors.Join(failures...), RecoveryPath: recovery}
+			retain = true // Keep original recovery material; never follow tmp for rescue.
+			rollbackErr := errors.Join(failures...)
+			verifiedPath, rescueErr := appearancePublishRollbackRecovery(snapshotBytes)
+			if rescueErr != nil || verifiedPath == "" {
+				if rescueErr == nil {
+					rescueErr = fmt.Errorf("публикация не вернула проверенный путь снимка")
+				}
+				return &RecoveryUnavailableError{Cause: cause, Rollback: rollbackErr, Rescue: rescueErr}
+			}
+			return &RecoveryRequiredError{Cause: cause, Rollback: rollbackErr, RecoveryPath: verifiedPath}
 		}
 		return cause
 	}

@@ -233,7 +233,12 @@ func TestAppearanceC34RollbackRecoveryRequired(t *testing.T) {
 	if !errors.As(err, &recovery) || recovery.RecoveryPath == "" {
 		t.Fatalf("want RecoveryRequired + material: %v", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(recovery.RecoveryPath, "snapshot.json"))
+	// Rollback failure now returns the independently verified recovery FILE.
+	// Keep the full metadata and pre-image assertions below.
+	if filepath.Dir(recovery.RecoveryPath) != app.P("appearance-recovery-failsafe") {
+		t.Fatalf("RecoveryRequired returned an unverified directory: %s", recovery.RecoveryPath)
+	}
+	raw, err := os.ReadFile(recovery.RecoveryPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -110,6 +110,7 @@ func TestAppearanceY06RollbackDirectorySwapFailsClosed(t *testing.T) {
 	old := appearanceBeforeHandleOperation
 	swapped := false
 	var moved string
+	var expectedSnapshot []byte
 	appearanceBeforeHandleOperation = func(p string) {
 		if p != dir {
 			return
@@ -126,6 +127,12 @@ func TestAppearanceY06RollbackDirectorySwapFailsClosed(t *testing.T) {
 		{Path: second, Data: []byte("two")},
 	}, FileOps{Write: func(p string, b []byte, m fs.FileMode) error {
 		if p == second {
+			matches, err := filepath.Glob(P("tmp", "appearance-recovery-*", "snapshot.json"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("snapshot candidates before rollback: %v %v", matches, err)
+			}
+			expectedSnapshot, err = os.ReadFile(matches[0])
+			if err != nil { t.Fatal(err) }
 			return failed
 		}
 		return atomicAppearanceWrite(p, b, m)
@@ -138,8 +145,12 @@ func TestAppearanceY06RollbackDirectorySwapFailsClosed(t *testing.T) {
 	if fi, e := os.Stat(moved); e != nil || !fi.IsDir() {
 		t.Fatalf("rollback removed old directory: %v", e)
 	}
-	if _, e := os.Stat(filepath.Join(recovery.RecoveryPath, "snapshot.json")); e != nil {
-		t.Fatalf("lost recovery snapshot: %v", e)
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
+		t.Fatalf("rollback returned an unchecked recovery parent: %s", recovery.RecoveryPath)
+	}
+	saved, e := os.ReadFile(recovery.RecoveryPath)
+	if e != nil || len(expectedSnapshot) == 0 || !bytes.Equal(saved, expectedSnapshot) {
+		t.Fatalf("rollback failed to preserve exact recovery snapshot bytes: %v", e)
 	}
 }
 
@@ -453,5 +464,125 @@ func TestAppearanceY06StageFailureBeforeTransferRetainsBytes(t *testing.T) {
 	}
 	if newData, err := os.ReadFile(target); err != nil || !bytes.Equal(newData, []byte("changed")) {
 		t.Fatalf("original write corrupted after stage failure: %q %v", newData, err)
+	}
+}
+
+
+// The rollback has already restored files when the compensation hook fires.
+// Swapping tmp at that precise barrier used to bypass cleanup via retain=true
+// and report a RecoveryPath through an attacker-controlled junction.
+func runAppearanceY06FailedRollbackWithTmpSwap(t *testing.T, failRescue func([]byte) (string, error)) (error, []byte, error, error) {
+	t.Helper()
+	backupReviewFixture(t)
+	target := P("state", "rollback-tmp-junction.json")
+	knownOld := []byte("INJECTED-ROLLBACK-EXACT-ORIGINAL-BYTES")
+	if err := os.WriteFile(target, knownOld, 0600); err != nil { t.Fatal(err) }
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "external-sentinel.txt")
+	if err := os.WriteFile(keep, []byte("outside-remains-untouched"), 0600); err != nil { t.Fatal(err) }
+
+	cause := errors.New("injected finish failure before rollback")
+	undoErr := errors.New("injected mandatory undo failure")
+	var expected []byte
+	var moved string
+	originalPublisher := appearancePublishRollbackRecovery
+	if failRescue != nil {
+		appearancePublishRollbackRecovery = func(b []byte) (string, error) {
+			if len(expected) == 0 || !bytes.Equal(b, expected) {
+				t.Fatal("rescue publisher did not receive complete original snapshot bytes")
+			}
+			return failRescue(b)
+		}
+	}
+	t.Cleanup(func() { appearancePublishRollbackRecovery = originalPublisher })
+
+	err := ApplyFileChangesWithRollback(
+		[]FileChange{{Path: target, Data: []byte("changed")}},
+		FileOps{},
+		func() error { return cause },
+		func() error {
+			matches, err := filepath.Glob(P("tmp", "appearance-recovery-*", "snapshot.json"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("snapshot candidates before tmp junction swap: %v %v", matches, err)
+			}
+			expected, err = os.ReadFile(matches[0])
+			if err != nil { t.Fatal(err) }
+			if !bytes.Contains(expected, []byte(base64.StdEncoding.EncodeToString(knownOld))) {
+				t.Fatal("durable pre-mutation snapshot did not contain original target bytes")
+			}
+			moved = swapAppearanceAncestor(t, P("tmp"), outside)
+			return undoErr
+		},
+		nil,
+	)
+	if moved == "" { t.Fatal("deterministic tmp swap barrier was not reached") }
+	if !errors.Is(err, cause) {
+		t.Fatalf("rollback trigger cause was lost: %v", err)
+	}
+	var rollbackErr error
+	var recovery *RecoveryRequiredError
+	var unavailable *RecoveryUnavailableError
+	switch {
+	case errors.As(err, &recovery):
+		rollbackErr = recovery.Rollback
+	case errors.As(err, &unavailable):
+		rollbackErr = unavailable.Rollback
+	default:
+		t.Fatalf("rollback failure was not classified: %v", err)
+	}
+	if !errors.Is(rollbackErr, undoErr) {
+		t.Fatalf("mandatory undo failure was lost: %v", err)
+	}
+	assertExternalSentinel(t, keep, "outside-remains-untouched")
+	if current, readErr := os.ReadFile(target); readErr != nil || !bytes.Equal(current, knownOld) {
+		t.Fatalf("failed undo corrupted already-restored target: %q %v", current, readErr)
+	}
+	matches, globErr := filepath.Glob(filepath.Join(moved, "appearance-recovery-*", "snapshot.json"))
+	if globErr != nil || len(matches) != 1 {
+		t.Fatalf("original recovery material was lost after swapping tmp: %v %v", matches, globErr)
+	}
+	originalSnapshot, readErr := os.ReadFile(matches[0])
+	if readErr != nil || !bytes.Equal(originalSnapshot, expected) {
+		t.Fatalf("original retained recovery snapshot was modified: %v", readErr)
+	}
+	return err, expected, cause, undoErr
+}
+
+func TestAppearanceY06RollbackTmpJunctionPublishesVerifiedRecovery(t *testing.T) {
+	err, expected, _, _ := runAppearanceY06FailedRollbackWithTmpSwap(t, nil)
+	var recovery *RecoveryRequiredError
+	if !errors.As(err, &recovery) || recovery.RecoveryPath == "" {
+		t.Fatalf("rollback failure did not produce checked RecoveryRequired: %v", err)
+	}
+	var unavailable *RecoveryUnavailableError
+	if errors.As(err, &unavailable) {
+		t.Fatalf("verified rescue incorrectly classified as unavailable: %v", err)
+	}
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
+		t.Fatalf("returned RecoveryPath through swapped tmp: %s", recovery.RecoveryPath)
+	}
+	saved, readErr := os.ReadFile(recovery.RecoveryPath)
+	if readErr != nil || !bytes.Equal(saved, expected) {
+		t.Fatalf("RecoveryRequired does not point to exact original snapshot bytes: %v", readErr)
+	}
+}
+
+func TestAppearanceY06RollbackTmpJunctionRescueFailureUnavailable(t *testing.T) {
+	rescueFailure := errors.New("injected recovery publisher failure")
+	err, expected, _, _ := runAppearanceY06FailedRollbackWithTmpSwap(t,
+		func(b []byte) (string, error) { return "", rescueFailure })
+	if len(expected) == 0 || !errors.Is(err, rescueFailure) {
+		t.Fatalf("injected publisher error or original snapshot was lost: %v", err)
+	}
+	var unavailable *RecoveryUnavailableError
+	if !errors.As(err, &unavailable) {
+		t.Fatalf("unverified rescue must produce RecoveryUnavailableError: %v", err)
+	}
+	if !errors.Is(unavailable.Rescue, rescueFailure) {
+		t.Fatalf("RecoveryUnavailableError does not contain real rescue cause: %v", unavailable.Rescue)
+	}
+	var required *RecoveryRequiredError
+	if errors.As(err, &required) {
+		t.Fatalf("false RecoveryRequired published without verified RecoveryPath: %s", required.RecoveryPath)
 	}
 }

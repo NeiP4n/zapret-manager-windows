@@ -93,8 +93,12 @@ func TestAppearanceY01FailedCompensatingReapplyRequiresRecovery(t *testing.T) {
 	if !errors.As(err, &recovery) || recovery.RecoveryPath == "" {
 		t.Fatalf("failed compensating reapply must be RecoveryRequired: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(recovery.RecoveryPath, "snapshot.json")); err != nil {
-		t.Fatalf("recovery material lost: %v", err)
+	if filepath.Dir(recovery.RecoveryPath) != app.P("appearance-recovery-failsafe") {
+		t.Fatalf("compensating failure returned an unchecked recovery parent: %s", recovery.RecoveryPath)
+	}
+	snapshot, readErr := os.ReadFile(recovery.RecoveryPath)
+	if readErr != nil || !bytes.Contains(snapshot, []byte("new.json")) {
+		t.Fatalf("compensating failure lost original recovery contents: %v", readErr)
 	}
 	assertState(t, before)
 }

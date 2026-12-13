@@ -56,7 +56,11 @@ func TestAppearanceY06PresetFinishDirectorySwapFailsClosed(t *testing.T) {
 	if fi, e := os.Stat(moved); e != nil || !fi.IsDir() {
 		t.Fatalf("original preset directory removed unsafely: %v", e)
 	}
-	if _, e := os.Stat(filepath.Join(recovery.RecoveryPath, "snapshot.json")); e != nil {
-		t.Fatalf("presets rollback lost recovery snapshot: %v", e)
+	if filepath.Dir(recovery.RecoveryPath) != app.P("appearance-recovery-failsafe") {
+		t.Fatalf("finish-hook rollback returned unchecked recovery parent: %s", recovery.RecoveryPath)
+	}
+	snapshot, e := os.ReadFile(recovery.RecoveryPath)
+	if e != nil || !bytes.Contains(snapshot, []byte("\"Files\"")) {
+		t.Fatalf("presets rollback lost recovery snapshot bytes: %v", e)
 	}
 }
