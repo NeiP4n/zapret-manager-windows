@@ -947,36 +947,24 @@ func register() {
 	})
 }
 
-// zapretForTrafficMode applies the Zapret half of a traffic-mode
-// switch (1.3.9). The three modes are exclusive by design — exactly
-// one path carries the default traffic: «Только Zapret» turns the
-// target engine on (the same ladder the tray uses: Zapret2 when it
-// is installed, else Zapret; an engine already flagged on is left
-// alone — the routing half, which runs first since 1.3.18, has
-// just restarted it onto the new scope files), the other two modes turn Zapret off.
+// zapretForTrafficMode changes the default path without disabling an
+// explicitly enabled Zapret engine. Routing has already refreshed its
+// scope and reapplied the engine; an empty scope stops the process but
+// keeps the user's enabled preference for the next bucket edit.
 func zapretForTrafficMode(mode string) error {
 	s := app.S()
-	if mode == routing.TrafficModeZapret {
-		switch {
-		case s.ZapretEnabled || s.Zapret2Enabled:
-			return nil
-		case zapret.Installed2():
-			return zapret.SetEnabled2(true)
-		default:
-			return zapret.SetEnabled(true)
-		}
+	return applyTrafficModeZapret(mode, s.ZapretEnabled || s.Zapret2Enabled,
+		zapret.Installed2, zapret.SetEnabled, zapret.SetEnabled2)
+}
+
+func applyTrafficModeZapret(mode string, enabled bool, installed2 func() bool, set1, set2 func(bool) error) error {
+	if mode != routing.TrafficModeZapret || enabled {
+		return nil
 	}
-	if s.ZapretEnabled {
-		if err := zapret.SetEnabled(false); err != nil {
-			return err
-		}
+	if installed2() {
+		return set2(true)
 	}
-	if s.Zapret2Enabled {
-		if err := zapret.SetEnabled2(false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return set1(true)
 }
 
 func argsPreview() string {
