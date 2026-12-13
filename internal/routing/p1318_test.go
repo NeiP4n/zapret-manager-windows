@@ -187,8 +187,15 @@ func TestWriteVPNHostlistExclude(t *testing.T) {
 		t.Fatal("повторная запись того же — не изменение")
 	}
 	c.VPN.Enabled = false
+	if WriteVPNHostlistExclude(c) {
+		t.Fatal("недоступность VPN не должна удалять защищённый selector")
+	}
+	if b, err := os.ReadFile(zapret.VPNHostlistExcludePath()); err != nil || string(b) != "example.org\n" {
+		t.Fatalf("исключение защищённого selector потеряно: %q, %v", b, err)
+	}
+	c.VPN.BucketsOff.VPN = c.VPN.Buckets.VPN
 	if !WriteVPNHostlistExclude(c) {
-		t.Fatal("выключение VPN должно убрать файл")
+		t.Fatal("явное отключение всех строк должно убрать исключение")
 	}
 	if _, err := os.Stat(zapret.VPNHostlistExcludePath()); !os.IsNotExist(err) {
 		t.Fatalf("файл остался: %v", err)

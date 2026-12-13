@@ -58,7 +58,9 @@ func Status() StatusInfo {
 func apply(ctx context.Context, c Config, say func(string, ...any)) error {
 	routingApplyMu.Lock()
 	defer routingApplyMu.Unlock()
-	zapret.SetRoutingPolicyError(errRoutingPending)
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+		return err
+	}
 	mu.Lock()
 	err := save(c)
 	mu.Unlock()
@@ -459,8 +461,8 @@ func ExplainRoute(target string) Explain { return ExplainRouteProg(target, "") }
 
 // ExplainRouteProg mirrors Generate step for step (Р-7): global
 // exclusions → private ranges → foreign-VPN rules (B2) → buckets by
-// bucketEntry (the VPN bucket only when its group exists) → sections →
-// Steer → MATCH,DIRECT. The program is optional; sections and Steer
+// bucketEntry (protected VPN selectors reject when unavailable) →
+// sections → Steer → default. Direct mode overrides all these routes. The program is optional; sections and Steer
 // judge by address only, so a program-only query answers honestly that
 // the rest depends on the destination.
 func ExplainRouteProg(target, program string) Explain {
@@ -469,6 +471,10 @@ func ExplainRouteProg(target, program string) Explain {
 	ip := net.ParseIP(t)
 	prog := bucketBase(program)
 	r := Explain{Target: t, Program: prog}
+	if c.TrafficMode == TrafficModeDirect {
+		r.Route, r.Reason = "напрямую", "режим «Напрямую» — все списки маршрутизации и Zapret временно не применяются"
+		return r
+	}
 	if c.mode() == "mixomo" {
 		r.Route, r.Reason = "по правилам Mixomo", "используется своя конфигурация mihomo — смотрите её правила"
 		return r
@@ -496,9 +502,12 @@ func ExplainRouteProg(target, program string) Explain {
 		}
 	}
 	_, _, vpnGroupLive := vpnBucketSets(c)
-	vpnUnavailable := c.VPN.Enabled && !vpnGroupLive && matchBucket(bk.VPN, t, ip, prog)
-	if vpnGroupLive && matchBucket(bk.VPN, t, ip, prog) {
-		r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+	if matchBucket(bk.VPN, t, ip, prog) {
+		if protectedVPNTarget(vpnGroupLive) == "REJECT" {
+			r.Route, r.Reason = "BLOCK", "список «Через VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации, без DIRECT fallback"
+		} else {
+			r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+		}
 		return r
 	}
 	if matchBucket(bk.Direct, t, ip, prog) {
@@ -510,19 +519,19 @@ func ExplainRouteProg(target, program string) Explain {
 			r.Route, r.Reason = "напрямую", "список «Через Zapret»: PROCESS-NAME направляет программу напрямую, но winws не умеет выбирать её по имени"
 			return r
 		}
-		r.Route, r.Reason = "Zapret", "список «Через Zapret» — напрямую, при включённом и разрешённом политикой Zapret"
+		r.Route, r.Reason = "Zapret", "список «Через Zapret» — план: DIRECT с обработкой только при включённом движке и валидном непустом scope; не подтверждение прохождения пакетов"
 		return r
 	}
-	if c.mode() == "off" && c.TrafficMode == "" && !vpnUnavailable {
+	if c.mode() == "off" && c.TrafficMode == "" {
 		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
 		return r
 	}
 	if t == "" {
 		switch {
-		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+		case c.TrafficMode == TrafficModeVPN && vpnGroupLive:
 			r.Route, r.Reason = "VPN", "программа не попала ни в один список; режим трафика «Только VPN» — остальной трафик идёт через VPN"
-		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
-			r.Route, r.Reason = "напрямую", "программа не попала ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+		case c.TrafficMode == TrafficModeVPN:
+			r.Route, r.Reason = "BLOCK", "режим «Только VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации"
 		case c.TrafficMode == TrafficModeZapret:
 			r.Route, r.Reason = "Zapret", "программа не попала ни в один список; режим трафика «Только Zapret»"
 		case c.TrafficMode == TrafficModeDirect:
@@ -566,16 +575,14 @@ func ExplainRouteProg(target, program string) Explain {
 		}
 	}
 	switch {
-	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+	case c.TrafficMode == TrafficModeVPN && vpnGroupLive:
 		r.Route, r.Reason = "VPN", "не попадает ни в один список; режим трафика «Только VPN» — всё остальное идёт через VPN"
-	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
-		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+	case c.TrafficMode == TrafficModeVPN:
+		r.Route, r.Reason = "BLOCK", "режим «Только VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации"
 	case c.TrafficMode == TrafficModeZapret:
 		r.Route, r.Reason = "Zapret", "не попадает ни в один список; режим трафика «Только Zapret» — напрямую, а Zapret обрабатывает трафик сам"
 	case c.TrafficMode == TrafficModeDirect:
 		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим трафика «Напрямую»"
-	case vpnUnavailable:
-		r.Route, r.Reason = "напрямую", "строка есть в списке «Через VPN», но серверов нет — правило сейчас не действует"
 	default:
 		r.Route, r.Reason = "напрямую", "не попадает ни в один список"
 	}

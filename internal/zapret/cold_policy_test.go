@@ -425,3 +425,49 @@ func TestInitialLaunchPolicyFailureStopsPeer(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectTrafficModeRefusesEvenPublishedNonemptyScope(t *testing.T) {
+	if !app.Dev {
+		t.Skip("simulation only")
+	}
+	p7State(t)
+	oldSettings := app.S()
+	t.Cleanup(func() {
+		stopBoth()
+		app.Update(func(s *app.Settings) { *s = oldSettings })
+	})
+	app.Update(func(s *app.Settings) {
+		s.Expert, s.DirectAll = true, false
+		s.ZapretEnabled, s.Zapret2Enabled = true, true
+	})
+	// Adversarial fixture: a matching but nonempty old publication
+	// must not authorize Direct mode, even at the supervisor boundary.
+	if err := app.WriteText(app.P("state", "routing.json"), `{"traffic_mode":"direct"}`); err != nil {
+		t.Fatal(err)
+	}
+	publishTestPolicy(t, RoutingPolicyFiles{
+		Scoped: true, ScopeHost: "zap.example.com\n",
+		IPExclude: "198.18.0.1/16\n",
+	})
+	t.Cleanup(stopBoth)
+	for _, two := range []bool{false, true} {
+		enable, restart := SetEnabled, Restart
+		if two { enable, restart = SetEnabled2, Restart2 }
+		spec := guardedRoutingSpec(osx.ProcSpec{}, two)
+		if err := spec.BeforeLaunch(); !errors.Is(err, errDirectTrafficMode) {
+			t.Fatalf("supervisor accepted Direct mode (two=%v): %v", two, err)
+		}
+		if err := enable(true); !errors.Is(err, errDirectTrafficMode) {
+			t.Fatalf("manual start accepted Direct mode (two=%v): %v", two, err)
+		}
+		if err := restart(); err != nil {
+			t.Fatalf("restart must pause Direct mode (two=%v): %v", two, err)
+		}
+	}
+	if osx.ProcRunning(ProcName) || osx.ProcRunning(Proc2Name) {
+		t.Fatal("Direct mode left a contour running")
+	}
+	if st := app.S(); !st.ZapretEnabled || !st.Zapret2Enabled {
+		t.Fatal("Direct mode changed saved preferences")
+	}
+}

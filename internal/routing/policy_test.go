@@ -24,9 +24,12 @@ func TestProtectedScopeOverlap(t *testing.T) {
 	if strings.Join(hd, ",") != "direct.example.com,vpn.example.com" || len(hn) != 3 {
 		t.Fatalf("partial overlaps must also be excluded: %v %v", hd, hn)
 	}
-	d, n = scopeDestinations(bk, false)
-	if !slices.Contains(d, "vpn.example.com") || !slices.Contains(n, "203.0.113.5/32") {
-		t.Fatalf("inactive VPN claims nothing: %v %v", d, n)
+	// Actual scope generation must protect the VPN bucket even when
+	// the master switch is off or all endpoints are unavailable.
+	c := Config{TrafficMode: TrafficModeVPN, VPN: VPNConfig{Buckets: bk}}
+	d, n = zapretScopeContent(c)
+	if slices.Contains(d, "vpn.example.com") || slices.Contains(n, "203.0.113.5/32") || !slices.Contains(d, "example.com") {
+		t.Fatalf("unavailable VPN selector escaped protection: %v %v", d, n)
 	}
 }
 
@@ -51,6 +54,23 @@ func TestPolicyPriorityAndDefault(t *testing.T) {
 				t.Fatal(err)
 			}
 			rules := m["rules"].([]string)
+			if mode == TrafficModeDirect {
+				if len(rules) != 1 || rules[0] != "MATCH,DIRECT" {
+					t.Fatalf("Direct mode must override all buckets: %v", rules)
+				}
+				if c.mode() != "off" {
+					t.Fatal("Direct mode must suppress mihomo")
+				}
+				if d, n := zapretScopeContent(c); len(d)+len(n) != 0 {
+					t.Fatalf("Direct mode has nonempty Zapret scope: %v %v", d, n)
+				}
+				for _, host := range []string{"vpn.example.com", "direct.example.com", "zap.example.com", "other.example.com", "203.0.113.5", "192.0.2.5", "192.0.2.200"} {
+					if r := ExplainRoute(host); r.Route != "напрямую" {
+						t.Fatalf("Direct override: %s: %+v", host, r)
+					}
+				}
+				continue
+			}
 			v, d, z := indexOf(rules, "DOMAIN-SUFFIX,vpn.example.com,VPN"), indexOf(rules, "DOMAIN-SUFFIX,direct.example.com,DIRECT"), indexOf(rules, "DOMAIN-SUFFIX,zap.example.com,DIRECT")
 			if v < 0 || !(v < d && d < z) {
 				t.Fatalf("wrong priority: %v", rules)
@@ -117,7 +137,7 @@ func TestProtectedExclusionFiles(t *testing.T) {
 }
 
 func TestProcessAndRedirHostPolicyRefusal(t *testing.T) {
-	c := Config{TrafficMode: TrafficModeDirect}
+	c := Config{TrafficMode: TrafficModeVPN}
 	c.VPN.Buckets.Direct = "app.exe"
 	if err := zapretPolicyConstraint(c); err == nil || !strings.Contains(err.Error(), "PROCESS-NAME") {
 		t.Fatalf("process exclusion must fail closed: %v", err)
@@ -131,5 +151,77 @@ func TestProcessAndRedirHostPolicyRefusal(t *testing.T) {
 	c.DNSMode = "fake-ip"
 	if err := zapretPolicyConstraint(c); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnavailableVPNSelectorsNeverFallbackDirect(t *testing.T) {
+	p1312Base(t)
+	old := Load()
+	t.Cleanup(func() { _ = save(old) })
+	const id = "policy-protected-vpn"
+	t.Cleanup(func() { _ = os.Remove(vpnCachePath(id)) })
+	for _, enabled := range []bool{false, true} {
+		for _, haveNode := range []bool{false, true} {
+			c := vpnCfg(VPNSub{ID: id, Name: "fixture", Enabled: true})
+			c.VPN.Enabled = enabled
+			c.TrafficMode = TrafficModeVPN
+			c.VPN.Buckets = VPNBuckets{
+				VPN: "protected.example.com\n203.0.113.0/25",
+				Direct: "direct.example.com\nprotected.example.com",
+				Zapret: "zap.example.com\nprotected.example.com\n203.0.113.7",
+			}
+			var nodes []ParsedNode
+			if haveNode { nodes = []ParsedNode{goodNode("DIRECT")} }
+			if err := saveCache(id, nodes); err != nil { t.Fatal(err) }
+			if err := save(c); err != nil { t.Fatal(err) }
+			m, err := Generate(c)
+			if err != nil { t.Fatal(err) }
+			target, route := "REJECT", "BLOCK"
+			if enabled && haveNode { target, route = "VPN", "VPN" }
+			rules := m["rules"].([]string)
+			if rules[len(rules)-1] != "MATCH,"+target {
+				t.Fatalf("enabled=%v nodes=%v default: %v", enabled, haveNode, rules)
+			}
+			v := indexOf(rules, "DOMAIN-SUFFIX,protected.example.com,"+target)
+			d := indexOf(rules, "DOMAIN-SUFFIX,direct.example.com,DIRECT")
+			z := indexOf(rules, "DOMAIN-SUFFIX,zap.example.com,DIRECT")
+			ip := indexOf(rules, "IP-CIDR,203.0.113.0/25,"+target+",no-resolve")
+			if v < 0 || ip < 0 || !(v < d && d < z) {
+				t.Fatalf("protected rule lost priority: %v", rules)
+			}
+			if groups, ok := m["proxy-groups"].([]M); ok {
+				for _, g := range groups {
+					if g["name"] == vpnGroup || g["name"] == vpnAutoGroup {
+						if contains(g["proxies"].([]string), "DIRECT") {
+							t.Fatalf("protected selector admits DIRECT: %v", g)
+						}
+					}
+				}
+			}
+			for host, want := range map[string]string{
+				"protected.example.com": route, "203.0.113.7": route,
+				"default.example.com": route, "direct.example.com": "напрямую", "zap.example.com": "Zapret",
+			} {
+				if r := ExplainRoute(host); r.Route != want {
+					t.Fatalf("enabled=%v nodes=%v host=%s: %+v, want %s", enabled, haveNode, host, r, want)
+				}
+			}
+			domains, ips := zapretScopeContent(c)
+			if strings.Join(domains, ",") != "zap.example.com" || len(ips) != 0 {
+				t.Fatalf("scope widened over protected selectors: %v %v", domains, ips)
+			}
+			if c.mode() != "generated" {
+				t.Fatal("unavailable VPN must not remove the REJECT policy from generation")
+			}
+		}
+	}
+}
+
+func TestProtectedSelectorRefusesDirectControlRequest(t *testing.T) {
+	// No network request is necessary or allowed for this negative case.
+	for _, node := range []string{"DIRECT", "direct"} {
+		if err := Select(vpnGroup, node); err == nil || !strings.Contains(err.Error(), "запрещён") {
+			t.Fatalf("unsafe selector request was not refused: %v", err)
+		}
 	}
 }

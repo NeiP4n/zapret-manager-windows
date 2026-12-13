@@ -15,7 +15,8 @@ import (
 // second report): routing owns the traffic mode and the buckets, so
 // routing maintains the scope files the zapret builders read
 // (zapret's scope.go). In the «Только VPN» and «Напрямую» modes the
-// files exist and carry the effective «Через Zapret» bucket; in the
+// files exist; VPN mode carries the effective «Через Zapret» bucket,
+// Direct mode carries an empty scope and suppresses both engines. In the
 // «Только Zapret» mode — and when no mode was ever chosen (legacy
 // behaviour) — the files are removed and the engines run their full
 // strategy. Refreshed from Restart(), the funnel of every apply
@@ -24,8 +25,11 @@ import (
 // VPN and Direct take priority over Zapret. Whole overlaps can be
 // removed here; partial overlaps also require negative selectors.
 func zapretScopeContent(c Config) (domains, ips []string) {
-	_, _, live := vpnBucketSets(c)
-	return scopeDestinations(c.activeBuckets(), live)
+	if c.TrafficMode == TrafficModeDirect {
+		return nil, nil
+	}
+	// A protected selector remains protected when its VPN is unavailable.
+	return scopeDestinations(c.activeBuckets(), true)
 }
 
 func protectedDestSets(bk VPNBuckets, vpnLive bool) ([]string, []netip.Prefix) {
@@ -113,10 +117,9 @@ func cidrClaimedBy(vpnNets []netip.Prefix, cidr string) bool {
 	return false
 }
 
-// vpnBucketSets returns the destinations the «Через VPN» bucket
-// claims, or live=false when the bucket cannot claim anything —
-// VPN off, or no live group (Generate emits no VPN-bucket rules
-// then either, so the bucket must not shrink or exclude anything).
+// vpnBucketSets reports availability of the VPN outbound group.
+// It must not be used to decide whether a protected selector is excluded
+// from Zapret: an unavailable selector compiles to REJECT.
 func vpnBucketSets(c Config) (doms []string, nets []netip.Prefix, live bool) {
 	if !c.VPN.Enabled {
 		return nil, nil, false
@@ -163,8 +166,7 @@ func WriteVPNHostlistExclude(c Config) bool {
 }
 
 func bucketHostExcludeContent(c Config) string {
-	_, _, live := vpnBucketSets(c)
-	doms, _ := protectedDestSets(c.activeBuckets(), live)
+	doms, _ := protectedDestSets(c.activeBuckets(), true)
 	return joinScopeLines(doms)
 }
 
@@ -211,10 +213,9 @@ func removeScopeFile(path string) (bool, error) {
 // TUN leg from the same real destination on the direct interface.
 func zapretPolicyConstraint(c Config) error {
 	bk := c.activeBuckets()
-	_, _, live := vpnBucketSets(c)
 	_, directProc := bucketRules(bk.Direct, "DIRECT")
 	_, vpnProc := bucketRules(bk.VPN, "VPN")
-	if directProc || (live && vpnProc) {
+	if directProc || vpnProc {
 		return fmt.Errorf("Zapret остановлен: исключение PROCESS-NAME в списках «Напрямую»/«Через VPN» нельзя точно применить в winws")
 	}
 	if c.mode() == "mixomo" {

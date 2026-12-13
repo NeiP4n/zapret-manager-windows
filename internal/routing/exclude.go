@@ -115,8 +115,7 @@ func writeTunnelExcludeChecked(c Config, snap ForeignSnapshot) (bool, error) {
 }
 
 func tunnelPolicyContent(c Config, snap ForeignSnapshot, endpoints []string) string {
-	_, _, live := vpnBucketSets(c)
-	_, nets := protectedDestSets(c.activeBuckets(), live)
+	_, nets := protectedDestSets(c.activeBuckets(), true)
 	var bucketIPs []string
 	for _, n := range nets {
 		bucketIPs = append(bucketIPs, n.String())

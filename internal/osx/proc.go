@@ -71,7 +71,9 @@ func LogPath(name string) string { return app.P("logs", name+".log") }
 func ProcStart(spec ProcSpec) error {
 	procLifeMu.Lock()
 	defer procLifeMu.Unlock()
-	procStopLocked(spec.Name)
+	if err := procStopLocked(spec.Name); err != nil {
+		return err
+	}
 	if !app.Exists(spec.Exe) && !app.Dev {
 		return fmt.Errorf("не найден %s — переустановите компонент", filepath.Base(spec.Exe))
 	}
@@ -220,38 +222,70 @@ func (p *proc) watch() {
 }
 
 func ProcStop(name string) {
-	procLifeMu.Lock()
-	defer procLifeMu.Unlock()
-	procStopLocked(name)
+	if err := ProcStopChecked(name); err != nil {
+		app.Logf("%v", err)
+	}
 }
 
-// procStopLocked is ProcStop with procLifeMu already held.
-func procStopLocked(name string) {
+// ProcStopChecked confirms exit of the tracked instance. Keep the
+// stopping entry on error so a replacement cannot overwrite it and
+// later stop/recovery can still address the same instance.
+func ProcStopChecked(name string) error {
+	procLifeMu.Lock()
+	defer procLifeMu.Unlock()
+	return procStopLocked(name)
+}
+
+// procStopLocked is ProcStopChecked with procLifeMu already held.
+func procStopLocked(name string) error {
 	procMu.Lock()
 	p := procs[name]
 	if p == nil {
 		procMu.Unlock()
-		return
+		return nil
 	}
-	p.stopping = true
-	close(p.stopCh)
+	if !p.stopping {
+		p.stopping = true
+		close(p.stopCh)
+	}
 	cmd := p.cmd
-	delete(procs, name)
-	procMu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		killTree(cmd.Process.Pid)
-		_ = cmd.Process.Kill()
-		for i := 0; i < 30; i++ {
-			procMu.Lock()
-			r := p.running
-			procMu.Unlock()
-			if !r {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+	// A simulated instance has no exec.Cmd or Wait goroutine.
+	if !p.running || (app.Dev && cmd == nil && p.pid == 4242) {
+		p.running = false
+		delete(procs, name)
+		procMu.Unlock()
+		app.Logf("stop %s", name)
+		return nil
 	}
-	app.Logf("stop %s", name)
+	if cmd == nil || cmd.Process == nil {
+		err := fmt.Errorf("%s: завершение процесса не подтверждено", name)
+		p.lastErr = err.Error()
+		procMu.Unlock()
+		return err
+	}
+	procMu.Unlock()
+
+	killTree(cmd.Process.Pid)
+	killErr := cmd.Process.Kill()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		procMu.Lock()
+		if !p.running {
+			delete(procs, name)
+			procMu.Unlock()
+			app.Logf("stop %s", name)
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			err := errors.Join(fmt.Errorf("%s: завершение процесса не подтверждено за 3 секунды", name), killErr)
+			p.lastErr = err.Error()
+			procMu.Unlock()
+			return err
+		}
+		procMu.Unlock()
+		// cmd.Wait publishes exit under procMu, not procLifeMu.
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 type ProcState struct {
@@ -305,7 +339,9 @@ func StopAll() {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
-			procStopLocked(name)
+			if err := procStopLocked(name); err != nil {
+				app.Logf("%v", err)
+			}
 		}(n)
 	}
 	wg.Wait()

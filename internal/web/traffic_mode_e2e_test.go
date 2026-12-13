@@ -158,6 +158,31 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 			t.Fatalf("refill scope must resume: %+v", st)
 		}
 
+		// Direct overrides a nonempty Zapret bucket, preserving the
+		// saved preference without admitting either a manual or auto start.
+		if st := modeJob(routing.TrafficModeDirect); st.Failed {
+			t.Fatalf("Direct with nonempty bucket must pause: %+v", st)
+		}
+		assertStopped()
+		if got := app.ReadText(zapret.ScopeHostlistPath()); got != "" {
+			t.Fatalf("Direct retained positive scope: %q", got)
+		}
+		if st := app.S(); st.ZapretEnabled != !two || st.Zapret2Enabled != two {
+			t.Fatal("Direct reset preference")
+		}
+		enable := zapret.SetEnabled
+		if two { enable = zapret.SetEnabled2 }
+		if err := enable(true); err == nil {
+			t.Fatal("manual start bypassed Direct")
+		}
+		if err := restart(); err != nil {
+			t.Fatalf("automatic Direct pause must be successful: %v", err)
+		}
+		assertStopped()
+		if st := modeJob(routing.TrafficModeVPN); st.Failed || !osx.ProcRunning(proc) {
+			t.Fatalf("VPN must restore a valid scoped preference: %+v", st)
+		}
+
 		// Inject a scope WRITE failure while a previously enabled process
 		// is running. Leave the old scope intact to test the stale-file case.
 		c = routing.Load()
@@ -178,7 +203,7 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 		if err := zapret.Restart2(); two && err == nil {
 			t.Fatal("manual restart2 accepted stale scope")
 		}
-		if st := modeJob(routing.TrafficModeDirect); st.Failed || !osx.ProcRunning(proc) {
+		if st := modeJob(routing.TrafficModeVPN); st.Failed || !osx.ProcRunning(proc) {
 			t.Fatalf("successful policy reapply must recover: %+v", st)
 		}
 
@@ -217,5 +242,12 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 			t.Fatalf("disabled engine must not restart: %+v", st)
 		}
 		assertStopped()
+		if st := modeJob(routing.TrafficModeVPN); st.Failed {
+			t.Fatalf("VPN after manual stop: %+v", st)
+		}
+		assertStopped()
+		if st := app.S(); st.ZapretEnabled || st.Zapret2Enabled {
+			t.Fatal("mode switch resurrected manually stopped engine")
+		}
 	}
 }

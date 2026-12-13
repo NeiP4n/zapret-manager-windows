@@ -260,12 +260,12 @@ func restart2Locked() error {
 		return nil
 	}
 	if err := checkLaunchPolicy(); err != nil {
-		osx.ProcStop(Proc2Name)
-		if errors.Is(err, errScopeEmpty) {
-			return nil
+		stopErr := osx.ProcStopChecked(Proc2Name)
+		if errors.Is(err, errScopeEmpty) || errors.Is(err, errDirectTrafficMode) {
+			return stopErr
 		}
 		stopOnPolicyFailure(err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	args, err := build2Args()
 	if err != nil {
@@ -297,8 +297,7 @@ func SetEnabled2(on bool) error {
 	defer routingPolicyStartMu.Unlock()
 	if !on {
 		app.Update(func(s *app.Settings) { s.Zapret2Enabled = false })
-		osx.ProcStop(Proc2Name)
-		return nil
+		return osx.ProcStopChecked(Proc2Name)
 	}
 	s := app.S()
 	if s.DirectAll {

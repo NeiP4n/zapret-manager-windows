@@ -53,14 +53,32 @@ var startRoutingProcess = osx.ProcStart
 // SetRoutingPolicyError stops both supervised processes before a
 // policy update or on failure. Only a complete apply releases the gate.
 func SetRoutingPolicyError(err error) {
-	routingPolicyStartMu.Lock()
-	defer routingPolicyStartMu.Unlock()
-	if err == nil {
-		routingPolicyFailure.Store(nil)
+	if err != nil {
+		if stopErr := QuiesceRoutingPolicy(err); stopErr != nil {
+			app.Logf("Zapret: %v", stopErr)
+		}
 		return
 	}
-	routingPolicyFailure.Store(&policyFailure{err: err})
-	stopBoth()
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	routingPolicyFailure.Store(nil)
+}
+
+// QuiesceRoutingPolicy closes the shared start gate before stopping
+// either contour. Routing callers must check the stop acknowledgement
+// before changing policy files or activating another route.
+func QuiesceRoutingPolicy(reason error) error {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if reason == nil {
+		return errors.New("не задана причина остановки политики")
+	}
+	routingPolicyFailure.Store(&policyFailure{err: reason})
+	if err := stopBothChecked(); err != nil {
+		routingPolicyFailure.Store(&policyFailure{err: errors.Join(reason, err)})
+		return err
+	}
+	return nil
 }
 
 // RoutingPolicyFiles describes the exact lists published by routing.
@@ -140,9 +158,20 @@ func checkBuildPolicy() error {
 	return checkPublishedPolicy()
 }
 
+var errDirectTrafficMode = errors.New("режим «Напрямую»: Zapret временно не применяется")
+
 func checkLaunchPolicy() error {
 	if err := checkPublishedPolicy(); err != nil {
 		return err
+	}
+	mode, err := persistedTrafficMode()
+	if err != nil {
+		return err
+	}
+	// Reject even if a stale or externally supplied nonempty scope
+	// happens to match the current publication.
+	if mode == "direct" {
+		return errDirectTrafficMode
 	}
 	return checkScope()
 }
@@ -197,13 +226,21 @@ func handleRelaunchPolicyFailure(expected *RoutingPolicyFiles, err error) {
 func stopOnPolicyFailure(err error) {
 	if errors.Is(err, errScopeInvalid) {
 		routingPolicyFailure.Store(&policyFailure{err: err})
-		stopBoth()
+		if stopErr := stopBothChecked(); stopErr != nil {
+			routingPolicyFailure.Store(&policyFailure{err: errors.Join(err, stopErr)})
+			app.Logf("Zapret: %v", stopErr)
+		}
 	}
 }
 
+func stopBothChecked() error {
+	return errors.Join(osx.ProcStopChecked(ProcName), osx.ProcStopChecked(Proc2Name))
+}
+
 func stopBoth() {
-	osx.ProcStop(ProcName)
-	osx.ProcStop(Proc2Name)
+	if err := stopBothChecked(); err != nil {
+		app.Logf("Zapret: %v", err)
+	}
 }
 
 var errSavedConflict = errors.New("Zapret и Zapret2 одновременно включены в настройках — отключите один из движков или включите Expert mode")

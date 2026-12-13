@@ -239,7 +239,7 @@ func vpnProxiesGroups(c Config, caches map[string][]ParsedNode) (proxies []M, gr
 	groups = []M{
 		{"name": vpnAutoGroup, "type": "url-test", "proxies": names,
 			"url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "lazy": false},
-		{"name": vpnGroup, "type": "select", "proxies": append(append([]string{vpnAutoGroup}, names...), "DIRECT")},
+		{"name": vpnGroup, "type": "select", "proxies": append([]string{vpnAutoGroup}, names...)},
 	}
 	return proxies, groups, names
 }
@@ -1335,6 +1335,23 @@ const (
 	TrafficModeZapret = "zapret"
 )
 
+// protectedVPNTarget is shared by generation and explanation. Loss of
+// endpoints is a denial, never permission to bypass the protected bucket.
+func protectedVPNTarget(live bool) string {
+	if live {
+		return vpnGroup
+	}
+	return "REJECT"
+}
+
+func requiresVPNPolicy(c Config) bool {
+	if c.TrafficMode == TrafficModeDirect {
+		return false
+	}
+	rules, _ := bucketRules(c.activeBuckets().VPN, "REJECT")
+	return c.TrafficMode == TrafficModeVPN || len(rules) != 0
+}
+
 // CheckTrafficMode validates a mode switch without changing
 // anything, so the caller can refuse BEFORE touching Zapret's state.
 func CheckTrafficMode(mode string) error {
@@ -1368,7 +1385,9 @@ func SetTrafficMode(mode string) error {
 	if err := CheckTrafficMode(mode); err != nil {
 		return err
 	}
-	zapret.SetRoutingPolicyError(errRoutingPending)
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+		return err
+	}
 	mu.Lock()
 	c := Load()
 	c.TrafficMode = mode
@@ -1421,6 +1440,8 @@ type VPNStatusInfo struct {
 	// when the chosen mode cannot currently do its job.
 	TrafficMode string `json:"traffic_mode"`
 	ZapretOn    bool   `json:"zapret_on"`
+	ZapretSuppressed bool `json:"zapret_suppressed"`
+	ZapretPreference bool `json:"zapret_preference"`
 }
 
 func VPNStatus() VPNStatusInfo {
@@ -1437,6 +1458,8 @@ func VPNStatus() VPNStatusInfo {
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
 		TrafficMode: c.TrafficMode,
+		ZapretSuppressed: c.TrafficMode == TrafficModeDirect || s.DirectAll,
+		ZapretPreference: s.ZapretEnabled || s.Zapret2Enabled,
 		ZapretOn: (s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)) ||
 			(s.Zapret2Enabled && osx.ProcRunning(zapret.Proc2Name)),
 	}

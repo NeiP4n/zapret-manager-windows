@@ -470,6 +470,12 @@ func sortedUnique(in []string) []string {
 // Generate compiles Forkozz sections + Steer into a mihomo config.
 func Generate(c Config) (M, error) {
 	m := baseConfig(c)
+	// Direct is an explicit override of every managed traffic bucket.
+	// Keep the stored lists; do not generate their VPN/Forkozz routes.
+	if c.TrafficMode == TrafficModeDirect {
+		m["rules"] = []string{"MATCH,DIRECT"}
+		return m, nil
+	}
 	var proxies []M
 	providers := M{}
 	ruleProv := M{}
@@ -572,7 +578,7 @@ func Generate(c Config) (M, error) {
 			target string
 			on     bool
 		}{
-			{bk.VPN, vpnGroup, vpnGroupLive}, // no group → no rule (mihomo -t)
+			{bk.VPN, protectedVPNTarget(vpnGroupLive), true},
 			{bk.Direct, "DIRECT", true},
 			{bk.Zapret, "DIRECT", true},
 		}
@@ -732,15 +738,11 @@ func Generate(c Config) (M, error) {
 		svcRules(c.Steer.Services, "WARP")
 		custom(c.Steer.Domains, "", "WARP")
 	}
-	// The traffic mode (1.3.9) is the fallthrough: everything the
-	// exclusions, buckets, sections and Steer did not claim. "vpn"
-	// points MATCH at the VPN group — but only while that group
-	// really exists; with no servers the honest fallthrough is
-	// DIRECT, never a dangling group name (mihomo -t would fail)
-	// and never a blackhole.
+	// The VPN default remains protected even when the group disappears.
+	// REJECT is a built-in target, not a dangling proxy group.
 	matchTarget := "DIRECT"
-	if c.TrafficMode == TrafficModeVPN && vpnGroupLive {
-		matchTarget = vpnGroup
+	if c.TrafficMode == TrafficModeVPN {
+		matchTarget = protectedVPNTarget(vpnGroupLive)
 	}
 	rules = append(rules, "MATCH,"+matchTarget)
 	if len(proxies) > 0 {
@@ -830,6 +832,9 @@ func MixomoTemplate(c Config) M {
 type Mode string
 
 func (c Config) mode() string {
+	if c.TrafficMode == TrafficModeDirect {
+		return "off"
+	}
 	if c.Mixomo.Enabled {
 		return "mixomo"
 	}
@@ -841,7 +846,7 @@ func (c Config) mode() string {
 			return "generated"
 		}
 	}
-	if c.VPN.Enabled && vpnGoodNodes(c) > 0 {
+	if requiresVPNPolicy(c) || (c.VPN.Enabled && vpnGoodNodes(c) > 0) {
 		return "generated"
 	}
 	return "off"
@@ -859,7 +864,9 @@ func Restart() error {
 }
 
 func restartLocked() error {
-	zapret.SetRoutingPolicyError(errRoutingPending)
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+		return err
+	}
 	return restartWithSnapshotLocked(RefreshForeign(), true)
 }
 
@@ -871,9 +878,13 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 		stopEngine()
 		return nil
 	}
-	zapret.SetRoutingPolicyError(errRoutingPending)
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+		return err
+	}
 	var policyErr, constraintErr error
 	var appliedNodes []string
+	var direct bool
+	var scopedStartRequired bool
 	defer func() {
 		if retErr != nil || policyErr != nil || constraintErr != nil {
 			zapret.SetRoutingPolicyError(errors.Join(retErr, policyErr, constraintErr))
@@ -886,6 +897,16 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 		foreignAppliedAt = time.Now()
 		foreignAppliedNodes = appliedNodes
 		zapret.SetRoutingPolicyError(nil)
+		if direct {
+			return // both contours were stopped before policy publication
+		}
+		if scopedStartRequired {
+			st := app.S()
+			if (st.ZapretEnabled && !zapret.Installed()) || (st.Zapret2Enabled && !zapret.Installed2()) {
+				retErr = fmt.Errorf("выбранный обработчик Zapret не установлен — scope не применён")
+				return
+			}
+		}
 		retErr = restartZapretEngines()
 	}()
 
@@ -893,11 +914,17 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 	c := Load()
 	mu.Unlock()
 	c.Foreign = &snap
-	appliedNodes = ownNodeEndpoints(c)
-	sort.Strings(appliedNodes)
-	endpoints, dnsErr := resolvedOwnEndpoints(c)
+	direct = c.TrafficMode == TrafficModeDirect
+	var endpoints []string
+	var dnsErr error
+	if !direct {
+		appliedNodes = ownNodeEndpoints(c)
+		sort.Strings(appliedNodes)
+		endpoints, dnsErr = resolvedOwnEndpoints(c)
+	}
 	c.OwnEndpoints = endpoints
 	domains, ips := zapretScopeContent(c)
+	scopedStartRequired = c.TrafficMode == TrafficModeVPN && len(domains)+len(ips) != 0
 	scoped := c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect
 	expected := zapret.RoutingPolicyFiles{
 		Scoped: scoped,
@@ -918,17 +945,29 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 	if policyErr == nil {
 		policyErr = zapret.SealRoutingPolicy(expected)
 	}
-	if constraint := zapretPolicyConstraint(c); constraint != nil {
-		if app.S().ZapretEnabled || app.S().Zapret2Enabled {
-			policyErr = errors.Join(policyErr, constraint)
-		} else {
-			constraintErr = constraint
+	if !direct {
+		if constraint := zapretPolicyConstraint(c); constraint != nil {
+			if app.S().ZapretEnabled || app.S().Zapret2Enabled {
+				policyErr = errors.Join(policyErr, constraint)
+			} else {
+				constraintErr = constraint
+			}
+		}
+		if err := zapret.CheckSavedCompatibility(); err != nil {
+			policyErr = errors.Join(policyErr, err)
 		}
 	}
-	if err := zapret.CheckSavedCompatibility(); err != nil {
-		policyErr = errors.Join(policyErr, err)
-	}
 	mode := c.mode()
+	if direct {
+		if err := osx.ProcStopChecked(procName); err != nil {
+			return err
+		}
+		sweepStrays()
+		return nil
+	}
+	if requiresVPNPolicy(c) && (mode != "generated" || !Installed() || !startMihomo) {
+		return fmt.Errorf("защищённая VPN-маршрутизация не применена: нужен работающий управляемый Mihomo; Zapret остановлен")
+	}
 	if mode == "off" || !Installed() || !startMihomo {
 		stopEngine()
 		return nil
@@ -1194,10 +1233,16 @@ func sortGroups(g []Group) {
 }
 
 func Select(group, node string) error {
+	if group == vpnGroup && strings.EqualFold(node, "DIRECT") {
+		return fmt.Errorf("DIRECT запрещён для защищённого VPN selector")
+	}
 	return api("PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
 }
 
 func selectCtx(ctx context.Context, group, node string) error {
+	if group == vpnGroup && strings.EqualFold(node, "DIRECT") {
+		return fmt.Errorf("DIRECT запрещён для защищённого VPN selector")
+	}
 	return apiCtx(ctx, "PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
 }
 

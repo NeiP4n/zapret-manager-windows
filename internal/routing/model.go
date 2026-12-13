@@ -174,10 +174,10 @@ type Config struct {
 	// goes when no bucket, section or Steer claims it. "" = not chosen
 	// (legacy behaviour: MATCH,DIRECT, Zapret left as the user set it);
 	// "vpn" | "direct" | "zapret" — the three plain-words options on
-	// the VPN page. Buckets and sections outrank the mode (they are
-	// explicit lists; the mode is only the fallthrough), and Generate
-	// honours "vpn" only while the VPN group really exists — the mode
-	// degrades to DIRECT rather than blackholing traffic.
+	// the VPN page. Direct overrides all managed routing and suppresses
+	// Zapret without changing saved preferences. In VPN/Zapret modes
+	// explicit buckets and sections precede the default. Protected VPN
+	// selectors reject traffic when the VPN group is unavailable.
 	TrafficMode string `json:"traffic_mode"`
 	// ForeignVPNOff turns the foreign-VPN peace off (1.3.6, решение №11):
 	// absent/false in old configs = peace ON (the right zero value, Р-6).
