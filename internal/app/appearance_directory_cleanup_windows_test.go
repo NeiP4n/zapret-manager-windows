@@ -195,7 +195,7 @@ func TestAppearanceY06RecoverySnapshotCleanupSwapFailsClosed(t *testing.T) {
 		t.Fatalf("cleanup after successful mutation silently succeeded: calls=%d err=%v", calls, err)
 	}
 	assertExternalSentinel(t, externalFile, "outside-sentinel")
-	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-preserved") {
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
 		t.Fatalf("RecoveryRequired does not name independent escrow file: %s", recovery.RecoveryPath)
 	}
 	restored, readErr := os.ReadFile(recovery.RecoveryPath)
@@ -260,7 +260,7 @@ func TestAppearanceY06RecoveryDirectoryDeleteAfterGuardSwap(t *testing.T) {
 		t.Fatalf("recovery dir cleanup error not surfaced: swapped=%v err=%v", swapped, err)
 	}
 	assertExternalSentinel(t, externalFile, "outside-sentinel")
-	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-preserved") {
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
 		t.Fatalf("unsafe recovery storage: %s", recovery.RecoveryPath)
 	}
 	restored, readErr := os.ReadFile(recovery.RecoveryPath)
@@ -301,7 +301,7 @@ func TestAppearanceY06KnownSnapshotSurvivesSwappedAncestor(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { appearanceBeforeHandleOperation = old })
-	survivor, err := appearanceCleanupRecovery(dir)
+	survivor, err := appearanceCleanupRecovery(dir, known)
 	if err == nil || survivor == "" || moved == "" {
 		t.Fatalf("cleanup did not detect swapped ancestor: %v; survivor=%q", err, survivor)
 	}
@@ -326,7 +326,7 @@ func TestAppearanceY06RecoveryEscrowCleanedOnSuccess(t *testing.T) {
 	if err := atomicAppearanceWrite(filepath.Join(dir, "snapshot.json"), []byte("known"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	survivor, err := appearanceCleanupRecovery(dir)
+	survivor, err := appearanceCleanupRecovery(dir, []byte("known"))
 	if err != nil || survivor != "" {
 		t.Fatalf("successful recovery cleanup reported error: survivor=%q err=%v", survivor, err)
 	}
@@ -336,5 +336,122 @@ func TestAppearanceY06RecoveryEscrowCleanedOnSuccess(t *testing.T) {
 	entries, err := os.ReadDir(P("appearance-recovery-preserved"))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("successful cleanup leaked escrow files: %v, count=%d", err, len(entries))
+	}
+}
+
+
+// The original directory has already been removed when the attacker replaces
+// the FIRST escrow parent with a junction. The stale escrow pathname must
+// never be returned as RecoveryRequired.RecoveryPath. The complete original
+// snapshot must instead be recovered through a separately verified file.
+func TestAppearanceY06EscrowParentSwapDuringFinalDelete(t *testing.T) {
+	backupReviewFixture(t)
+	target := P("state", "escrow-parent-race.json")
+	knownOld := []byte("EXACT-RECOVERY-BYTES-ESCROW-RACE")
+	if err := os.WriteFile(target, knownOld, 0600); err != nil { t.Fatal(err) }
+
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "outside-sentinel.txt")
+	if err := os.WriteFile(keep, []byte("external-original"), 0600); err != nil { t.Fatal(err) }
+	old := appearanceBeforeHandleOperation
+	var originalRecoveryDir, moved string
+	var expected []byte
+	appearanceBeforeHandleOperation = func(p string) {
+		if filepath.Base(p) == "snapshot.json" && strings.HasPrefix(filepath.Base(filepath.Dir(p)), "appearance-recovery-") {
+			originalRecoveryDir = filepath.Dir(p)
+			return
+		}
+		store := P("appearance-recovery-preserved")
+		if !strings.HasPrefix(p, store+string(os.PathSeparator)) || !strings.HasPrefix(filepath.Base(p), "snapshot-") {
+			return
+		}
+		if _, err := os.Lstat(originalRecoveryDir); !os.IsNotExist(err) {
+			t.Fatalf("escrow deletion attempted before removing original directory: %v", err)
+		}
+		moved = swapAppearanceAncestor(t, store, outside)
+	}
+	t.Cleanup(func() { appearanceBeforeHandleOperation = old })
+	finish := func() error {
+		if originalRecoveryDir == "" { return fmt.Errorf("snapshot location was not captured") }
+		raw, err := os.ReadFile(filepath.Join(originalRecoveryDir, "snapshot.json"))
+		if err != nil { return err }
+		expected = bytes.Clone(raw)
+		if !bytes.Contains(expected, []byte(base64.StdEncoding.EncodeToString(knownOld))) {
+			return fmt.Errorf("snapshot is missing exact original file bytes")
+		}
+		return nil
+	}
+	err := ApplyFileChanges([]FileChange{{Path: target, Data: []byte("changed")}}, FileOps{}, finish, nil)
+	var recovery *RecoveryRequiredError
+	if moved == "" || !errors.As(err, &recovery) || recovery.RecoveryPath == "" {
+		t.Fatalf("missing terminal RecoveryRequired after escrow junction race: moved=%q err=%v", moved, err)
+	}
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
+		t.Fatalf("RecoveryPath points through a swapped parent: %s", recovery.RecoveryPath)
+	}
+	snapshot, readErr := os.ReadFile(recovery.RecoveryPath)
+	if readErr != nil || !bytes.Equal(snapshot, expected) {
+		t.Fatalf("RecoveryPath does not provide exact snapshot bytes: %v", readErr)
+	}
+	assertExternalSentinel(t, keep, "external-original")
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("original escrow directory unexpectedly lost: %v", err)
+	}
+	if newData, err := os.ReadFile(target); err != nil || !bytes.Equal(newData, []byte("changed")) {
+		t.Fatalf("original write corrupted after cleanup failure: %q %v", newData, err)
+	}
+}
+
+// Inject a source-directory swap BEFORE the first stage attempt. No source
+// path via the now-junctioned tmp may be returned. Immutable bytes retained
+// by the transaction must create the readable fail-safe RecoveryPath.
+func TestAppearanceY06StageFailureBeforeTransferRetainsBytes(t *testing.T) {
+	backupReviewFixture(t)
+	target := P("state", "pre-stage-snapshot.json")
+	knownOld := []byte("EXACT-PRE-STAGE-ORIGINAL-BYTES")
+	if err := os.WriteFile(target, knownOld, 0600); err != nil { t.Fatal(err) }
+
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "outside-sentinel.txt")
+	if err := os.WriteFile(keep, []byte("external-original"), 0600); err != nil { t.Fatal(err) }
+	old := appearanceBeforeRecoveryStage
+	var moved, originalRecoveryDir string
+	var expected []byte
+	appearanceBeforeRecoveryStage = func(dir string) {
+		originalRecoveryDir = dir
+		moved = swapAppearanceAncestor(t, P("tmp"), outside)
+	}
+	t.Cleanup(func() { appearanceBeforeRecoveryStage = old })
+	finish := func() error {
+		matches, err := filepath.Glob(P("tmp", "appearance-recovery-*", "snapshot.json"))
+		if err != nil || len(matches) != 1 {
+			return fmt.Errorf("unexpected recovery snapshot candidates: %v %v", matches, err)
+		}
+		expected, err = os.ReadFile(matches[0])
+		if err != nil { return err }
+		if !bytes.Contains(expected, []byte(base64.StdEncoding.EncodeToString(knownOld))) {
+			return fmt.Errorf("snapshot is missing exact pre-stage bytes")
+		}
+		return nil
+	}
+	err := ApplyFileChanges([]FileChange{{Path: target, Data: []byte("changed")}}, FileOps{}, finish, nil)
+	var recovery *RecoveryRequiredError
+	if moved == "" || !errors.As(err, &recovery) || recovery.RecoveryPath == "" {
+		t.Fatalf("stage failure not reported with a durable snapshot: moved=%q err=%v", moved, err)
+	}
+	if filepath.Dir(recovery.RecoveryPath) != P("appearance-recovery-failsafe") {
+		t.Fatalf("unsafe RecoveryPath after tmp junction swap: %s", recovery.RecoveryPath)
+	}
+	snapshot, readErr := os.ReadFile(recovery.RecoveryPath)
+	if readErr != nil || !bytes.Equal(snapshot, expected) {
+		t.Fatalf("RecoveryPath after stage failure lost original bytes: %v", readErr)
+	}
+	assertExternalSentinel(t, keep, "external-original")
+	original := filepath.Join(moved, filepath.Base(originalRecoveryDir), "snapshot.json")
+	if onDisk, err := os.ReadFile(original); err != nil || !bytes.Equal(onDisk, expected) {
+		t.Fatalf("original snapshot was removed or modified by failed stage: %v", err)
+	}
+	if newData, err := os.ReadFile(target); err != nil || !bytes.Equal(newData, []byte("changed")) {
+		t.Fatalf("original write corrupted after stage failure: %q %v", newData, err)
 	}
 }

@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -106,4 +107,22 @@ func appearanceCleanupRecoveryPlatform(dir string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// appearancePublishVerifiedRecovery writes the immutable snapshot to a
+// separate fail-safe directory rather than relying on a possibly renamed tmp
+// or escrow path. Linux dev-mode checks the resulting bytes before returning.
+func appearancePublishVerifiedRecovery(snapshotBytes []byte) (string, error) {
+	if len(snapshotBytes) == 0 { return "", fmt.Errorf("empty recovery snapshot") }
+	store := P("appearance-recovery-failsafe")
+	if err := appearanceEnsureDir(store); err != nil { return "", err }
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil { return "", err }
+	dest := filepath.Join(store, "snapshot-"+hex.EncodeToString(nonce[:])+".json")
+	if err := atomicAppearanceWrite(dest, snapshotBytes, 0600); err != nil { return "", err }
+	if err := GuardAppearancePath(dest); err != nil { return "", err }
+	realBytes, err := os.ReadFile(dest)
+	if err != nil { return "", err }
+	if !bytes.Equal(realBytes, snapshotBytes) { return "", fmt.Errorf("recovery bytes mismatch") }
+	return dest, nil
 }

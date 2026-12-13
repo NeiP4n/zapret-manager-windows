@@ -94,27 +94,32 @@ func appearanceStageRecoverySnapshot(dir, store string) (string, bool, error) {
 // A junction swap between phases 1 and 2 can reject the directory deletion,
 // but it cannot redirect it or destroy the separately stored snapshot.
 // On failure the returned path identifies the surviving recovery file.
+// appearanceBeforeRecoveryStage is a deterministic Windows-only test barrier
+// before attempting to open a source snapshot. It must not be used by production.
+var appearanceBeforeRecoveryStage func(string)
+
 func appearanceCleanupRecoveryPlatform(dir string) (string, error) {
 	if filepath.Clean(filepath.Dir(dir)) != filepath.Clean(P("tmp")) {
-		return dir, fmt.Errorf("unexpected recovery directory: %s", dir)
+		return "", fmt.Errorf("unexpected recovery directory: %s", dir)
 	}
 	store := P("appearance-recovery-preserved")
 	if err := appearanceEnsureDir(store); err != nil {
-		return dir, fmt.Errorf("cannot create recovery store: %w", err)
+		return "", fmt.Errorf("cannot create recovery store: %w", err)
 	}
+	if appearanceBeforeRecoveryStage != nil { appearanceBeforeRecoveryStage(dir) }
 	staged, present, err := appearanceStageRecoverySnapshot(dir, store)
 	if err != nil {
-		return dir, fmt.Errorf("cannot stage recovery snapshot: %w", err)
+		return "", fmt.Errorf("cannot stage recovery snapshot: %w", err)
 	}
 	if err := appearanceSecureRemoveDir(dir); err != nil && !appearanceIsNotExist(err) {
 		if present {
-			return staged, fmt.Errorf("cannot remove original recovery directory: %w", err)
+			return "", fmt.Errorf("cannot remove original recovery directory: %w", err)
 		}
-		return dir, fmt.Errorf("cannot remove empty recovery directory: %w", err)
+		return "", fmt.Errorf("cannot remove empty recovery directory: %w", err)
 	}
 	if present {
 		if err := appearanceSecureRemove(staged); err != nil {
-			return staged, fmt.Errorf("cannot remove staged recovery snapshot: %w", err)
+			return "", fmt.Errorf("cannot remove staged recovery snapshot: %w", err)
 		}
 	}
 	return "", nil

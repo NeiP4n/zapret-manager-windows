@@ -163,74 +163,80 @@ func sameSnapshot(s fileSnapshot) bool {
 
 // saveRecoverySnapshot writes a private, durable pre-mutation snapshot. It is
 // outside the backup scope. On failed rollback it remains for manual recovery.
-func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadata *AppearanceSnapshot) (string, error) {
-	if fi, err := os.Lstat(Base); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("недопустимая база оформления: %v", err)
+// recoveryFailure must NEVER claim RecoveryRequired with an empty or
+// unchecked RecoveryPath. A failure to persist the independent copy is a
+// separate explicit critical error, not a fictional recovery location.
+func recoveryFailure(cause, rollback error, verifiedPath string) error {
+	if verifiedPath == "" {
+		return fmt.Errorf("RecoveryUnavailable: нет подтверждённого доступного снимка (%w)", errors.Join(cause, rollback))
 	}
-	if fi, err := os.Lstat(P("tmp")); err == nil && (!fi.IsDir() || fi.Mode()&os.ModeSymlink != 0) {
-		return "", fmt.Errorf("недопустимый каталог снимков")
-	} else if err != nil && !os.IsNotExist(err) {
-		return "", err
-	}
-	if err := GuardAppearancePath(P("tmp", "appearance-recovery-snapshot")); err != nil {
-		return "", err
-	}
-	if err := appearanceEnsureDir(P("tmp")); err != nil {
-		return "", err
-	}
-	dir, err := appearanceMkdirTemp(P("tmp"), "appearance-recovery-")
-	if err != nil {
-		return "", err
-	}
-	// Only snapshot.json may be removed; unknown entries block cleanup.
-	// A cleanup failure leaves a recovery location and is never ignored.
-	fail := func(cause error) (string, error) {
-		if survivor, cleanupErr := appearanceCleanupRecovery(dir); cleanupErr != nil {
-			return "", &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: survivor}
-		}
-		return "", cause
-	}
+	return &RecoveryRequiredError{Cause: cause, Rollback: rollback, RecoveryPath: verifiedPath}
+}
+
+// Serialize immutable pre-mutation bytes before touching the recovery tree;
+// keep them in memory so an adversarial junction cannot make cleanup depend
+// on a source pathname that no longer resolves to the original snapshot.
+func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadata *AppearanceSnapshot) (string, []byte, error) {
 	type entry struct {
-		Path   string
+		Path string
 		Exists bool
-		Mode   fs.FileMode
-		Data   []byte
+		Mode fs.FileMode
+		Data []byte
 	}
 	record := struct {
-		Files       []entry
+		Files []entry
 		MissingDirs []string
-		Appearance  *AppearanceSnapshot
+		Appearance *AppearanceSnapshot
 	}{Appearance: metadata}
-	for _, s := range snaps {
-		rel, err := filepath.Rel(Base, s.path)
-		if err != nil {
-			return fail(err)
-		}
-		record.Files = append(record.Files, entry{filepath.ToSlash(rel), s.exists, s.mode, s.data})
+	for _, snap := range snaps {
+		rel, err := filepath.Rel(Base, snap.path)
+		if err != nil { return "", nil, err }
+		record.Files = append(record.Files, entry{filepath.ToSlash(rel), snap.exists, snap.mode, snap.data})
 	}
-	for d := range missing {
-		rel, err := filepath.Rel(Base, d)
-		if err != nil {
-			return fail(err)
-		}
+	for path := range missing {
+		rel, err := filepath.Rel(Base, path)
+		if err != nil { return "", nil, err }
 		record.MissingDirs = append(record.MissingDirs, filepath.ToSlash(rel))
 	}
 	sort.Strings(record.MissingDirs)
-	b, err := json.Marshal(record)
-	if err == nil {
-		err = atomicAppearanceWrite(filepath.Join(dir, "snapshot.json"), b, 0600)
+	snapshotBytes, err := json.Marshal(record)
+	if err != nil { return "", nil, err }
+
+	if fi, err := os.Lstat(Base); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("недопустимая база оформления: %v", err)
 	}
-	if err != nil {
-		return fail(err)
+	if fi, err := os.Lstat(P("tmp")); err == nil && (!fi.IsDir() || fi.Mode()&os.ModeSymlink != 0) {
+		return "", nil, fmt.Errorf("недопустимый каталог снимков")
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", nil, err
 	}
-	return dir, nil
+	if err := GuardAppearancePath(P("tmp", "appearance-recovery-snapshot")); err != nil {
+		return "", nil, err
+	}
+	if err := appearanceEnsureDir(P("tmp")); err != nil { return "", nil, err }
+	dir, err := appearanceMkdirTemp(P("tmp"), "appearance-recovery-")
+	if err != nil { return "", nil, err }
+	if err := atomicAppearanceWrite(filepath.Join(dir, "snapshot.json"), snapshotBytes, 0600); err != nil {
+		if survivor, cleanupErr := appearanceCleanupRecovery(dir, snapshotBytes); cleanupErr != nil {
+			return "", nil, recoveryFailure(err, cleanupErr, survivor)
+		}
+		return "", nil, err
+	}
+	return dir, snapshotBytes, nil
 }
 
-// appearanceCleanupRecovery never destroys the only durable snapshot before
-// deleting its source directory. On error, survivor names the actual retained
-// recovery material: the original directory or a separately stored JSON file.
-func appearanceCleanupRecovery(dir string) (survivor string, err error) {
-	return appearanceCleanupRecoveryPlatform(dir)
+// Cleanup can fail before source staging or after escrow deletion is attempted.
+// Never return a path under the potentially renamed tmp/escrow parent.
+// Instead publish the complete original bytes through a separate verified
+// handle-relative write. Failure to publish is explicitly unverified.
+func appearanceCleanupRecovery(dir string, snapshotBytes []byte) (string, error) {
+	_, cleanupErr := appearanceCleanupRecoveryPlatform(dir)
+	if cleanupErr == nil { return "", nil }
+	survivor, rescueErr := appearancePublishVerifiedRecovery(snapshotBytes)
+	if rescueErr != nil {
+		return "", errors.Join(cleanupErr, fmt.Errorf("аварийный снимок не удалось независимо сохранить и проверить: %w", rescueErr))
+	}
+	return survivor, cleanupErr
 }
 
 // ApplyFileChanges snapshots every target before the first mutation. The
@@ -282,7 +288,7 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 		snaps[i] = s
 	}
 	// A real snapshot must exist before a single target is modified.
-	recovery, err := saveRecoverySnapshot(snaps, missing, metadata)
+	recovery, snapshotBytes, err := saveRecoverySnapshot(snaps, missing, metadata)
 	if err != nil {
 		return fmt.Errorf("не удалось сохранить снимок оформления: %w", err)
 	}
@@ -291,12 +297,12 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 		if retain {
 			return
 		}
-		if survivor, cleanupErr := appearanceCleanupRecovery(recovery); cleanupErr != nil {
+		if survivor, cleanupErr := appearanceCleanupRecovery(recovery, snapshotBytes); cleanupErr != nil {
 			cause := resultErr
 			if cause == nil {
 				cause = fmt.Errorf("операция завершена, но очистка recovery не подтверждена")
 			}
-			resultErr = &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: survivor}
+			resultErr = recoveryFailure(cause, cleanupErr, survivor)
 		}
 	}()
 	attempted := 0
