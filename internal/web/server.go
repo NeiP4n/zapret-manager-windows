@@ -296,13 +296,20 @@ func serveIndex(w http.ResponseWriter) {
 		http.Error(w, "ui missing", http.StatusInternalServerError)
 		return
 	}
-	attr := ""
-	switch t := app.S().Theme; t {
-	case "light", "dark":
-		attr = ` data-theme="` + t + `"`
-	case "ultrakill":
-		attr = ` data-theme="dark" data-skin="ultrakill"`
-	}
+	attr := indexThemeAttr(app.S().Theme)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(strings.Replace(string(b), `<html lang="ru">`, `<html lang="ru"`+attr+`>`, 1)))
+}
+
+// Include an explicit marker for auto as well as light/dark. The browser
+// bootstrap must not infer the persisted preference from localStorage.
+func indexThemeAttr(t string) string {
+	switch t {
+	case "light", "dark", "auto":
+		return ` data-theme="` + t + `"`
+	case "ultrakill":
+		return ` data-theme="dark" data-skin="ultrakill"`
+	default:
+		return ` data-theme="dark"`
+	}
 }

@@ -2,6 +2,9 @@
 
 ZM.page('system', {
   title: 'Система',
+  mounted() { ZM.syncThemeControls(); syncSystemThemeArt(); },
+  themeChanged() { syncSystemThemeArt(); },
+  themeCommitted() { syncStylePresetRows(); },
   async render() {
     const [s, i] = await Promise.all([ZM.api('system_status'), ZM.api('sysinfo')]);
     const skins = [['dark', 'Тёмная'], ['light', 'Светлая'], ['auto', 'Системная'], ['ultrakill', 'ULTRAKILL']];
@@ -20,7 +23,7 @@ ZM.page('system', {
         ${tog('ex', 'Expert mode', 'Разрешает одновременно Zapret и Zapret2 и прочие опасные сочетания', s.expert_mode, 'expert')}`)}
       ${card('Оформление', `${field('Стиль интерфейса', sel('skin', skins, ZM.theme, 'skin'))}
         <p class="hint">ULTRAKILL — интерфейс в стиле меню игры: тёмные терминальные карточки, красные заголовки, шкала стиля D → ULTRAKILL и HUD здоровья.</p>
-        ${ZM.theme === 'ultrakill' ? await artSlots() : ''}
+        <div id="systemThemeArt"></div>
         ${await stylePresetsHtml()}`)}
       ${card('Зеркало GitHub', `<p class="hint">Если github.com и raw.githubusercontent.com открываются медленно или не открываются, загрузки пойдут через прокси-зеркало.</p>
         ${field('Источник загрузок', sel('mir', s.mirrors.map(m => [m.ID, m.Name]), s.mirror))}
@@ -91,23 +94,16 @@ ZM.page('system', {
     async psave() {
       const name = (document.getElementById('presetName').value || '').trim();
       if (!name) return ZM.toast('Укажите имя профиля стиля', 'err');
-      // A new browser may display dark while the legacy service setting is
-      // still "auto". Persist the visible style before taking its snapshot.
-      if (ZM.serverTheme !== ZM.theme && !await ZM.selectTheme(ZM.theme)) return;
+      if (ZM.themeSet) return ZM.toast('Дождитесь сохранения темы', 'err');
       if (await ZM.call('style_preset_save', { name }, { ok: 'Профиль стиля сохранён', reload: false })) ZM.refresh();
     },
     async papply(b) {
+      if (ZM.themeSet) return ZM.toast('Дождитесь сохранения темы', 'err');
       const name = b.dataset.name;
       if (!await ZM.call('style_preset_apply', { name }, { title: 'Применение профиля стиля', mode: 'auto', reload: false })) return;
-      const r = await ZM.api('style_preset_list').catch(() => null);
-      const active = ((r && r.items) || []).find(p => p.name === name && p.active);
-      // An explicitly applied auto preset must restore system mode even if
-      // the service was already at its legacy auto default.
-      if (active && ZMTheme.valid(active.theme) && !ZM.themeSet) {
-        ZM.themeRevision++;
-        ZM.serverTheme = active.theme;
-        ZM.applyTheme(active.theme);
-      }
+      // The service owns the applied preference, including auto presets.
+      await ZM.pollDash();
+      if (ZM.theme === 'ultrakill') await UK.loadArt();
       ZM.refresh();
     },
     async pdel(b) {
@@ -129,7 +125,7 @@ ZM.page('system', {
     quic(b) { ZM.call('quic_toggle', {}, { ok: b.checked ? 'QUIC заблокирован' : 'QUIC разблокирован' }); },
     ipv6() { ZM.call('ipv6_toggle', {}, { ok: 'Готово' }); },
     expert() { ZM.call('expert_toggle', {}, { ok: 'Готово' }); },
-    async skin(b) { if (await ZM.selectTheme(b.value)) ZM.refresh(); },
+    async skin(b) { await ZM.selectTheme(b.value); },
     mirror() { ZM.call('mirror_set', { id: val('mir') }, { ok: 'Источник загрузок изменён' }); },
     log(b) { logViewer(b.dataset.n); },
     async vers(b) { b.disabled = true; try { const r = await ZM.api('versions', { refresh: true }); ZM.versCache = r.items; document.getElementById('vers').innerHTML = versTable(r.items); } catch (e) { ZM.toast(e.message, 'err'); } b.disabled = false; },
@@ -200,18 +196,44 @@ async function updCardHtml(hostMode) {
 // скина. Хранится внутри приложения (state\style_presets) и входит в
 // резервные копии настроек .zmb.
 const PRESET_THEME_NAMES = { auto: 'Claude · как в системе', light: 'Claude · светлый', dark: 'Claude · тёмный', ultrakill: 'ULTRAKILL' };
-async function stylePresetsHtml() {
+async function stylePresetRows() {
   const r = await ZM.api('style_preset_list').catch(() => ({ items: [] }));
   const items = r.items || [];
-  const rows = items.length ? `<div class="scroll"><table class="zm"><tr><th>Профиль</th><th>Стиль</th><th></th></tr>${items.map(p => `
+  return items.length ? `<div class="scroll"><table class="zm"><tr><th>Профиль</th><th>Стиль</th><th></th></tr>${items.map(p => `
     <tr><td>${esc(p.name)}${p.active ? ' ' + badge('ok', 'текущий') : ''}<br><span class="muted">картинок: ${p.files || 0}</span></td>
     <td>${esc(PRESET_THEME_NAMES[p.theme] || p.theme)}</td>
     <td style="white-space:nowrap">${btn('papply', 'Применить', 'sm', { name: p.name })} ${btn('pdel', '✕', 'sm dng', { name: p.name })}</td></tr>`).join('')}</table></div>`
     : '<p class="hint">Профилей пока нет — настройте оформление и сохраните его под именем.</p>';
+}
+
+async function stylePresetsHtml() {
   return `<hr class="zm-sep"><b>Профили стилей</b>
     <p class="hint">Профиль сохраняет текущий стиль интерфейса и все картинки скина внутри приложения — их можно вернуть в один клик, они входят в резервные копии настроек.</p>
-    ${rows}
+    <div id="systemStylePresetRows">${await stylePresetRows()}</div>
     <div class="zm-actions" style="margin-top:8px"><input type="text" id="presetName" maxlength="40" placeholder="Имя профиля, например «Мой красный»" style="flex:1;min-width:180px">${btn('psave', 'Сохранить текущий стиль', 'pri')}</div>`;
+}
+
+// Only update theme-dependent content. A change from another tab must not
+// reset unrelated controls or the unsaved style preset name.
+async function syncStylePresetRows() {
+  const box = document.getElementById('systemStylePresetRows');
+  if (!box) return;
+  const request = (box.themeRequest || 0) + 1;
+  box.themeRequest = request;
+  const html = await stylePresetRows();
+  if (document.getElementById('systemStylePresetRows') === box && box.themeRequest === request) box.innerHTML = html;
+}
+
+async function syncSystemThemeArt() {
+  const box = document.getElementById('systemThemeArt');
+  if (!box || box.dataset.theme === ZM.theme) return;
+  box.dataset.theme = ZM.theme;
+  const request = (box.themeRequest || 0) + 1;
+  box.themeRequest = request;
+  box.innerHTML = '';
+  if (ZM.theme !== 'ultrakill') return;
+  const html = await artSlots();
+  if (document.getElementById('systemThemeArt') === box && box.themeRequest === request && ZM.theme === 'ultrakill') box.innerHTML = html;
 }
 
 // Карточки слотов строятся из декларации скина: список слотов, их подписи
@@ -224,7 +246,7 @@ async function artSlots() {
     <p class="hint">Официальные арты игры скачиваются на этот ПК из Steam (или берутся из вашей библиотеки), можно загрузить и свои. В программу и репозиторий они не входят.</p>
     <div class="zm-actions" style="margin-top:6px">${btn('cdn', 'Скачать арты игры из Steam', 'pri')}${btn('steam', 'Взять из установленного Steam')}</div>
     <p class="hint">Без картинок скин использует встроенные оригинальные арты Zapret Manager.</p>
-    <div class="tiles" style="margin-top:12px">${r.slots.map(sl => `<div class="tile slot" style="cursor:default">
+    <div class="tiles" style="margin-top:12px">${(r.slots || []).map(sl => `<div class="tile slot" style="cursor:default">
       <span class="tt">${esc(sl.label || sl.id)}</span>
       ${r.have[sl.id] ? `<div class="tp" style="background:url('/skin/ultrakill/${sl.id}?v=${v}') center/contain no-repeat"></div>` : '<div class="tp"><span class="ts">не задано</span></div>'}
       <span class="ta">${btn('pick', r.have[sl.id] ? 'Заменить' : 'Загрузить', 'sm', { slot: sl.id })}${r.have[sl.id] ? btn('unart', '✕', 'sm dng', { slot: sl.id }) : ''}</span></div>`).join('')}</div>`;

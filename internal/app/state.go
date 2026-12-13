@@ -67,7 +67,7 @@ func defaultSettings() Settings {
 		DisableIPv6:  true,
 		ExclAuto:     "off",
 		AutobestMode: "v_flowseal",
-		Theme:        "auto",
+		Theme:        "dark", // a stored "auto" is an explicit system-theme preference
 		Port:         DefaultPort,
 		NightUpdTime: "04:40",
 	}
@@ -114,6 +114,11 @@ func loadLocked() {
 	s := defaultSettings()
 	if b, err := os.ReadFile(settingsPath()); err == nil {
 		_ = json.Unmarshal(b, &s)
+	}
+	// Older or partial backups can contain an empty theme. Preserve every
+	// explicit supported choice, including "auto"; only unset means default.
+	if s.Theme == "" {
+		s.Theme = defaultSettings().Theme
 	}
 	if s.Port == 0 {
 		s.Port = DefaultPort

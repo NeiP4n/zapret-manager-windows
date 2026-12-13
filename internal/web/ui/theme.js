@@ -1,15 +1,12 @@
 'use strict';
 // Bootstrap before style.css so the first paint uses the saved theme.
-// The service remains the authority for explicit saved styles. Its legacy
-// "auto" default is also used for existing system-theme profiles; preserve
-// those when the browser has an auto preference, otherwise start dark.
+// The service is authoritative for every saved style, including "auto".
+// Only an absent/unknown bootstrap marker falls back to dark.
 const ZMTheme = (() => {
   const root = document.documentElement;
   const valid = t => ['dark', 'light', 'auto', 'ultrakill'].includes(t);
-  const server = root.getAttribute('data-skin') || root.getAttribute('data-theme') || 'auto';
-  let stored;
-  try { stored = localStorage.getItem('zm-theme'); } catch (e) {}
-  const initial = valid(server) && server !== 'auto' ? server : stored === 'auto' ? 'auto' : 'dark';
+  const marker = root.getAttribute('data-skin') || root.getAttribute('data-theme');
+  const initial = valid(marker) ? marker : 'dark';
   function paint(theme) {
     if (theme === 'ultrakill') {
       root.setAttribute('data-skin', 'ultrakill');
@@ -24,5 +21,5 @@ const ZMTheme = (() => {
     try { localStorage.setItem('zm-theme', theme); } catch (e) {}
   }
   paint(initial);
-  return { initial, server: valid(server) ? server : 'auto', valid, paint, save };
+  return { initial, server: initial, valid, paint, save };
 })();

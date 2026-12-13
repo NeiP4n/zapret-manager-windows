@@ -2,7 +2,7 @@
 // Zapret Manager for Windows — panel core: API, navigation, jobs, dialogs, small UI helpers.
 
 const ZM = {
-  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themeSet: false, dash: null,
+  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, dash: null,
 
   page(id, def) { this.pages[id] = def; this.order.push(id); },
 
@@ -247,6 +247,7 @@ const ZM = {
 
   async pollDash() {
     const revision = this.themeRevision;
+    const themePoll = ++this.themePoll;
     try {
       this.dash = await this.api('status');
       this.nav();
@@ -256,10 +257,14 @@ const ZM = {
       if (this.self && this.self.newer) ver.innerHTML = `<button class="btn sm pri" data-selfupd="1" title="Обновить Zapret Manager">↑ ${esc(this.self.latest)}</button>`;
       else ver.textContent = 'v' + this.dash.sys.version + (this.dash.sys.dev ? ' · dev' : '');
       if (!this.selfChecked) { this.selfChecked = true; this.api('self_check').then(r => { this.self = r; this.nav(); if (r.newer) { this.pollDash(); if (this.cur === 'dash') this.refresh(); } }).catch(() => {}); }
-      // Ignore a status request that overlaps a manual theme write.
-      if (!this.themeSet && revision === this.themeRevision && ZMTheme.valid(this.dash.theme) && this.serverTheme !== this.dash.theme) {
-        this.serverTheme = this.dash.theme;
-        this.applyTheme(this.serverTheme);
+      // Ignore stale/out-of-order status requests and requests overlapping a write.
+      if (!this.themeSet && revision === this.themeRevision && themePoll > this.themePollApplied && ZMTheme.valid(this.dash.theme)) {
+        this.themePollApplied = themePoll;
+        if (this.serverTheme !== this.dash.theme || this.theme !== this.dash.theme) {
+          this.serverTheme = this.dash.theme;
+          this.applyTheme(this.serverTheme);
+          this.themeCommitted();
+        }
       }
       const p = this.pages[this.cur];
       if (p && p.live) p.live(this.dash);
@@ -269,7 +274,10 @@ const ZM = {
   syncThemeControls() {
     for (const id of ['themeBtn', 'skin']) {
       const el = document.getElementById(id);
-      if (el) el.value = this.theme;
+      if (el) {
+        el.value = this.theme;
+        el.disabled = this.themeSet;
+      }
     }
   },
 
@@ -278,6 +286,13 @@ const ZM = {
     ZMTheme.paint(this.theme);
     ZMTheme.save(this.theme);
     this.syncThemeControls();
+    const p = this.pages[this.cur];
+    if (p && p.themeChanged) p.themeChanged();
+  },
+
+  themeCommitted() {
+    const p = this.pages[this.cur];
+    if (p && p.themeCommitted) p.themeCommitted();
   },
 
   async selectTheme(t) {
@@ -288,10 +303,11 @@ const ZM = {
     const previous = this.theme;
     this.themeSet = true;
     this.themeRevision++;
-    this.applyTheme(t);
     try {
+      this.applyTheme(t);
       await this.api('ui_theme_set', { theme: t });
       this.serverTheme = t;
+      this.themeCommitted();
       this.toast('Тема: ' + { dark: 'Тёмная', light: 'Светлая', auto: 'Системная', ultrakill: 'ULTRAKILL' }[t]);
       return true;
     } catch (e) {
@@ -301,6 +317,7 @@ const ZM = {
     } finally {
       this.themeSet = false;
       this.themeRevision++;
+      this.syncThemeControls();
     }
   },
 
@@ -321,9 +338,7 @@ const ZM = {
         burger.focus();
       }
     });
-    themeControl.onchange = async () => {
-      if (await this.selectTheme(themeControl.value) && this.cur === 'system') this.refresh();
-    };
+    themeControl.onchange = () => this.selectTheme(themeControl.value);
     document.addEventListener('click', e => {
       const b = e.target.closest('[data-act]');
       if (b && !b.disabled) { e.preventDefault(); const p = this.pages[this.cur]; const fn = p && p.act && p.act[b.dataset.act]; if (fn) fn.call(p, b, e); }
