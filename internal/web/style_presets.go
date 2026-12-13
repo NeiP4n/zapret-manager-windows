@@ -200,8 +200,15 @@ func findStylePreset(name string) (stylePresetManifest, string, error) {
 
 // saveStylePreset snapshots the current appearance under name.
 func saveStylePreset(rawName string) (stylePresetManifest, error) {
+	return saveStylePresetExpected(rawName, "")
+}
+
+func saveStylePresetExpected(rawName, expected string) (stylePresetManifest, error) {
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return stylePresetManifest{}, err
+	}
 	name, err := validPresetName(rawName)
 	if err != nil {
 		return stylePresetManifest{}, err
@@ -257,9 +264,14 @@ func saveStylePreset(rawName string) (stylePresetManifest, error) {
 	return m, nil
 }
 
-func applyStylePreset(name string) error {
+func applyStylePreset(name string) error { return applyStylePresetExpected(name, "") }
+
+func applyStylePresetExpected(name, expected string) error {
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
 	m, dir, err := findStylePreset(name)
 	if err != nil {
 		return err
@@ -288,9 +300,14 @@ func applyStylePreset(name string) error {
 	return commitAppearance(changes, m.Name, m.Theme, nil)
 }
 
-func deleteStylePreset(name string) error {
+func deleteStylePreset(name string) error { return deleteStylePresetExpected(name, "") }
+
+func deleteStylePresetExpected(name, expected string) error {
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
 	m, dir, err := findStylePreset(name)
 	if err != nil {
 		return err
@@ -332,20 +349,36 @@ func registerStylePresets() {
 			items = append(items, M{"name": m.Name, "theme": m.Theme, "skin": m.Skin,
 				"created": m.Created, "files": len(m.Files), "active": strings.EqualFold(m.Name, active)})
 		}
-		return M{"items": items, "active": active, "revision": st.Revision}, nil
-	})
-	reg("style_preset_save", func(ctx context.Context, a Args) (any, error) {
-		m, err := saveStylePreset(a.S("name"))
+		snapshot, err := currentAppearanceLocked()
 		if err != nil {
 			return nil, err
 		}
-		return M{"name": m.Name, "theme": m.Theme, "files": len(m.Files)}, nil
+		return M{"items": items, "active": active, "revision": st.Revision, "appearance": appearanceMap(snapshot)}, nil
+	})
+	reg("style_preset_save", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
+		m, err := saveStylePresetExpected(a.S("name"), expected)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"name": m.Name, "theme": m.Theme, "files": len(m.Files), "appearance": snap}, nil
 	})
 	reg("style_preset_apply", func(ctx context.Context, a Args) (any, error) {
 		name := a.S("name")
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		return job("style_preset_apply", "Применение профиля стиля", func(j *app.Job) error {
 			j.Say("==> Применяем профиль стиля «%s»", name)
-			if err := applyStylePreset(name); err != nil {
+			if err := applyStylePresetExpected(name, expected); err != nil {
 				return err
 			}
 			j.Say("   ✓ Профиль «%s» применён", name)
@@ -353,6 +386,17 @@ func registerStylePresets() {
 		})
 	})
 	reg("style_preset_delete", func(ctx context.Context, a Args) (any, error) {
-		return nil, deleteStylePreset(a.S("name"))
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
+		if err := deleteStylePresetExpected(a.S("name"), expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -218,6 +219,11 @@ func Handler() http.Handler {
 		res, err := safeCall(r.Context(), h, args)
 		if err != nil {
 			app.Logf("api %s: %v", name, err)
+			var conflict *AppearanceConflict
+			if errors.As(err, &conflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "conflict": appearanceMap(conflict.Current)})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
 			return
 		}

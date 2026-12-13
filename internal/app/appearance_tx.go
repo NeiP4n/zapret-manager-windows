@@ -52,7 +52,13 @@ type fileSnapshot struct {
 }
 
 func atomicAppearanceWrite(path string, data []byte, mode fs.FileMode) error {
+	if err := GuardAppearancePath(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	if err := GuardAppearancePath(path); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".appearance-*.zmtmp")
@@ -75,13 +81,75 @@ func atomicAppearanceWrite(path string, data []byte, mode fs.FileMode) error {
 	if err != nil {
 		return err
 	}
+	if err := GuardAppearancePath(path); err != nil {
+		return err
+	}
 	return os.Rename(tmp, path)
+}
+
+// GuardAppearancePath validates each actual destination node, including
+// Windows junctions/reparse points, before any read, delete or rename.
+// It also refuses symlinks on Linux, instead of resolving outside Base.
+func GuardAppearancePath(path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(Base, abs)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return fmt.Errorf("путь вне каталога настроек: %s", path)
+	}
+	for cur := filepath.Clean(Base); ; {
+		fi, err := os.Lstat(cur)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil {
+			reparse, e := appearanceReparsePoint(cur)
+			if e != nil {
+				return e
+			}
+			if fi.Mode()&os.ModeSymlink != 0 || reparse {
+				return fmt.Errorf("reparse point недопустим: %s", cur)
+			}
+		}
+		if cur == abs {
+			break
+		}
+		break
+	}
+	cur := filepath.Clean(Base)
+	parts := strings.Split(rel, string(os.PathSeparator))
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		reparse, e := appearanceReparsePoint(cur)
+		if e != nil {
+			return e
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || reparse {
+			return fmt.Errorf("reparse point недопустим: %s", cur)
+		}
+		if i < len(parts)-1 && !fi.IsDir() {
+			return fmt.Errorf("не каталог: %s", cur)
+		}
+	}
+	return nil
 }
 
 // snapshotFile rejects symlinks, directory/file collisions and paths outside
 // Base before the first write. Missing ancestor directories are recorded too.
 func snapshotFile(path string, missing map[string]bool) (fileSnapshot, error) {
 	s := fileSnapshot{path: path, mode: 0644}
+	if err := GuardAppearancePath(path); err != nil {
+		return s, err
+	}
 	rel, err := filepath.Rel(Base, path)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return s, fmt.Errorf("путь вне каталога настроек: %s", path)
@@ -138,6 +206,9 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	if fi, err := os.Lstat(P("tmp")); err == nil && (!fi.IsDir() || fi.Mode()&os.ModeSymlink != 0) {
 		return "", fmt.Errorf("недопустимый каталог снимков")
 	} else if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := GuardAppearancePath(P("tmp", "appearance-recovery-snapshot")); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(P("tmp"), 0700); err != nil {
@@ -201,6 +272,13 @@ type AppearanceSnapshot struct {
 }
 
 func ApplyFileChanges(changes []FileChange, ops FileOps, finish func() error, metadata *AppearanceSnapshot) error {
+	return ApplyFileChangesWithRollback(changes, ops, finish, nil, metadata)
+}
+
+// ApplyFileChangesWithRollback retains the pre-change recovery material until
+// the required post-write operation (such as service reapply) has succeeded.
+// On failure it restores files first, then compensates the external effect.
+func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, undo func() error, metadata *AppearanceSnapshot) error {
 	if ops.Write == nil {
 		ops.Write = atomicAppearanceWrite
 	}
@@ -271,6 +349,11 @@ func ApplyFileChanges(changes []FileChange, ops FileOps, finish func() error, me
 				failures = append(failures, fmt.Errorf("%s: %w", d, err))
 			}
 		}
+		if len(failures) == 0 && undo != nil {
+			if err := undo(); err != nil {
+				failures = append(failures, fmt.Errorf("не удалось восстановить применение компонентов: %w", err))
+			}
+		}
 		if len(failures) != 0 {
 			retain = true
 			return &RecoveryRequiredError{Cause: cause, Rollback: errors.Join(failures...), RecoveryPath: recovery}
@@ -278,6 +361,9 @@ func ApplyFileChanges(changes []FileChange, ops FileOps, finish func() error, me
 		return cause
 	}
 	for i, c := range changes {
+		if err := GuardAppearancePath(c.Path); err != nil {
+			return rollback(fmt.Errorf("недопустимый путь перед записью: %w", err))
+		}
 		s := snaps[i]
 		attempted = i + 1
 		var err error
@@ -330,11 +416,7 @@ func SetThemeChecked(theme string) error {
 	if err != nil {
 		return err
 	}
-	old, err := snapshotFile(settingsPath(), map[string]bool{})
-	if err != nil {
-		return err
-	}
-	if err := atomicAppearanceWrite(settingsPath(), b, old.mode); err != nil {
+	if err := ApplyFileChanges([]FileChange{{Path: settingsPath(), Data: b}}, FileOps{}, nil, nil); err != nil {
 		return err
 	}
 	cur = &next

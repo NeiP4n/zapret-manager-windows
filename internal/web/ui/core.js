@@ -1,19 +1,39 @@
 'use strict';
 // Zapret Manager for Windows — panel core: API, navigation, jobs, dialogs, small UI helpers.
 
+const APPEARANCE_MUTATIONS = new Set([
+  'ui_theme_set', 'style_preset_save', 'style_preset_apply', 'style_preset_delete',
+  'skin_upload', 'skin_remove', 'skin_steam_import', 'skin_steam_cdn', 'backup_restore'
+]);
+
 const ZM = {
-  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, dash: null,
+  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, appearanceRevision: null, dash: null,
 
   page(id, def) { this.pages[id] = def; this.order.push(id); },
 
   async api(cmd, args) {
+    args = args || {};
+    if (APPEARANCE_MUTATIONS.has(cmd)) {
+      if (this.appearanceRevision === null) {
+        const current = await this.api('status');
+        this.appearanceRevision = String(current.appearance_revision ?? '');
+      }
+      args = { ...args, expectedRevision: String(args.expectedRevision ?? args.expected_revision ?? this.appearanceRevision) };
+    }
     let r;
     try {
       r = await fetch('/api/' + cmd, { method: 'POST', headers: { 'X-ZM': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}) });
     } catch (e) { throw new Error('Служба Zapret Manager не отвечает'); }
     const j = await r.json().catch(() => ({ error: 'Неверный ответ сервера' }));
     if (j && j.auth) { document.getElementById('page').innerHTML = '<div class="zm-card"><h3>Нет доступа</h3><p>Откройте панель ярлыком «Zapret Manager».</p></div>'; throw new Error(j.error); }
+    if (j && j.conflict) {
+      this.adoptAppearance(j.conflict);
+      const e = new Error(j.error || 'Conflict: настройки изменены в другой вкладке');
+      e.conflict = j.conflict;
+      throw e;
+    }
     if (j && j.error) throw new Error(j.error);
+    if (j && j.appearance) this.adoptAppearance(j.appearance);
     return j;
   },
 
@@ -33,7 +53,10 @@ const ZM = {
     }
     try {
       const r = await this.api(cmd, args);
-      if (r && r.job) { await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode); }
+      if (r && r.job) {
+        await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode);
+        await this.pollDash();
+      }
       else if (opts.ok) this.toast(opts.ok, 'ok');
       if (opts.reload !== false) this.refresh();
       return r;
@@ -260,15 +283,37 @@ const ZM = {
       // Ignore stale/out-of-order status requests and requests overlapping a write.
       if (!this.themeSet && revision === this.themeRevision && themePoll > this.themePollApplied && ZMTheme.valid(this.dash.theme)) {
         this.themePollApplied = themePoll;
-        if (this.serverTheme !== this.dash.theme || this.theme !== this.dash.theme) {
-          this.serverTheme = this.dash.theme;
-          this.applyTheme(this.serverTheme);
-          this.themeCommitted();
+        if (this.dash.appearance_revision === undefined || this.dash.appearance_revision === null || this.dash.appearance_revision === '') {
+          // Older service responses (and offline fixture data) have no revision.
+          // Preserve theme polling without weakening revision checks for writes.
+          if (this.serverTheme !== this.dash.theme || this.theme !== this.dash.theme) {
+            this.serverTheme = this.dash.theme;
+            this.applyTheme(this.serverTheme);
+            this.themeCommitted();
+          }
+        } else {
+          this.adoptAppearance({ revision: this.dash.appearance_revision, theme: this.dash.theme });
         }
       }
       const p = this.pages[this.cur];
       if (p && p.live) p.live(this.dash);
     } catch (e) { /* shown elsewhere */ }
+  },
+
+  adoptAppearance(snapshot) {
+    if (!snapshot) return;
+    const v = String(snapshot.revision ?? '');
+    if (!/^\d+$/.test(v)) return;
+    if (this.appearanceRevision !== null && /^\d+$/.test(this.appearanceRevision) &&
+        BigInt(v) < BigInt(this.appearanceRevision)) return;
+    this.appearanceRevision = v;
+    if (ZMTheme.valid(snapshot.theme)) {
+      this.serverTheme = snapshot.theme;
+      if (!this.themeSet && this.theme !== snapshot.theme) {
+        this.applyTheme(snapshot.theme);
+        this.themeCommitted();
+      }
+    }
   },
 
   syncThemeControls() {
@@ -311,7 +356,7 @@ const ZM = {
       this.toast('Тема: ' + { dark: 'Тёмная', light: 'Светлая', auto: 'Системная', ultrakill: 'ULTRAKILL' }[t]);
       return true;
     } catch (e) {
-      this.applyTheme(previous);
+      this.applyTheme(e.conflict && ZMTheme.valid(e.conflict.theme) ? e.conflict.theme : previous);
       this.toast('Не удалось сохранить тему: ' + e.message, 'err');
       return false;
     } finally {

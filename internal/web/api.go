@@ -74,7 +74,18 @@ func register() {
 		return M{"lines": osx.TailLog(n, 300)}, nil
 	})
 	reg("ui_theme_set", func(ctx context.Context, a Args) (any, error) {
-		return nil, setAppearanceTheme(a.S("theme"))
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
+		if err := setAppearanceThemeExpected(a.S("theme"), expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 
 	// ---------- адаптивное ядро (docs/adaptive-core.md) ----------
@@ -577,6 +588,10 @@ func register() {
 		return BackupPreview(a.S("name"), a.S("data"))
 	})
 	reg("backup_restore", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		var bk *app.Backup
 		var err error
 		if id := a.S("id"); id != "" {
@@ -590,7 +605,7 @@ func register() {
 		if err != nil {
 			return nil, err
 		}
-		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error { return RestoreBackup(j, bk) })
+		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error { return RestoreBackupExpected(j, bk, expected) })
 	})
 	reg("upd_get", func(ctx context.Context, a Args) (any, error) {
 		s := app.S()
@@ -979,21 +994,22 @@ func argsPreview() string {
 // ---------- aggregate status for the dashboard ----------
 
 type DashInfo struct {
-	Sys      sysinfo.Info       `json:"sys"`
-	Zapret   zapret.Status      `json:"zapret"`
-	Zapret2  zapret.Status2     `json:"zapret2"`
-	DoH      doh.StatusInfo     `json:"doh"`
-	Hosts    int                `json:"hosts_blocks"`
-	TG       []tg.ItemStatus    `json:"tg"`
-	AWG      []awg.Tunnel       `json:"awg"`
-	Bt       byetube.StatusInfo `json:"bytetube"`
-	Routing  routing.StatusInfo `json:"routing"`
-	Internet bool               `json:"internet"`
-	Jobs     []app.JobStatus    `json:"jobs"`
-	Theme    string             `json:"theme"`
-	Quic     bool               `json:"quic_blocked"`
-	Direct   bool               `json:"direct"` // «Всё напрямую» (П11)
-	Host     string             `json:"host"`   // 1.3.5: "console" | "service" | "" — who hosts this process
+	Sys                sysinfo.Info       `json:"sys"`
+	Zapret             zapret.Status      `json:"zapret"`
+	Zapret2            zapret.Status2     `json:"zapret2"`
+	DoH                doh.StatusInfo     `json:"doh"`
+	Hosts              int                `json:"hosts_blocks"`
+	TG                 []tg.ItemStatus    `json:"tg"`
+	AWG                []awg.Tunnel       `json:"awg"`
+	Bt                 byetube.StatusInfo `json:"bytetube"`
+	Routing            routing.StatusInfo `json:"routing"`
+	Internet           bool               `json:"internet"`
+	Jobs               []app.JobStatus    `json:"jobs"`
+	Theme              string             `json:"theme"`
+	AppearanceRevision string             `json:"appearance_revision"`
+	Quic               bool               `json:"quic_blocked"`
+	Direct             bool               `json:"direct"` // «Всё напрямую» (П11)
+	Host               string             `json:"host"`   // 1.3.5: "console" | "service" | "" — who hosts this process
 }
 
 var (
@@ -1030,7 +1046,7 @@ func Dashboard() DashInfo {
 	inetMu.Unlock()
 	d := DashInfo{Sys: sysinfo.Get(), Zapret: zapret.GetStatus(), Zapret2: zapret.GetStatus2(), DoH: doh.Status(false),
 		TG: tg.Status(), AWG: awg.Tunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
-		Jobs: app.RunningJobs(), Theme: app.S().Theme, Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
+		Jobs: app.RunningJobs(), Theme: app.S().Theme, AppearanceRevision: appearanceRevision(), Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
 		Host: HostKind()}
 	for _, it := range hosts.Status().Items {
 		if it.Enabled {

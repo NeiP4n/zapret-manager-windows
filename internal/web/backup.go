@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,7 +77,11 @@ func BackupPreview(name, data string) (M, error) {
 			return nil, err
 		}
 	}
-	return M{"id": id, "info": bk.Info, "diff": bk.Diff()}, nil
+	snapshot, err := currentAppearanceLocked()
+	if err != nil {
+		return nil, err
+	}
+	return M{"id": id, "info": bk.Info, "diff": bk.Diff(), "expected_revision": strconv.FormatUint(snapshot.Revision, 10), "appearance": appearanceMap(snapshot)}, nil
 }
 
 func pendingBackup(id string) (*app.Backup, error) {
@@ -106,15 +111,31 @@ func dropPending(id string) {
 // (a failed auto-backup cancels the restore — nothing is touched), then
 // the copy is applied, settings are reloaded and every component is
 // re-applied to the restored configuration.
-func RestoreBackup(j *app.Job, bk *app.Backup) error {
+func RestoreBackup(j *app.Job, bk *app.Backup) error { return RestoreBackupExpected(j, bk, "") }
+
+func RestoreBackupExpected(j *app.Job, bk *app.Backup, expected string) error {
 	j.Say("==> Сначала сохраняем текущие настройки (автобэкап перед восстановлением)")
 	j.Say("==> Восстанавливаем настройки из копии «%s» (от %s)", bk.Info.Name,
 		time.Unix(bk.Info.Created, 0).Format("02.01.2006 15:04"))
-	if err := bk.RestoreAppearance(func() (map[string][]byte, error) { return prepareBackupAppearance(bk) }, appearanceOps); err != nil {
+	if err := bk.RestoreAppearanceChecked(
+		func() (map[string][]byte, error) {
+			if err := checkExpectedRevisionLocked(expected, false); err != nil {
+				return nil, err
+			}
+			return prepareBackupAppearance(bk)
+		},
+		appearanceOps,
+		func() error {
+			j.Say("==> Переприменяем конфигурацию компонентов")
+			return requiredBackupReapply(j)
+		},
+		func() error {
+			j.Say("==> Возвращаем прежнюю конфигурацию компонентов")
+			return requiredBackupReapply(j)
+		},
+	); err != nil {
 		return err
 	}
-	j.Say("==> Переприменяем конфигурацию компонентов")
-	reapplyAll(j)
 	app.Event("backup", "Настройки восстановлены из копии «"+bk.Info.Name+"»")
 	j.Say("==> Готово. Замечания: туннели AmneziaWG продолжают работать со старыми конфигами — перезапустите нужные вручную; если в копии другой порт панели, перезапустите службу")
 	return nil
@@ -127,6 +148,9 @@ func validateBackupAppearance(bk *app.Backup) (map[string]stylePresetManifest, s
 	manifests := map[string]stylePresetManifest{}
 	var marker stylePresetState
 	theme := "dark"
+	if !bk.Complete() {
+		theme = app.S().Theme
+	}
 	fail := func(err error) (map[string]stylePresetManifest, stylePresetState, string, error) {
 		return nil, marker, "", err
 	}
@@ -202,7 +226,16 @@ func validateBackupAppearance(bk *app.Backup) (map[string]stylePresetManifest, s
 			p := dir + name
 			b, ok := bk.FileData(p)
 			if !ok {
-				return fail(fmt.Errorf("нет картинки профиля: %s", p))
+				if bk.Complete() {
+					return fail(fmt.Errorf("нет картинки профиля: %s", p))
+				}
+				// A legacy archive may omit previously present images. Keep
+				// the local bytes, but never accept a dangling manifest.
+				var err error
+				b, err = regularFile(app.P(filepath.FromSlash(p)))
+				if err != nil {
+					return fail(fmt.Errorf("legacy профиль без картинки %s: %w", p, err))
+				}
 			}
 			if err := validateSlotImage(name, b); err != nil {
 				return fail(err)
@@ -233,6 +266,20 @@ func prepareBackupAppearance(bk *app.Backup) (map[string][]byte, error) {
 	if current.Revision == ^uint64(0) {
 		return nil, fmt.Errorf("переполнение ревизии оформления")
 	}
+	_, hasMarker := bk.FileData("state/style_presets.json")
+	if !bk.Complete() && !hasMarker {
+		marker.Active = current.Active
+		// If the old archive has no appearance data at all (or only
+		// unrelated Settings fields), leave the active marker alone.
+		if len(manifests) == 0 && theme == app.S().Theme {
+			marker.Revision = current.Revision + 1
+			b, err := json.MarshalIndent(marker, "", "  ")
+			if err != nil {
+				return nil, err
+			}
+			return map[string][]byte{"state/style_presets.json": b}, nil
+		}
+	}
 	// Live user skin art is deliberately not in .zmb (existing contract).
 	// Keep the imported marker only if the actual live appearance matches.
 	if marker.Active != "" {
@@ -251,7 +298,10 @@ func prepareBackupAppearance(bk *app.Backup) (map[string][]byte, error) {
 					break
 				}
 				b, err := regularFile(live)
-				want, _ := bk.FileData("state/style_presets/" + slug + "/" + fn)
+				want, ok := bk.FileData("state/style_presets/" + slug + "/" + fn)
+				if !ok && !bk.Complete() {
+					want, err = regularFile(app.P("state", "style_presets", slug, fn))
+				}
 				if err != nil || !bytes.Equal(b, want) {
 					match = false
 					break

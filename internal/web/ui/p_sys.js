@@ -84,7 +84,7 @@ ZM.page('system', {
     updsave() { ZM.call('upd_set', { check_h: +val('updchk'), night: val('updngt'), time: val('updtime') }, { ok: 'Расписание сохранено' }); },
     async cdn() { const r = await ZM.call('skin_steam_cdn', { skin: 'ultrakill' }, { reload: false }); if (r) { ZM.toast(`Скачано артов: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
     async steam() { const r = await ZM.call('skin_steam_import', { skin: 'ultrakill' }, { reload: false }); if (r) { ZM.toast(`Артов взято из Steam: ${r.imported}`, 'ok'); await UK.loadArt(); ZM.refresh(); } },
-    pick(b) { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.onchange = () => {
+    pick(b) { const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/png,image/jpeg,image/gif'; i.onchange = () => {
       const f = i.files[0]; if (!f) return;
       if (f.size > 6 * 1024 * 1024) return ZM.toast('Картинка больше 6 МБ', 'err');
       const rd = new FileReader();
@@ -175,7 +175,7 @@ function backupPreviewModal(r) {
     ZM.closeModal();
     if (x !== 'yes') return;
     if (!await ZM.confirm('Восстановить настройки?', 'Текущие настройки будут заменены копией, компоненты переприменятся. Автобэкап текущего состояния делается автоматически.', 'Восстановить')) return;
-    await ZM.call('backup_restore', r.id ? { id: r.id } : { name: r._file }, { title: 'Восстановление настроек', mode: 'auto' });
+    await ZM.call('backup_restore', r.id ? { id: r.id, expectedRevision: r.expected_revision } : { name: r._file, expectedRevision: r.expected_revision }, { title: 'Восстановление настроек', mode: 'auto' });
   });
 }
 

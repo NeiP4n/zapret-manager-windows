@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -18,6 +19,69 @@ import (
 // Revision and active marker are a single atomic record.
 var appearanceOps app.FileOps // zero in production; failure injection in tests
 var appearanceSetTheme = app.SetThemeChecked
+
+// AppearanceConflict is returned before ANY mutation when a browser's
+// expectedRevision is absent/stale. Its snapshot is the server authority.
+type AppearanceConflict struct {
+	Expected string
+	Current  app.AppearanceSnapshot
+}
+
+func (e *AppearanceConflict) Error() string {
+	return fmt.Sprintf("Conflict: expectedRevision=%q; current={revision:%d, theme:%q, skin:%q, active:%q}", e.Expected, e.Current.Revision, e.Current.Theme, e.Current.Skin, e.Current.Active)
+}
+func appearanceMap(s app.AppearanceSnapshot) M {
+	return M{"revision": strconv.FormatUint(s.Revision, 10), "theme": s.Theme, "skin": s.Skin, "active": s.Active}
+}
+func currentAppearanceLocked() (app.AppearanceSnapshot, error) {
+	st, err := readAppearanceState()
+	if err != nil {
+		return app.AppearanceSnapshot{}, err
+	}
+	theme := app.S().Theme
+	return app.AppearanceSnapshot{Theme: theme, Skin: skinForTheme(theme), Active: st.Active, Revision: st.Revision}, nil
+}
+func appearanceSnapshot() (M, error) {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	s, err := currentAppearanceLocked()
+	if err != nil {
+		return nil, err
+	}
+	return appearanceMap(s), nil
+}
+func appearanceRevision() string {
+	st, err := readAppearanceState()
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatUint(st.Revision, 10)
+}
+func checkExpectedRevisionLocked(expected string, required bool) error {
+	if !required && expected == "" {
+		return nil
+	} // internal legacy Go helpers only
+	cur, err := currentAppearanceLocked()
+	if err != nil {
+		return err
+	}
+	parsed, e := strconv.ParseUint(expected, 10, 64)
+	if e != nil || parsed != cur.Revision || expected != strconv.FormatUint(cur.Revision, 10) {
+		return &AppearanceConflict{Expected: expected, Current: cur}
+	}
+	return nil
+}
+func appearancePrecheck(expected string) error {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	return checkExpectedRevisionLocked(expected, true)
+}
+func appearanceExpected(a Args) string {
+	if s := a.S("expectedRevision"); s != "" {
+		return s
+	}
+	return a.S("expected_revision")
+}
 
 func appearanceMarkerPath() string { return app.P("state", "style_presets.json") }
 
@@ -127,12 +191,17 @@ func commitAppearance(changes []app.FileChange, active, theme string, finish fun
 	}, metadata)
 }
 
-func setAppearanceTheme(theme string) error {
+func setAppearanceTheme(theme string) error { return setAppearanceThemeExpected(theme, "") }
+
+func setAppearanceThemeExpected(theme, expected string) error {
 	if !themeKnown(theme) {
 		return fmt.Errorf("неизвестная тема")
 	}
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
 	return commitAppearance(nil, "", theme, nil)
 }
 
@@ -183,8 +252,15 @@ func slotChanges(skin, slot, name string, b []byte) ([]app.FileChange, error) {
 }
 
 func mutateSlot(skin, slot, name string, b []byte) error {
+	return mutateSlotExpected(skin, slot, name, b, "")
+}
+
+func mutateSlotExpected(skin, slot, name string, b []byte, expected string) error {
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
 	changes, err := slotChanges(skin, slot, name, b)
 	if err != nil {
 		return err
@@ -194,6 +270,9 @@ func mutateSlot(skin, slot, name string, b []byte) error {
 
 // regularFile prevents a malformed manifest from following a symlink.
 func regularFile(p string) ([]byte, error) {
+	if err := app.GuardAppearancePath(p); err != nil {
+		return nil, err
+	}
 	fi, err := os.Lstat(p)
 	if err != nil {
 		return nil, err

@@ -23,7 +23,7 @@ func osxPS(script string) (string, error) { return osx.PS(nil, 15e9, script) }
 
 var (
 	skinRx = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
-	imgExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+	imgExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif"}
 )
 
 func skinDir(skin string) string { return app.P("skins", skin) }
@@ -84,9 +84,17 @@ func registerSkin() {
 			slots = append(slots, M{"id": s.ID, "label": s.Label, "kind": s.Kind})
 			have[s.ID] = slotArtPresent(skin, s.ID)
 		}
-		return M{"slots": slots, "have": have}, nil
+		snapshot, err := currentAppearanceLocked()
+		if err != nil {
+			return nil, err
+		}
+		return M{"slots": slots, "have": have, "appearance": appearanceMap(snapshot)}, nil
 	})
 	reg("skin_upload", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		skin, slot, data := a.S("skin"), a.S("slot"), a.S("data")
 		if !slotOK(skin, slot) {
 			return nil, fmt.Errorf("неизвестный слот")
@@ -97,23 +105,45 @@ func registerSkin() {
 		}
 		ext, ok := imgExt[data[5:i]]
 		if !ok {
-			return nil, fmt.Errorf("нужна картинка PNG, JPG, WEBP или GIF")
+			return nil, fmt.Errorf("нужна картинка PNG, JPG или GIF")
 		}
 		b, err := base64.StdEncoding.DecodeString(data[i+8:])
 		if err != nil || len(b) > 6<<20 {
 			return nil, fmt.Errorf("картинка повреждена или больше 6 МБ")
 		}
-		return nil, mutateSlot(skin, slot, slot+ext, b)
+		if err := mutateSlotExpected(skin, slot, slot+ext, b, expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 	reg("skin_steam_import", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		d, err := steamSkinDecl(a.S("skin"))
 		if err != nil {
 			return nil, err
 		}
-		n, err := importSteamArt(d)
-		return M{"imported": n}, err
+		n, err := importSteamArt(d, expected)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"imported": n, "appearance": snap}, nil
 	})
 	reg("skin_steam_cdn", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		d, err := steamSkinDecl(a.S("skin"))
 		if err != nil {
 			return nil, err
@@ -137,14 +167,32 @@ func registerSkin() {
 			}
 			art = append(art, preparedArt{slot: s.ID, name: fn, data: b})
 		}
-		n, err := commitArtBatch(d.ID, art)
-		return M{"imported": n}, err
+		n, err := commitArtBatchExpected(d.ID, art, expected)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"imported": n, "appearance": snap}, nil
 	})
 	reg("skin_remove", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		if !slotOK(a.S("skin"), a.S("slot")) {
 			return nil, fmt.Errorf("неизвестный слот")
 		}
-		return nil, mutateSlot(a.S("skin"), a.S("slot"), "", nil)
+		if err := mutateSlotExpected(a.S("skin"), a.S("slot"), "", nil, expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 }
 
@@ -189,11 +237,18 @@ type preparedArt struct {
 }
 
 func commitArtBatch(skin string, art []preparedArt) (int, error) {
+	return commitArtBatchExpected(skin, art, "")
+}
+
+func commitArtBatchExpected(skin string, art []preparedArt, expected string) (int, error) {
 	if len(art) == 0 {
 		return 0, fmt.Errorf("арты не найдены")
 	}
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return 0, err
+	}
 	var changes []app.FileChange
 	for _, a := range art {
 		c, err := slotChanges(skin, a.slot, a.name, a.data)
@@ -208,7 +263,11 @@ func commitArtBatch(skin string, art []preparedArt) (int, error) {
 	return len(art), nil
 }
 
-func importSteamArt(d SkinDecl) (int, error) {
+func importSteamArt(d SkinDecl, expected ...string) (int, error) {
+	token := ""
+	if len(expected) > 0 {
+		token = expected[0]
+	}
 	for _, root := range steamRoots() {
 		cache := filepath.Join(root, "appcache", "librarycache")
 		if !app.Exists(cache) {
@@ -244,7 +303,7 @@ func importSteamArt(d SkinDecl) (int, error) {
 			}
 		}
 		if len(art) > 0 {
-			return commitArtBatch(d.ID, art)
+			return commitArtBatchExpected(d.ID, art, token)
 		}
 	}
 	return 0, fmt.Errorf("арты %s не найдены в кэше Steam — откройте игру в библиотеке Steam или загрузите картинки вручную", d.Name)
