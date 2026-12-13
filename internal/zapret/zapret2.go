@@ -277,8 +277,9 @@ func restart2Locked() error {
 		stopOnPolicyFailure(err)
 		return err
 	}
-	if err := startRoutingProcess(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true, BeforeLaunch: policyLaunchGuard(true)}); err != nil {
+	if err := startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}, true)); err != nil {
 		osx.ProcStop(Proc2Name)
+		stopOnPolicyFailure(err)
 		return err
 	}
 	time.Sleep(700 * time.Millisecond)

@@ -173,68 +173,255 @@ func TestPolicyRelaunchChild(t *testing.T) {
 }
 
 func TestSupervisorRelaunchRejectsDamagedPolicy(t *testing.T) {
-	if !app.Dev { t.Skip("uses a harmless native test subprocess, not Windows winws") }
-	for _, two := range []bool{false,true} {
-		name, restart := ProcName, Restart
-		if two { name, restart = Proc2Name, Restart2 }
+	if !app.Dev {
+		t.Skip("uses a harmless native test subprocess, not Windows winws")
+	}
+	for _, two := range []bool{false, true} {
+		name := ProcName
+		if two {
+			name = Proc2Name
+		}
 		t.Run(name, func(t *testing.T) {
 			p7State(t)
-			publishTestPolicy(t, RoutingPolicyFiles{
-				HostExclude: "direct.example.com\n", IPExclude: "198.18.0.1/16\n",
-			})
+			policy := RoutingPolicyFiles{
+				HostExclude: "direct.example.com\n",
+				IPExclude:   "198.18.0.1/16\n",
+			}
+			publishTestPolicy(t, policy)
 			oldSettings, oldStart := app.S(), startRoutingProcess
-			t.Cleanup(func(){
+			t.Cleanup(func() {
 				stopBoth()
 				startRoutingProcess = oldStart
-				app.Update(func(s *app.Settings){ *s = oldSettings })
+				app.Update(func(s *app.Settings) { *s = oldSettings })
 			})
-			app.Update(func(s *app.Settings){
-				s.Expert, s.DirectAll = false, false
-				s.ZapretEnabled, s.Zapret2Enabled = !two, two
+			app.Update(func(s *app.Settings) {
+				s.Expert, s.DirectAll = true, false
+				s.ZapretEnabled, s.Zapret2Enabled = true, true
 				s.PortsTCP, s.PortsUDP = "443", "443"
 			})
-			if err := SaveBody([]string{"--filter-tcp=443", "--dpi-desync=fake"}); err != nil { t.Fatal(err) }
-			if err := app.WriteText(body2Path(), "--filter-tcp=443 --lua-desync=fake\n"); err != nil { t.Fatal(err) }
+			if err := SaveBody([]string{"--filter-tcp=443", "--dpi-desync=fake"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.WriteText(body2Path(), "--filter-tcp=443 --lua-desync=fake\n"); err != nil {
+				t.Fatal(err)
+			}
 			exe, err := filepath.Abs(os.Args[0])
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			exitFile := filepath.Join(t.TempDir(), "exit")
 			t.Setenv("ZM_TEST_RELAUNCH_EXIT", exitFile)
+			type blockedResult struct {
+				err   error
+				state osx.ProcState
+			}
+			blocked := make(chan blockedResult, 1)
 			startRoutingProcess = func(spec osx.ProcSpec) error {
-				if spec.BeforeLaunch == nil { t.Fatal("engine omitted supervisor guard") }
+				if spec.BeforeLaunch == nil || spec.OnRelaunchBlocked == nil {
+					t.Fatal("engine omitted supervisor guard or rejection handler")
+				}
+				if spec.Name != name {
+					// The peer is a simulated winws process. It must
+					// be managed and running before the shared failure.
+					return oldStart(spec)
+				}
+				// Observe the failed process before the shared handler
+				// removes it, but report only after the handler returns.
+				handler := spec.OnRelaunchBlocked
+				spec.OnRelaunchBlocked = func(err error) {
+					state := osx.ProcStatus(name)
+					handler(err)
+					blocked <- blockedResult{err, state}
+				}
 				spec.Exe = exe
 				spec.Args = []string{"-test.run=^TestPolicyRelaunchChild$"}
 				spec.Dir = filepath.Dir(exe)
 				return oldStart(spec)
 			}
-			if err := restart(); err != nil { t.Fatal(err) }
-			deadline := time.Now().Add(5*time.Second)
-			for !app.Exists(exitFile+".starts") && time.Now().Before(deadline) {
-				time.Sleep(10*time.Millisecond)
+			if err := Restart(); err != nil {
+				t.Fatal(err)
 			}
-			if !osx.ProcRunning(name) || app.ReadText(exitFile+".starts") != "start\n" {
-				t.Fatal("fixture did not start supervised child")
+			if err := Restart2(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for !app.Exists(exitFile+".starts") && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !osx.ProcRunning(ProcName) || !osx.ProcRunning(Proc2Name) || app.ReadText(exitFile+".starts") != "start\n" {
+				t.Fatal("fixture did not start both expert-mode engines")
 			}
 			if two {
-				if err := app.WriteText(ForeignExcludePath(), ""); err != nil { t.Fatal(err) }
-			} else {
-				if err := os.Remove(VPNHostlistExcludePath()); err != nil { t.Fatal(err) }
-			}
-			if err := app.WriteText(exitFile, "exit"); err != nil { t.Fatal(err) }
-			deadline = time.Now().Add(10*time.Second)
-			for time.Now().Before(deadline) {
-				st := osx.ProcStatus(name)
-				if !st.Running && st.Restarts >= 1 && strings.Contains(st.LastErr, "отсутствует или изменён") {
-					if st.ExitCode == nil || *st.ExitCode != 17 {
-						t.Fatalf("fixture did not observe a real child crash: %+v", st)
-					}
-					if got := app.ReadText(exitFile+".starts"); got != "start\n" {
-						t.Fatalf("guard allowed a second child launch: %q", got)
-					}
-					return
+				if err := app.WriteText(ForeignExcludePath(), ""); err != nil {
+					t.Fatal(err)
 				}
-				time.Sleep(20*time.Millisecond)
+			} else {
+				if err := os.Remove(VPNHostlistExcludePath()); err != nil {
+					t.Fatal(err)
+				}
 			}
-			t.Fatalf("supervisor did not report blocked relaunch: %+v", osx.ProcStatus(name))
+			if err := app.WriteText(exitFile, "exit"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case result := <-blocked:
+				st := result.state
+				if !errors.Is(result.err, errScopeInvalid) || !strings.Contains(result.err.Error(), "отсутствует или изменён") {
+					t.Fatalf("unexpected supervisor rejection: %v", result.err)
+				}
+				if st.Running || st.Restarts != 1 || st.ExitCode == nil || *st.ExitCode != 17 {
+					t.Fatalf("fixture did not observe a real child crash and blocked relaunch: %+v", st)
+				}
+			case <-time.After(12 * time.Second):
+				t.Fatalf("supervisor did not finish shared failure handling: %+v", osx.ProcStatus(name))
+			}
+			if got := app.ReadText(exitFile+".starts"); got != "start\n" {
+				t.Fatalf("guard allowed a second child launch: %q", got)
+			}
+			if osx.ProcStatus(ProcName).Managed || osx.ProcStatus(Proc2Name).Managed {
+				t.Fatal("shared failure did not stop both managed engines")
+			}
+			if failure := routingPolicyFailure.Load(); failure == nil || !errors.Is(failure.err, errScopeInvalid) {
+				t.Fatalf("shared failure not latched: %v", failure)
+			}
+			if RoutingPolicyHealthy() {
+				t.Fatal("failed policy reported healthy")
+			}
+			if state := app.S(); !state.ZapretEnabled || !state.Zapret2Enabled {
+				t.Fatal("fail-closed unexpectedly changed saved enable flags")
+			}
+
+			// Restoring the file alone must not release the failure latch.
+			if err := app.WriteText(VPNHostlistExcludePath(), policy.HostExclude); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.WriteText(ForeignExcludePath(), policy.IPExclude); err != nil {
+				t.Fatal(err)
+			}
+			startRoutingProcess = oldStart
+			for _, run := range []func() error{Restart, Restart2} {
+				if err := run(); !errors.Is(err, errScopeInvalid) {
+					t.Fatalf("manual restart bypassed shared failure: %v", err)
+				}
+			}
+			if osx.ProcRunning(ProcName) || osx.ProcRunning(Proc2Name) {
+				t.Fatal("file repair without publication allowed start")
+			}
+
+			// Model the normal apply sequence: seal fresh lists and only
+			// then release the gate. Use simulated engines for recovery.
+			if err := SealRoutingPolicy(policy); err != nil {
+				t.Fatal(err)
+			}
+			SetRoutingPolicyError(nil)
+			if err := Restart(); err != nil {
+				t.Fatal(err)
+			}
+			if err := Restart2(); err != nil {
+				t.Fatal(err)
+			}
+			if !RoutingPolicyHealthy() || !osx.ProcRunning(ProcName) || !osx.ProcRunning(Proc2Name) {
+				t.Fatal("engines did not recover after fresh policy publication")
+			}
+		})
+	}
+}
+
+func TestObsoleteRelaunchRejectionDoesNotPoisonNewPolicy(t *testing.T) {
+	p7State(t)
+	policy := RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"}
+	publishTestPolicy(t, policy)
+	old := guardedRoutingSpec(osx.ProcSpec{}, false)
+	if err := SealRoutingPolicy(policy); err != nil {
+		t.Fatal(err)
+	}
+	SetRoutingPolicyError(nil)
+	if err := old.BeforeLaunch(); !errors.Is(err, errStaleLaunchPolicy) {
+		t.Fatalf("old arguments were not rejected: %v", err)
+	}
+	// Delayed notification of a real old-generation file failure
+	// must not poison the valid replacement publication.
+	old.OnRelaunchBlocked(errScopeInvalid)
+	if !RoutingPolicyHealthy() || routingPolicyFailure.Load() != nil {
+		t.Fatal("obsolete notification invalidated new publication")
+	}
+}
+
+func TestLocalGuardRejectionDoesNotPoisonPolicy(t *testing.T) {
+	p7State(t)
+	publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
+	spec := guardedRoutingSpec(osx.ProcSpec{}, false)
+	// Neither a local start failure nor an obsolete/disabled launch
+	// constitutes damage to the shared exclusion files.
+	for _, err := range []error{errors.New("local start failure"), errStaleLaunchPolicy, errScopeEmpty} {
+		spec.OnRelaunchBlocked(err)
+		if !RoutingPolicyHealthy() || routingPolicyFailure.Load() != nil {
+			t.Fatalf("local rejection poisoned shared policy: %v", err)
+		}
+	}
+}
+
+func TestInitialLaunchPolicyFailureStopsPeer(t *testing.T) {
+	if !app.Dev {
+		t.Skip("simulation only")
+	}
+	for _, two := range []bool{false, true} {
+		name, restart, peer := ProcName, Restart, Restart2
+		if two {
+			name, restart, peer = Proc2Name, Restart2, Restart
+		}
+		t.Run(name, func(t *testing.T) {
+			p7State(t)
+			publishTestPolicy(t, RoutingPolicyFiles{
+				HostExclude: "direct.example.com\n",
+				IPExclude: "198.18.0.1/16\n",
+			})
+			oldSettings, oldStart := app.S(), startRoutingProcess
+			t.Cleanup(func() {
+				stopBoth()
+				startRoutingProcess = oldStart
+				app.Update(func(s *app.Settings) { *s = oldSettings })
+			})
+			app.Update(func(s *app.Settings) {
+				s.Expert, s.DirectAll = true, false
+				s.ZapretEnabled, s.Zapret2Enabled = true, true
+				s.PortsTCP, s.PortsUDP = "443", "443"
+			})
+			if err := SaveBody([]string{"--filter-tcp=443", "--dpi-desync=fake"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.WriteText(body2Path(), "--filter-tcp=443 --lua-desync=fake\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := peer(); err != nil {
+				t.Fatal(err)
+			}
+			peerName := Proc2Name
+			if two {
+				peerName = ProcName
+			}
+			if !osx.ProcRunning(peerName) {
+				t.Fatal("peer did not start")
+			}
+			// Inject corruption after argument construction, immediately
+			// before ProcStart runs the actual initial launch guard.
+			startRoutingProcess = func(spec osx.ProcSpec) error {
+				if spec.Name == name {
+					if err := os.Remove(VPNHostlistExcludePath()); err != nil {
+						return err
+					}
+				}
+				return oldStart(spec)
+			}
+			if err := restart(); !errors.Is(err, errScopeInvalid) {
+				t.Fatalf("initial guard error: %v", err)
+			}
+			if osx.ProcStatus(ProcName).Managed || osx.ProcStatus(Proc2Name).Managed {
+				t.Fatal("initial launch policy failure did not stop peer")
+			}
+			if failure := routingPolicyFailure.Load(); failure == nil || !errors.Is(failure.err, errScopeInvalid) {
+				t.Fatalf("initial launch failure not latched: %v", failure)
+			}
 		})
 	}
 }

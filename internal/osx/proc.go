@@ -26,6 +26,11 @@ type ProcSpec struct {
 	// relaunch. It must be read-only and must not call ProcStart/ProcStop:
 	// the lifecycle lock is held for the duration of the callback.
 	BeforeLaunch func() error
+	// OnRelaunchBlocked reports a rejected automatic launch only.
+	// Called synchronously AFTER releasing procLifeMu and procMu;
+	// it may stop other processes. Initial launch errors go to the
+	// ProcStart caller instead, which may already hold its own lock.
+	OnRelaunchBlocked func(error)
 }
 
 type launchBlockedError struct { err error }
@@ -205,6 +210,9 @@ func (p *proc) watch() {
 				// Do not resurrect old arguments after a policy failure.
 				// Only an explicit start with newly validated args may recover.
 				app.Logf("%s: автоперезапуск запрещён: %v", p.spec.Name, err)
+				if p.spec.OnRelaunchBlocked != nil {
+					p.spec.OnRelaunchBlocked(err)
+				}
 				return
 			}
 		}

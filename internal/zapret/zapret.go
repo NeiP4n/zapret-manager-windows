@@ -318,9 +318,10 @@ func restartLocked() error {
 		app.Logf("winws не запущен: %v", err)
 		return err
 	}
-	err = startRoutingProcess(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true, BeforeLaunch: policyLaunchGuard(false)})
+	err = startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true}, false))
 	if err != nil {
 		osx.ProcStop(ProcName)
+		stopOnPolicyFailure(err)
 		return err
 	}
 	if err == nil {

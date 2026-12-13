@@ -150,14 +150,16 @@ func checkLaunchPolicy() error {
 // Bind the supervisor's saved arguments to this exact publication.
 // No routing or process lifecycle locks may be acquired by this
 // read-only callback (osx invokes it under procLifeMu).
-func policyLaunchGuard(two bool) func() error {
+var errStaleLaunchPolicy = errors.New("аргументы Zapret относятся к предыдущей политике — требуется новый запуск")
+
+func guardedRoutingSpec(spec osx.ProcSpec, two bool) osx.ProcSpec {
 	expected := appliedPolicy.Load()
-	return func() error {
+	spec.BeforeLaunch = func() error {
 		if expected == nil {
 			return errPolicyNotApplied
 		}
 		if appliedPolicy.Load() != expected {
-			return errScopeInvalid
+			return errStaleLaunchPolicy
 		}
 		if err := checkLaunchPolicy(); err != nil {
 			return err
@@ -168,6 +170,26 @@ func policyLaunchGuard(two bool) func() error {
 		}
 		return savedCompatibility(s)
 	}
+	spec.OnRelaunchBlocked = func(err error) {
+		handleRelaunchPolicyFailure(expected, err)
+	}
+	return spec
+}
+
+// The supervisor calls this only after releasing its lifecycle locks.
+// Keep the usual lock order: routingPolicyStartMu -> procLifeMu.
+// Ignore an obsolete notification after a newer publication, and
+// preserve a pending apply or existing shared failure.
+func handleRelaunchPolicyFailure(expected *RoutingPolicyFiles, err error) {
+	if !errors.Is(err, errScopeInvalid) {
+		return
+	}
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if expected == nil || appliedPolicy.Load() != expected || routingPolicyFailure.Load() != nil {
+		return
+	}
+	stopOnPolicyFailure(err)
 }
 
 // Called with routingPolicyStartMu held. A shared file failure must
