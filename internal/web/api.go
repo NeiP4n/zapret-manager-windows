@@ -605,7 +605,10 @@ func register() {
 		if err != nil {
 			return nil, err
 		}
-		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error { return RestoreBackupExpected(j, bk, expected) })
+		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error {
+			appearanceWorkerBarrier("backup_restore")
+			return markAppearanceJobConflict(j, RestoreBackupExpected(j, bk, expected))
+		})
 	})
 	reg("upd_get", func(ctx context.Context, a Args) (any, error) {
 		s := app.S()

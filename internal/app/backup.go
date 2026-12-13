@@ -288,7 +288,7 @@ func createBackupLocked(name string, auto bool, reason string) (BackupInfo, erro
 	if err != nil || !verified.complete {
 		return BackupInfo{}, fmt.Errorf("созданная копия не прошла проверку: %v", err)
 	}
-	if err = os.MkdirAll(backupsDir(), 0755); err != nil {
+	if err = appearanceEnsureDir(backupsDir()); err != nil {
 		return BackupInfo{}, err
 	}
 	rb := make([]byte, 3)
@@ -306,7 +306,7 @@ func createBackupLocked(name string, auto bool, reason string) (BackupInfo, erro
 	stored, readErr := os.ReadFile(target)
 	again, parseErr := ParseBackup(stored)
 	if readErr != nil || parseErr != nil || again == nil || !again.complete || !bytes.Equal(stored, buf.Bytes()) {
-		cleanupErr := os.Remove(target)
+		cleanupErr := appearanceSecureRemove(target)
 		if cleanupErr != nil {
 			return BackupInfo{}, fmt.Errorf("RecoveryRequired: созданная копия не прошла повторную проверку (%v, %v); повреждённый файл %s нельзя удалить: %v", readErr, parseErr, target, cleanupErr)
 		}
@@ -391,7 +391,7 @@ func DeleteBackup(file string) error {
 	if err := GuardAppearancePath(filepath.Join(backupsDir(), file)); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(backupsDir(), file)); err != nil {
+	if err := appearanceSecureRemove(filepath.Join(backupsDir(), file)); err != nil {
 		return fmt.Errorf("не удалось удалить копию: %v", err)
 	}
 	return nil

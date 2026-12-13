@@ -327,14 +327,21 @@ func Configure(in Config) error {
 	return start(c)
 }
 
+// Boot retains best-effort service initialization outside restore jobs.
 func Boot() {
+	if err := BootChecked(); err != nil {
+		app.Logf("byetube: %v", err)
+	}
+}
+
+// BootChecked reports a failed process start to the appearance transaction.
+func BootChecked() error {
 	mu.Lock()
 	defer mu.Unlock()
 	if c := load(); c.Enabled && Installed() {
-		if err := start(c); err != nil {
-			app.Logf("byetube: %v", err)
-		}
+		return start(c)
 	}
+	return nil
 }
 
 func Shutdown() {

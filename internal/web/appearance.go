@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -19,6 +20,25 @@ import (
 // Revision and active marker are a single atomic record.
 var appearanceOps app.FileOps // zero in production; failure injection in tests
 var appearanceSetTheme = app.SetThemeChecked
+
+// Test-only deterministic barrier, called after an asynchronous request has
+// been accepted but before the worker takes AppearanceMu.
+var appearanceWorkerBarrier = func(string) {}
+
+// markAppearanceJobConflict preserves the exact server state that caused a
+// worker to reject an already-accepted stale request. No mutation follows.
+func markAppearanceJobConflict(j *app.Job, err error) error {
+	var c *AppearanceConflict
+	if errors.As(err, &c) {
+		j.SetConflict(map[string]string{
+			"revision": strconv.FormatUint(c.Current.Revision, 10),
+			"theme":    c.Current.Theme,
+			"skin":     c.Current.Skin,
+			"active":   c.Current.Active,
+		})
+	}
+	return err
+}
 
 // AppearanceConflict is returned before ANY mutation when a browser's
 // expectedRevision is absent/stale. Its snapshot is the server authority.

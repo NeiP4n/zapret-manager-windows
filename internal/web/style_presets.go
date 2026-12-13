@@ -377,9 +377,10 @@ func registerStylePresets() {
 			return nil, err
 		}
 		return job("style_preset_apply", "Применение профиля стиля", func(j *app.Job) error {
+			appearanceWorkerBarrier("style_preset_apply")
 			j.Say("==> Применяем профиль стиля «%s»", name)
 			if err := applyStylePresetExpected(name, expected); err != nil {
-				return err
+				return markAppearanceJobConflict(j, err)
 			}
 			j.Say("   ✓ Профиль «%s» применён", name)
 			return nil

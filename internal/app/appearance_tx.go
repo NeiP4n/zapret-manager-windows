@@ -51,42 +51,6 @@ type fileSnapshot struct {
 	mode   fs.FileMode
 }
 
-func atomicAppearanceWrite(path string, data []byte, mode fs.FileMode) error {
-	if err := GuardAppearancePath(path); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	if err := GuardAppearancePath(path); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".appearance-*.zmtmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	err = f.Chmod(mode.Perm())
-	if err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := GuardAppearancePath(path); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
 // GuardAppearancePath validates each actual destination node, including
 // Windows junctions/reparse points, before any read, delete or rename.
 // It also refuses symlinks on Linux, instead of resolving outside Base.
@@ -211,10 +175,10 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	if err := GuardAppearancePath(P("tmp", "appearance-recovery-snapshot")); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(P("tmp"), 0700); err != nil {
+	if err := appearanceEnsureDir(P("tmp")); err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp(P("tmp"), "appearance-recovery-")
+	dir, err := appearanceMkdirTemp(P("tmp"), "appearance-recovery-")
 	if err != nil {
 		return "", err
 	}
@@ -283,7 +247,7 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 		ops.Write = atomicAppearanceWrite
 	}
 	if ops.Remove == nil {
-		ops.Remove = os.Remove
+		ops.Remove = appearanceSecureRemove
 	}
 	missing := map[string]bool{}
 	seen := map[string]bool{}
@@ -422,3 +386,12 @@ func SetThemeChecked(theme string) error {
 	cur = &next
 	return nil
 }
+
+// WriteAppearanceFile performs a destination-anchored atomic write under Base.
+// Callers serialize with AppearanceMu when modifying shared appearance state.
+func WriteAppearanceFile(path string, data []byte) error {
+	return atomicAppearanceWrite(path, data, 0600)
+}
+
+// RemoveAppearanceFile removes by a directory-anchored file handle on Windows.
+func RemoveAppearanceFile(path string) error { return appearanceSecureRemove(path) }

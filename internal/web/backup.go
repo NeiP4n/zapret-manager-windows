@@ -63,7 +63,7 @@ func BackupPreview(name, data string) (M, error) {
 		_, _ = rand.Read(rb)
 		id = hex.EncodeToString(rb)
 		p := app.P("tmp", "import-"+id+".zmb")
-		if err := app.WriteFileAtomic(p, raw); err != nil {
+		if err := app.WriteAppearanceFile(p, raw); err != nil {
 			return nil, err
 		}
 		pendMu.Lock()
@@ -101,7 +101,7 @@ func pendingBackup(id string) (*app.Backup, error) {
 func dropPending(id string) {
 	pendMu.Lock()
 	if p, ok := pend[id]; ok {
-		_ = os.Remove(p)
+		_ = app.RemoveAppearanceFile(p)
 		delete(pend, id)
 	}
 	pendMu.Unlock()

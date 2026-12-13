@@ -54,8 +54,12 @@ const ZM = {
     try {
       const r = await this.api(cmd, args);
       if (r && r.job) {
-        await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode);
+        const terminal = await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode);
         await this.pollDash();
+        if (terminal && terminal.failed) {
+          if (!terminal.conflict) this.toast(terminal.error || 'Операция завершилась с ошибкой', 'err');
+          return null;
+        }
       }
       else if (opts.ok) this.toast(opts.ok, 'ok');
       if (opts.reload !== false) this.refresh();
@@ -100,6 +104,20 @@ const ZM = {
     });
   },
 
+  // A job may be accepted with HTTP 200 yet later reject a stale revision.
+  // The terminal Conflict is authoritative, so refresh every affected control.
+  processAppearanceJobConflict(job, state) {
+    if (!state || !state.conflict) return;
+    const c = state.conflict;
+    const key = job + ':' + String(c.revision ?? '');
+    if (this.lastAppearanceConflict === key) return;
+    this.lastAppearanceConflict = key;
+    this.adoptAppearance(c);
+    this.pollDash();
+    this.refresh();
+    this.toast('Conflict: оформление изменено в другой вкладке. Данные обновлены.', 'err');
+  },
+
   // jobDialog tails a background job. The mode picks how much window the
   // user gets — a window is a cost, not a default:
   //  - 'modal' (default): the window is shown and waits for «Закрыть».
@@ -123,8 +141,9 @@ const ZM = {
           let st = null;
           try { st = await this.api('job_status', { job }); } catch (e) { /* service hiccup — keep polling */ }
           if (st && !st.running) {
-            if (st.failed || st.action) { this.jobDialog(job, title, 'modal').then(res); }
-            else res();
+            this.processAppearanceJobConflict(job, st);
+            if (st.failed || st.action) { this.jobDialog(job, title, 'modal').then(() => res(st)); }
+            else res(st);
             return;
           }
           setTimeout(poll, 700);
@@ -141,9 +160,9 @@ const ZM = {
       const defBtn = d.querySelector('[data-x=defallow]');
       const cancelBtn = d.querySelector('[data-x=cancel]');
       const closeBtn = d.querySelector('[data-x=close]');
-      let cur = job, from = 0, done = false, action = '';
+      let cur = job, from = 0, done = false, action = '', terminal = null;
       const follow = (jobName, jobTitle) => {
-        cur = jobName; from = 0; done = false; action = '';
+        cur = jobName; from = 0; done = false; action = ''; terminal = null;
         if (jobTitle) titleEl.textContent = jobTitle;
         spinEl.style.display = '';
         defBtn.style.display = 'none';
@@ -154,7 +173,7 @@ const ZM = {
       d.addEventListener('click', async e => {
         const x = e.target.dataset.x;
         if (x === 'cancel' && !done) { await this.api('jobs_cancel', { job: cur }).catch(() => {}); }
-        if (x === 'close' && done) { this.closeModal(); res(); }
+        if (x === 'close' && done) { this.closeModal(); res(terminal); }
         if (x === 'defallow' && done && action) {
           const z2 = action === 'defender:zapret2';
           defBtn.disabled = true;
@@ -181,6 +200,8 @@ const ZM = {
           from += (r.lines || []).length;
           log.scrollTop = log.scrollHeight;
           if (!r.state.running) {
+            terminal = r.state;
+            this.processAppearanceJobConflict(cur, terminal);
             done = true;
             action = r.state.action || '';
             spinEl.style.display = 'none';
@@ -194,7 +215,7 @@ const ZM = {
               // then the window goes away by itself.
               setTimeout(() => {
                 const m = document.getElementById('modal');
-                if (m && m.contains(d)) { this.closeModal(); res(); }
+                if (m && m.contains(d)) { this.closeModal(); res(terminal); }
               }, 900);
             }
             return;

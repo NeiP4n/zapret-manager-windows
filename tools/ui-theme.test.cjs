@@ -104,3 +104,31 @@ test('server poll updates system art and discards stale art requests', async () 
   assert.equal(elements.get('systemThemeArt').innerHTML, '');
   assert.equal(elements.get('skin').value, 'light');
 });
+
+test('terminal async Conflict from either appearance job forces resync and is not silent', () => {
+  const { zm, elements } = panel('dark');
+  zm.appearanceRevision = '3';
+  let polls = 0, renders = 0;
+  const toasts = [];
+  zm.pollDash = () => { polls++; return Promise.resolve(); };
+  zm.refresh = () => { renders++; };
+  zm.toast = (msg, kind) => { toasts.push([msg, kind]); };
+  const conflict = { revision: '4', theme: 'light', skin: 'light', active: '' };
+  zm.processAppearanceJobConflict('style_preset_apply', { failed: true, conflict });
+  assert.equal(zm.appearanceRevision, '4');
+  assert.equal(zm.theme, 'light');
+  assert.equal(elements.get('themeBtn').value, 'light');
+  assert.equal(polls, 1);
+  assert.equal(renders, 1);
+  assert.match(toasts[0][0], /Conflict/);
+  assert.equal(toasts[0][1], 'err');
+  zm.processAppearanceJobConflict('style_preset_apply', { failed: true, conflict });
+  assert.equal(renders, 1, 'same terminal conflict should not refresh twice');
+  zm.processAppearanceJobConflict('backup_restore', {
+    failed: true, conflict: { revision: '5', theme: 'auto', skin: 'auto', active: '' }
+  });
+  assert.equal(zm.theme, 'auto');
+  assert.equal(zm.appearanceRevision, '5');
+  assert.equal(polls, 2);
+  assert.equal(renders, 2);
+});

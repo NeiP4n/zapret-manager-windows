@@ -13,18 +13,19 @@ import (
 // Job is a long-running background operation with a log the UI tails
 // (router: job_start + /tmp/zapret-manager-luci/<job>.log).
 type Job struct {
-	Name    string
-	Label   string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	lines   []string
-	running bool
-	failed  bool
-	errText string
-	action  string
-	started time.Time
-	ended   time.Time
+	Name     string
+	Label    string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	lines    []string
+	running  bool
+	failed   bool
+	errText  string
+	action   string
+	conflict map[string]string // terminal appearance conflict, read-only snapshot
+	started  time.Time
+	ended    time.Time
 	// finished makes finish() a once operation (wrapper, recover and the
 	// watchdog race to it). timedOut marks a watchdog force-finish;
 	// goroutineDone is set by the wrapper when fn actually returns — a
@@ -64,6 +65,17 @@ func (j *Job) Stopped() bool { return j.ctx.Err() != nil }
 // itself; empty means no offer. The action is part of JobStatus, so it is
 // bound to THIS job's outcome — not to any persistent state that could go
 // stale and offer the action for an unrelated failure.
+// SetConflict preserves the authoritative appearance snapshot of a
+// stale asynchronous operation for terminal job_status and log_tail.
+func (j *Job) SetConflict(snapshot map[string]string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.conflict = make(map[string]string, len(snapshot))
+	for k, v := range snapshot {
+		j.conflict[k] = v
+	}
+}
+
 func (j *Job) SetAction(a string) {
 	j.mu.Lock()
 	j.action = a
@@ -80,18 +92,19 @@ func (j *Job) Write(p []byte) (int, error) {
 }
 
 type JobStatus struct {
-	Name        string `json:"job"`
-	Label       string `json:"label"`
-	Running     bool   `json:"running"`
-	Failed      bool   `json:"failed"`
-	Error       string `json:"error,omitempty"`
-	Action      string `json:"action,omitempty"`
-	Exists      bool   `json:"exists"`
-	Started     int64  `json:"started"`
-	Ended       int64  `json:"ended"`
-	LogLines    int    `json:"lines"`
-	Elapsed     int64  `json:"elapsed"` // seconds: running → since start, finished → duration
-	Interrupted bool   `json:"interrupted,omitempty"`
+	Name        string            `json:"job"`
+	Label       string            `json:"label"`
+	Running     bool              `json:"running"`
+	Failed      bool              `json:"failed"`
+	Error       string            `json:"error,omitempty"`
+	Action      string            `json:"action,omitempty"`
+	Conflict    map[string]string `json:"conflict,omitempty"`
+	Exists      bool              `json:"exists"`
+	Started     int64             `json:"started"`
+	Ended       int64             `json:"ended"`
+	LogLines    int               `json:"lines"`
+	Elapsed     int64             `json:"elapsed"` // seconds: running → since start, finished → duration
+	Interrupted bool              `json:"interrupted,omitempty"`
 }
 
 var (
@@ -310,6 +323,12 @@ func JobState(name string) JobStatus {
 	defer j.mu.Unlock()
 	st := JobStatus{Name: name, Label: j.Label, Running: j.running, Failed: j.failed, Error: j.errText,
 		Action: j.action, Exists: true, Started: j.started.Unix(), LogLines: len(j.lines)}
+	if len(j.conflict) > 0 {
+		st.Conflict = make(map[string]string, len(j.conflict))
+		for k, v := range j.conflict {
+			st.Conflict[k] = v
+		}
+	}
 	if j.running {
 		st.Elapsed = int64(time.Since(j.started) / time.Second)
 	} else if !j.ended.IsZero() {
