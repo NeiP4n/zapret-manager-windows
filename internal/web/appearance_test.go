@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -432,7 +433,7 @@ func TestAppearanceBackupRestoreRollbackAndRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := "state/style_presets/new-c/"
-	bk, err := app.ParseBackup(zipFixture(t, [][2][]byte{
+	bk, err := app.ParseBackup(zipFixtureComplete(t, [][2][]byte{
 		ze("state/settings.json", []byte(`{"theme":"auto","port":18888}`)),
 		ze("state/style_presets.json", []byte(`{"active":"New C","revision":99}`)),
 		ze(prefix+"manifest.json", []byte(`{"name":"New C","theme":"auto","created":2}`)),
@@ -545,4 +546,42 @@ func TestAppearanceThemeRealFilesystemFailure(t *testing.T) {
 	} else if err != nil || !bytes.Equal(got, markerBefore) {
 		t.Fatal("marker/revision not restored")
 	}
+}
+
+// zipFixtureComplete constructs a v2 archive that explicitly authorizes
+// removal of omitted files. Legacy v1 fixtures must remain overlay-only.
+func zipFixtureComplete(t *testing.T, entries [][2][]byte) []byte {
+	t.Helper()
+	members := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		digest := sha256.Sum256(entry[1])
+		members = append(members, map[string]any{"path": string(entry[0]), "size": len(entry[1]), "sha256": fmt.Sprintf("%x", digest)})
+	}
+	manifest := map[string]any{"format": "zm-backup", "ver": 2, "files": len(entries), "entries": members}
+	mb, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write(mb); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		w, err = zw.Create(string(entry[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = w.Write(entry[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zapretmanager/zmwin/internal/app"
 )
 
 func TestParseAtomNotes(t *testing.T) {
@@ -74,6 +76,10 @@ func waitJob(t *testing.T, srv *httptest.Server, tok, name string) map[string]an
 
 func TestBackupFlowViaAPI(t *testing.T) {
 	srv, tok := setupPanel(t)
+	// The API flow uses an isolated fixture; Y01 tests cover real reapply failures.
+	oldReapply := requiredBackupReapply
+	requiredBackupReapply = func(_ *app.Job) error { return nil }
+	t.Cleanup(func() { requiredBackupReapply = oldReapply })
 
 	// Создать копию.
 	_, out := post(t, srv, tok, "backup_create", `{"name":"API-тест"}`, true)
@@ -92,6 +98,10 @@ func TestBackupFlowViaAPI(t *testing.T) {
 	if _, ok := out["diff"].([]any); !ok {
 		t.Fatalf("backup_preview без diff: %v", out)
 	}
+	expectedRevision, ok := out["expected_revision"].(string)
+	if !ok || expectedRevision == "" {
+		t.Fatalf("backup_preview не вернул ревизию: %v", out)
+	}
 	// Событие о создании копии попало в журнал.
 	_, out = post(t, srv, tok, "events", `{"n":20}`, true)
 	evs, _ := out["items"].([]any)
@@ -105,7 +115,7 @@ func TestBackupFlowViaAPI(t *testing.T) {
 		t.Fatalf("в событиях нет создания копии: %v", evs)
 	}
 	// Восстановление — job, доходит до конца.
-	_, out = post(t, srv, tok, "backup_restore", `{"name":"`+file+`"}`, true)
+	_, out = post(t, srv, tok, "backup_restore", `{"name":"`+file+`","expectedRevision":"`+expectedRevision+`"}`, true)
 	if out["job"] != "backup_restore" {
 		t.Fatalf("backup_restore не запустил job: %v", out)
 	}
