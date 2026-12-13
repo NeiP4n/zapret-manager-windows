@@ -127,18 +127,15 @@ func Versions(refresh bool) M {
 // the boot sequence of core, reused after «Всё напрямую» is switched off
 // and after a backup restore (web cannot call core: core imports web).
 func reapplyAll(j *app.Job) {
-	if err := zapret.Restart(); err != nil {
-		j.Say("!! Zapret: %v", err)
-	}
-	if err := zapret.Restart2(); err != nil {
-		j.Say("!! Zapret2: %v", err)
-	}
+	// Rebuild routing policy before restoring either Zapret process.
 	if err := doh.Apply(); err != nil {
 		j.Say("!! DoH: %v", err)
 	}
 	tg.Boot()
 	byetube.Boot()
-	routing.Boot()
+	if err := routing.Restart(); err != nil {
+		j.Say("!! Маршрутизация/Zapret: %v", err)
+	}
 }
 
 // DirectSet toggles the global «Всё напрямую» mode (router 5.071): every

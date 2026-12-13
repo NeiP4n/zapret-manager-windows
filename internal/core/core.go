@@ -72,12 +72,7 @@ func boot() {
 		app.Logf("«Всё напрямую»: компоненты не запускаются")
 		return
 	}
-	if err := zapret.Restart(); err != nil {
-		app.Logf("zapret: %v", err)
-	}
-	if err := zapret.Restart2(); err != nil {
-		app.Logf("zapret2: %v", err)
-	}
+	// routing.Boot refreshes policy before starting enabled winws engines.
 	if err := doh.Apply(); err != nil {
 		app.Logf("doh: %v", err)
 	}

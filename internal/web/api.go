@@ -525,7 +525,10 @@ func register() {
 		on, err := sysinfo.ToggleIPv6()
 		return M{"ipv6_enabled": on}, err
 	})
-	reg("expert_toggle", func(ctx context.Context, a Args) (any, error) { return M{"expert_mode": sysinfo.ToggleExpert()}, nil })
+	reg("expert_toggle", func(ctx context.Context, a Args) (any, error) {
+		on, err := zapret.ToggleExpert()
+		return M{"expert_mode": on}, err
+	})
 	reg("mirror_set", func(ctx context.Context, a Args) (any, error) { return nil, sysinfo.SetMirror(a.S("id")) })
 	reg("time_sync", func(ctx context.Context, a Args) (any, error) {
 		out, err := sysinfo.SyncTime()

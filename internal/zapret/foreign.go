@@ -1,6 +1,8 @@
 package zapret
 
 import (
+	"fmt"
+	"os"
 	"strings"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -23,18 +25,25 @@ import (
 // foreign endpoints.)
 func ForeignExcludePath() string { return app.P("state", "foreign-vpn-ipset-exclude.txt") }
 
-// foreignIpsetArg materializes the exclude file (possibly empty) and
-// returns the argument. Materialization happens HERE, inside the
-// builders, so the file exists before every validation path — checkBody
-// at strategy application time calls buildArgs, and missingArgFiles
-// would otherwise flag the manager's own argument as a missing file
-// (НБ1). The content belongs to routing; the builders only guarantee
-// existence and never rewrite it.
-func foreignIpsetArg() string {
-	if !app.Exists(ForeignExcludePath()) {
-		_ = app.WriteText(ForeignExcludePath(), "")
+// A failed read/write must not silently become an empty exclusion.
+func foreignIpsetArg() (string, error) {
+	path := ForeignExcludePath()
+	if _, err := os.ReadFile(path); err != nil {
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("не удалось прочитать исключения Zapret: %w", err)
+		}
+		mode, err := persistedTrafficMode()
+		if err != nil {
+			return "", err
+		}
+		if mode != "" {
+			return "", errScopeInvalid
+		}
+		if err := app.WriteText(path, ""); err != nil {
+			return "", fmt.Errorf("не удалось создать исключения Zapret: %w", err)
+		}
 	}
-	return "--ipset-exclude=" + ForeignExcludePath()
+	return "--ipset-exclude=" + path, nil
 }
 
 // insertExcludeEverywhere returns fields with arg inserted exactly
@@ -42,7 +51,7 @@ func foreignIpsetArg() string {
 // --ipset= field when it has one, otherwise right after the section's
 // first field. Sections are delimited by --new tokens (which may sit
 // inside a line in Zapret2 bodies, Р-11); a section that already
-// carries an --ipset-exclude= is left alone.
+// already carries the exact manager argument is left alone.
 //
 // Until 1.3.17 the insertion (insertIpsetExclude) served only
 // sections WITH --ipset= — and the winws1 contour's Flowseal sections
@@ -57,7 +66,7 @@ func insertExcludeEverywhere(fields []string, arg string) []string {
 		}
 		hasExclude, ipsetAt := false, -1
 		for i, f := range sec {
-			if strings.HasPrefix(f, "--ipset-exclude=") {
+			if f == arg {
 				hasExclude = true
 			}
 			if ipsetAt < 0 && strings.HasPrefix(f, "--ipset=") {
@@ -89,28 +98,22 @@ func insertExcludeEverywhere(fields []string, arg string) []string {
 	return out
 }
 
-// vpnHostlistExcludeArg returns the --hostlist-exclude argument for
-// the «Через VPN» bucket's domains when routing maintains a
-// non-empty file (1.3.18). Unlike foreignIpsetArg it does NOT
-// materialize the file: absence is meaningful — no live VPN group
-// or no domains in the bucket, nothing to exclude.
-func vpnHostlistExcludeArg() (string, bool) {
-	if !hasEntry(app.ReadText(VPNHostlistExcludePath())) {
-		return "", false
+// The protected domain file is optional only when absent, not
+// unreadable. Keep author exclusions and append the manager's own.
+func vpnHostlistExcludeArg() (string, bool, error) {
+	b, err := os.ReadFile(VPNHostlistExcludePath())
+	if os.IsNotExist(err) {
+		return "", false, nil
 	}
-	return "--hostlist-exclude=" + VPNHostlistExcludePath(), true
+	if err != nil {
+		return "", false, fmt.Errorf("не удалось прочитать исключения доменов Zapret: %w", err)
+	}
+	if !hasEntry(string(b)) {
+		return "", false, nil
+	}
+	return "--hostlist-exclude=" + VPNHostlistExcludePath(), true, nil
 }
 
-// insertHostlistExcludeEverywhere returns fields with arg inserted
-// into every section: right after the section's first --hostlist=
-// field when it has one, otherwise right after the section's first
-// field. A section already carrying this arg is left alone, and so
-// is a section with its own --hostlist-exclude (a strategy's own
-// list, or the user's exclude list from a <HOSTLIST> placeholder):
-// nfqws list options are not guaranteed to merge when repeated,
-// and the strategy author's exclusions win over the manager's
-// addition — a recorded limitation: the VPN bucket's domains are
-// not appended to such sections.
 func insertHostlistExcludeEverywhere(fields []string, arg string) []string {
 	var out []string
 	var sec []string
@@ -120,7 +123,7 @@ func insertHostlistExcludeEverywhere(fields []string, arg string) []string {
 		}
 		hasArg, hlAt := false, -1
 		for i, f := range sec {
-			if f == arg || strings.HasPrefix(f, "--hostlist-exclude") {
+			if f == arg {
 				hasArg = true
 			}
 			if hlAt < 0 && strings.HasPrefix(f, "--hostlist=") {

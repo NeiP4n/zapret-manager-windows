@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"errors"
 	"sort"
 	"strings"
 
@@ -92,38 +93,19 @@ func ownNodeEndpoints(c Config) []string {
 // come here, so a foreign-only refresh can no longer erase the
 // tunnel entries.
 func WriteTunnelExclude(c Config, snap ForeignSnapshot) bool {
-	_, vpnNets, vpnLive := vpnBucketSets(c)
-	var bucketIPs []string
-	if vpnLive {
-		for _, n := range vpnNets {
-			bucketIPs = append(bucketIPs, n.String())
-		}
-	}
-	content := tunnelExcludeContent(snap.Endpoints, resolvedOwnEndpoints(c), bucketIPs)
-	if app.ReadText(zapret.ForeignExcludePath()) == content {
-		return false
-	}
-	if err := app.WriteText(zapret.ForeignExcludePath(), content); err != nil {
-		// Logged, never silent (1.3.18): a stale exclusion file
-		// leaves the tunnel unprotected while the panel promises
-		// otherwise. Reported as "no change" so callers do not
-		// restart engines onto a file that is not there.
-		app.Logf("routing: не удалось записать файл исключений winws %s: %v", zapret.ForeignExcludePath(), err)
-		return false
-	}
-	return true
+	changed, err := writeTunnelExcludeChecked(c, snap)
+	reportPolicyWriteError(err)
+	return changed
 }
 
-// applyTunnelExclude refreshes the exclusion file on the apply path
-// and restarts the flagged-on Zapret engines when the content
-// changed; reports whether it restarted them, so Restart can avoid
-// a second restart for a scope-only change (1.3.18).
-func applyTunnelExclude(c Config, snap ForeignSnapshot) bool {
-	if !WriteTunnelExclude(c, snap) {
-		return false
+func writeTunnelExcludeChecked(c Config, snap ForeignSnapshot) (bool, error) {
+	_, _, live := vpnBucketSets(c)
+	_, nets := protectedDestSets(c.activeBuckets(), live)
+	var bucketIPs []string
+	for _, n := range nets {
+		bucketIPs = append(bucketIPs, n.String())
 	}
-	restartZapretEngines()
-	return true
+	return writeScopeFile(zapret.ForeignExcludePath(), tunnelExcludeContent(snap.Endpoints, resolvedOwnEndpoints(c), bucketIPs))
 }
 
 // restartZapretEngines re-applies every flagged-on Zapret engine.
@@ -132,12 +114,14 @@ func applyTunnelExclude(c Config, snap ForeignSnapshot) bool {
 // restart — a new node set (a subscription update) would otherwise
 // stay unprotected until the next manual toggle. zapret's restarts
 // never call back into routing, so this cannot recurse.
-func restartZapretEngines() {
+func restartZapretEngines() error {
 	s := app.S()
+	var err1, err2 error
 	if s.ZapretEnabled {
-		_ = zapret.Restart()
+		err1 = zapret.Restart()
 	}
 	if s.Zapret2Enabled {
-		_ = zapret.Restart2()
+		err2 = zapret.Restart2()
 	}
+	return errors.Join(err1, err2)
 }

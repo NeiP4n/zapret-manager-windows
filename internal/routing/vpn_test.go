@@ -106,8 +106,8 @@ func TestGenerateVPN(t *testing.T) {
 	if iv < 0 || id < 0 || iz < 0 || ip < 0 || is < 0 {
 		t.Fatalf("bucket rules missing: %v", rules)
 	}
-	if !(iv < iz && iz < id && id < is) {
-		t.Fatalf("bucket order must be VPN > Zapret > Direct > sections: %v", rules)
+	if !(iv < id && id < iz && iz < is) {
+		t.Fatalf("bucket order must be VPN > Direct > Zapret > sections: %v", rules)
 	}
 	if m["find-process-mode"] != "always" {
 		t.Fatalf("find-process-mode = %v", m["find-process-mode"])

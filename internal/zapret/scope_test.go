@@ -26,9 +26,13 @@ func TestScopeSections(t *testing.T) {
 	}
 	got := scopeSections(in, "HL", "IP")
 	want := []string{
-		"--filter-tcp=443", "--hostlist=HL", "--ipset=IP", "--dpi-desync=fake",
+		"--filter-tcp=443", "--hostlist=HL", "--dpi-desync=fake",
 		"--new",
-		"--filter-udp=443", "--hostlist=HL", "--ipset=IP", "--dpi-desync=fake",
+		"--filter-tcp=443", "--ipset=IP", "--dpi-desync=fake",
+		"--new",
+		"--filter-udp=443", "--hostlist=HL", "--dpi-desync=fake",
+		"--new",
+		"--filter-udp=443", "--ipset=IP", "--dpi-desync=fake",
 		"--new",
 		"--filter-tcp=443", "--ipset=IP", "--dpi-desync=fake",
 	}

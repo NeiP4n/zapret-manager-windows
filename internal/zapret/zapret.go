@@ -193,6 +193,9 @@ func validateArgs(args []string) error {
 func BuildArgs() ([]string, error) { return buildArgs(LoadBody()) }
 
 func buildArgs(body []string) ([]string, error) {
+	if err := checkScope(); err != nil {
+		return nil, err
+	}
 	s := app.S()
 	var args []string
 	if s.PortsTCP != "" {
@@ -208,7 +211,10 @@ func buildArgs(body []string) ([]string, error) {
 		args = append(args, "--wf-l3=ipv4")
 	}
 	n := 0
-	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
+	ipsetArg, err := foreignIpsetArg()
+	if err != nil {
+		return nil, err
+	}
 	var bodyArgs []string
 	for _, l := range body {
 		t := strings.TrimSpace(l)
@@ -230,15 +236,13 @@ func buildArgs(body []string) ([]string, error) {
 	// inserted over the whole body stream, where section boundaries
 	// (the --new tokens) are visible — per line they are not.
 	bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
-	// Unscoped builds also keep the «Через VPN» bucket's domains out
-	// of the strategy (1.3.18): the bucket outranks Zapret, and in
-	// the «Только Zapret» mode the full strategy would otherwise
-	// desync traffic mihomo sends into the tunnel. Scoped builds
-	// already subtracted the bucket from the scope itself.
-	if scoped, _, _ := scopeState(); !scoped {
-		if arg, ok := vpnHostlistExcludeArg(); ok {
-			bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
-		}
+	// Partial overlaps need negative selectors in both modes.
+	arg, ok, err := vpnHostlistExcludeArg()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
 	}
 	args = append(args, bodyArgs...)
 	if n == 0 {
@@ -265,6 +269,16 @@ func absPathArg(a string) string {
 
 // Restart applies the configuration: (re)start winws if enabled, otherwise stop it.
 func Restart() error {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	return restartLocked()
+}
+
+func restartLocked() error {
+	if err := CheckSavedCompatibility(); err != nil {
+		stopBoth()
+		return err
+	}
 	if app.S().DirectAll { // «Всё напрямую» (П11): settings stay, the process doesn't
 		osx.ProcStop(ProcName)
 		return nil
@@ -284,8 +298,8 @@ func Restart() error {
 		return err
 	}
 	if err := validateArgs(args); err != nil {
-		// Missing strategy files: the process is NOT touched — a running
-		// winws keeps its old (working) strategy, a stopped one stays stopped.
+		// Never keep the previous strategy after a failed apply.
+		osx.ProcStop(ProcName)
 		app.Logf("winws не запущен: %v", err)
 		return err
 	}
@@ -300,19 +314,29 @@ func Restart() error {
 }
 
 func SetEnabled(on bool) error {
-	if on && app.S().DirectAll {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if !on {
+		app.Update(func(s *app.Settings) { s.ZapretEnabled = false })
+		osx.ProcStop(ProcName)
+		return nil
+	}
+	s := app.S()
+	if s.DirectAll {
 		return app.ErrDirectAll
 	}
-	if on {
-		if err := checkScope(); err != nil {
-			return err
-		}
+	s.ZapretEnabled = true
+	if err := savedCompatibility(s); err != nil {
+		return err
+	}
+	if err := checkScope(); err != nil {
+		return err
 	}
 	if !Installed() {
 		return ErrNotInstalled
 	}
-	app.Update(func(s *app.Settings) { s.ZapretEnabled = on })
-	return Restart()
+	app.Update(func(s *app.Settings) { s.ZapretEnabled = true })
+	return restartLocked()
 }
 
 // ---------------- status ----------------

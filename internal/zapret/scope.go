@@ -1,11 +1,16 @@
 package zapret
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/osx"
 )
 
 // Traffic-mode scope (1.3.17, the user's second report): in the
@@ -31,14 +36,57 @@ func ScopeHostlistPath() string { return app.P("state", "zapret-scope-hostlist.t
 // ScopeIpsetPath is the scope file with the bucket's IPs/CIDRs.
 func ScopeIpsetPath() string { return app.P("state", "zapret-scope-ipset.txt") }
 
-// VPNHostlistExcludePath is the state file routing fills with the
-// «Через VPN» bucket's domains (1.3.18). Unscoped builds insert it
-// as a --hostlist-exclude into every section: the bucket outranks
-// Zapret, so in the «Только Zapret» mode the full strategy must not
-// desync destinations mihomo sends into the tunnel. Scoped builds
-// never read it — the scope subtraction already removed the bucket
-// from the scope lists themselves.
+// VPNHostlistExcludePath is the historical path for BOTH protected
+// buckets. Scoped builds also need it for partial domain overlaps.
 func VPNHostlistExcludePath() string { return app.P("state", "zapret-vpn-hostlist-exclude.txt") }
+
+type policyFailure struct { err error }
+
+var routingPolicyFailure atomic.Pointer[policyFailure]
+var routingPolicyStartMu sync.Mutex
+
+// SetRoutingPolicyError stops both supervised processes before a
+// policy update or on failure. Only a complete apply releases the gate.
+func SetRoutingPolicyError(err error) {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if err == nil {
+		routingPolicyFailure.Store(nil)
+		return
+	}
+	routingPolicyFailure.Store(&policyFailure{err: err})
+	stopBoth()
+}
+
+func stopBoth() {
+	osx.ProcStop(ProcName)
+	osx.ProcStop(Proc2Name)
+}
+
+var errSavedConflict = errors.New("Zapret и Zapret2 одновременно включены в настройках — отключите один из движков или включите Expert mode")
+
+func savedCompatibility(s app.Settings) error {
+	if s.ZapretEnabled && s.Zapret2Enabled && !s.Expert {
+		return errSavedConflict
+	}
+	return nil
+}
+
+func CheckSavedCompatibility() error { return savedCompatibility(app.S()) }
+
+// Keep the compatibility check and expert state transition under the
+// same lock as enable/disable and engine start.
+func ToggleExpert() (bool, error) {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	s := app.S()
+	if s.Expert && s.ZapretEnabled && s.Zapret2Enabled {
+		return s.Expert, errSavedConflict
+	}
+	return app.Update(func(st *app.Settings) { st.Expert = !st.Expert }).Expert, nil
+}
+
+var errScopeInvalid = errors.New("политика маршрутизации Zapret отсутствует или повреждена — примените настройки маршрутизации заново")
 
 // errScopeEmpty refuses an engine start in a scoped mode with an
 // empty «Через Zapret» bucket.
@@ -48,15 +96,45 @@ var errScopeEmpty = errors.New("сейчас выбран режим трафи�
 // has no list-based section to shrink to the bucket.
 var errScopeNoSections = errors.New("в выбранной стратегии нет секций со списком сайтов — в этом режиме трафика Zapret может работать только по списку «Через Zapret», а эта стратегия так не умеет")
 
-// scopeState reports whether routing maintains a scope and whether
-// its hostlist / ipset parts carry at least one entry.
-func scopeState() (scoped, hostlist, ipset bool) {
+// Read the persisted mode independently of the generated files.
+// Losing both files in a configured scoped mode never authorizes a
+// full-strategy fallback.
+func persistedTrafficMode() (string, error) {
+	b, err := os.ReadFile(app.P("state", "routing.json"))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errScopeInvalid, err)
+	}
+	var c struct {
+		TrafficMode string `json:"traffic_mode"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return "", fmt.Errorf("%w: %v", errScopeInvalid, err)
+	}
+	switch c.TrafficMode {
+	case "", "vpn", "direct", "zapret":
+		return c.TrafficMode, nil
+	default:
+		return "", errScopeInvalid
+	}
+}
+
+func scopeState() (scoped, hostlist, ipset bool, err error) {
+	mode, err := persistedTrafficMode()
+	if err != nil {
+		return false, false, false, err
+	}
 	hb, herr := os.ReadFile(ScopeHostlistPath())
 	ib, ierr := os.ReadFile(ScopeIpsetPath())
-	if herr != nil && ierr != nil {
-		return false, false, false
+	if os.IsNotExist(herr) && os.IsNotExist(ierr) && mode != "vpn" && mode != "direct" {
+		return false, false, false, nil
 	}
-	return true, herr == nil && hasEntry(string(hb)), ierr == nil && hasEntry(string(ib))
+	if herr != nil || ierr != nil {
+		return true, false, false, errScopeInvalid
+	}
+	return true, hasEntry(string(hb)), hasEntry(string(ib)), nil
 }
 
 func hasEntry(content string) bool {
@@ -72,7 +150,13 @@ func hasEntry(content string) bool {
 // bucket the start is refused BEFORE the enabled flag flips, so the
 // panel toggle stays honest.
 func checkScope() error {
-	scoped, hl, ip := scopeState()
+	if failed := routingPolicyFailure.Load(); failed != nil {
+		return failed.err
+	}
+	scoped, hl, ip, err := scopeState()
+	if err != nil {
+		return err
+	}
 	if scoped && !hl && !ip {
 		return errScopeEmpty
 	}
@@ -82,7 +166,13 @@ func checkScope() error {
 // applyScope rewrites the body token stream for a scoped traffic
 // mode; unscoped, the stream passes through untouched.
 func applyScope(bodyArgs *[]string) error {
-	scoped, hl, ip := scopeState()
+	if err := checkScope(); err != nil {
+		return err
+	}
+	scoped, hl, ip, err := scopeState()
+	if err != nil {
+		return err
+	}
 	if !scoped {
 		return nil
 	}
@@ -104,66 +194,49 @@ func applyScope(bodyArgs *[]string) error {
 	return nil
 }
 
-// scopeSections filters a whole strategy token stream down to the
-// sections the bucket can lawfully drive: a section survives only
-// when the scope replaces its --hostlist (bucket domains) and/or its
-// --ipset (bucket addresses); a section carrying the scope ipset but
-// selected by hostlist gains the ipset next to the replaced hostlist,
-// so domain and address entries of the bucket both apply. Catch-all
-// sections (no list of their own) are dropped — they are exactly the
-// «весь трафик» the mode forbids.
+// Strip all positive selectors, not just their first occurrence.
+// Separate host and IP profiles preserve the union of destinations,
+// instead of requiring a hostlist AND an ipset match.
 func scopeSections(fields []string, hostlistPath, ipsetPath string) []string {
-	var out []string
-	var sec []string
+	var out, sec []string
+	emit := func(profile []string, at int, selector string) {
+		if len(out) > 0 {
+			out = append(out, "--new")
+		}
+		out = append(out, profile[:at]...)
+		out = append(out, selector)
+		out = append(out, profile[at:]...)
+	}
 	flush := func() {
 		if len(sec) == 0 {
 			return
 		}
-		hlAt, ipAt := -1, -1
-		for i, f := range sec {
-			if hlAt < 0 && strings.HasPrefix(f, "--hostlist=") {
-				hlAt = i
-			}
-			if ipAt < 0 && strings.HasPrefix(f, "--ipset=") {
-				ipAt = i
-			}
-		}
-		keep := false
-		var nsec []string
-		for i, f := range sec {
+		hasHL, hasIP := false, false
+		at := -1
+		var profile []string
+		for _, f := range sec {
 			switch {
-			case i == hlAt && hostlistPath != "":
-				nsec = append(nsec, "--hostlist="+hostlistPath)
-				keep = true
-			case i == hlAt:
-				// no domains in the bucket: the section's own list must
-				// not leak into a scoped run — the token is stripped
-			case i == ipAt && ipsetPath != "":
-				nsec = append(nsec, "--ipset="+ipsetPath)
-				keep = true
-			case i == ipAt:
-				// same for addresses
+			case strings.HasPrefix(f, "--hostlist="),
+				strings.HasPrefix(f, "--hostlist-domains="),
+				strings.HasPrefix(f, "--hostlist-auto="):
+				hasHL = true
+				if at < 0 { at = len(profile) }
+			case strings.HasPrefix(f, "--hostlist-auto-"):
+				// No auto-learning in a fixed scope.
+			case strings.HasPrefix(f, "--ipset="),
+				strings.HasPrefix(f, "--ipset-ip="):
+				hasIP = true
+				if at < 0 { at = len(profile) }
 			default:
-				nsec = append(nsec, f)
+				profile = append(profile, f)
 			}
 		}
-		if ipsetPath != "" && ipAt < 0 && keep {
-			// hostlist-kept section: the bucket's addresses join it
-			// right after the replaced hostlist
-			for j, f := range nsec {
-				if strings.HasPrefix(f, "--hostlist=") {
-					nsec = append(nsec[:j+1], append([]string{"--ipset=" + ipsetPath}, nsec[j+1:]...)...)
-					break
-				}
-			}
+		if hasHL && hostlistPath != "" {
+			emit(profile, at, "--hostlist="+hostlistPath)
 		}
-		if !keep {
-			return
+		if (hasHL || hasIP) && ipsetPath != "" {
+			emit(profile, at, "--ipset="+ipsetPath)
 		}
-		if len(out) > 0 {
-			out = append(out, "--new")
-		}
-		out = append(out, nsec...)
 	}
 	for _, f := range fields {
 		if f == "--new" {

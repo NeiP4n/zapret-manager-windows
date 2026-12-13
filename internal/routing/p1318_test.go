@@ -28,7 +28,7 @@ func TestScopeSubtractsVPNBucket(t *testing.T) {
 	c := Config{}
 	c.VPN.Buckets.VPN = "youtube.com\nsub.example.com\n203.0.113.0/24"
 	c.VPN.Buckets.Zapret = "youtube.com\nwww.youtube.com\nexample.com\n203.0.113.55\n203.0.114.1\n"
-	domains, ips := zapretScopeContent(c)
+	domains, ips := scopeDestinations(c.activeBuckets(), true)
 	if len(domains) != 1 || domains[0] != "example.com" {
 		t.Fatalf("domains: %v", domains)
 	}
@@ -44,7 +44,7 @@ func TestScopeSubtractRespectsOffList(t *testing.T) {
 	c.VPN.Buckets.VPN = "youtube.com"
 	c.VPN.BucketsOff.VPN = "youtube.com"
 	c.VPN.Buckets.Zapret = "youtube.com"
-	domains, _ := zapretScopeContent(c)
+	domains, _ := scopeDestinations(c.activeBuckets(), true)
 	if len(domains) != 1 || domains[0] != "youtube.com" {
 		t.Fatalf("domains: %v", domains)
 	}

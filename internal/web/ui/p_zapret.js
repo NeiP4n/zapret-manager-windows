@@ -44,7 +44,7 @@ ZM.page('zapret', {
         <div>${row('Процесс', procInfo(z.proc) || '—')}${z.nochange ? row('Защита', badge('warn', '#nochange — панель не меняет стратегию')) : ''}${z.ts_warning ? row('', '<span class="hint">В стратегии есть fooling=ts — если сайты не открываются, попробуйте другую</span>') : ''}</div>
       </div>
       <div class="zm-actions">
-        ${z.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}
+        ${z.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri') + (z.enabled ? btn('stop', 'Отключить автозапуск') : '')}
         ${btn('restart', 'Перезапустить')}${btn('install', 'Обновить')}${btn('full', 'Переустановить и настроить')}
         ${btn('log', 'Журнал winws')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}
       </div>`, stBadge(true, z.running, { off: z.enabled ? 'не запущен' : 'выключен' }));
@@ -408,7 +408,7 @@ ZM.page('zapret2', {
       ${!p.miss_tcp && !p.miss_udp && !p.extra_tcp && !p.extra_udp && p.opt ? `<p class="hint">✓ Порты совпадают со стратегией.</p>` : ''}`}
       <div class="zm-actions">${btn('z2ports', 'Сохранить и применить', 'pri')}</div>`);
     return `${s.defender_blocked ? defBlock('defallow') : ''}${card('Zapret2 ' + esc(s.version), `${row('Процесс', procInfo(s.proc) || '—')}
-      <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
+      <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri') + (s.enabled ? btn('stop', 'Отключить автозапуск') : '')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
     <div class="zm-cards c2">
       ${listCard}
       ${blobCard}

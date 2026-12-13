@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 	"github.com/zapretmanager/zmwin/internal/osx"
 )
 
@@ -55,14 +56,18 @@ func Status() StatusInfo {
 
 // apply saves config, refreshes missing lists and restarts the engine.
 func apply(ctx context.Context, c Config, say func(string, ...any)) error {
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	zapret.SetRoutingPolicyError(errRoutingPending)
 	mu.Lock()
 	err := save(c)
 	mu.Unlock()
 	if err != nil {
+		zapret.SetRoutingPolicyError(err)
 		return err
 	}
 	if !Installed() {
-		return nil
+		return restartLocked()
 	}
 	if say == nil {
 		say = func(string, ...any) {}
@@ -70,7 +75,7 @@ func apply(ctx context.Context, c Config, say func(string, ...any)) error {
 	if err := UpdateLists(ctx, say, false); err != nil {
 		say("!! %v", err)
 	}
-	return Restart()
+	return restartLocked()
 }
 
 // ---------------- Forkozz sections ----------------
@@ -464,14 +469,6 @@ func ExplainRouteProg(target, program string) Explain {
 	ip := net.ParseIP(t)
 	prog := bucketBase(program)
 	r := Explain{Target: t, Program: prog}
-	if c.mode() == "off" {
-		if c.TrafficMode == TrafficModeZapret {
-			r.Route, r.Reason = "Zapret", "выбран режим трафика «Только Zapret» — трафик идёт напрямую, а заблокированное открывает Zapret"
-			return r
-		}
-		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
-		return r
-	}
 	if c.mode() == "mixomo" {
 		r.Route, r.Reason = "по правилам Mixomo", "используется своя конфигурация mihomo — смотрите её правила"
 		return r
@@ -498,28 +495,27 @@ func ExplainRouteProg(target, program string) Explain {
 			}
 		}
 	}
-	vpnGroupLive := false
-	if c.VPN.Enabled {
-		// same priority as Generate: VPN bucket, then Zapret, then Direct;
-		// the VPN bucket exists only when its group does (len(grps) > 0)
-		_, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
-		vpnGroupLive = len(grps) > 0
-		if matchBucket(bk.VPN, t, ip, prog) {
-			if len(grps) > 0 {
-				r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
-			} else {
-				r.Route, r.Reason = "напрямую", "строка есть в списке «Через VPN», но серверов нет — правило сейчас не действует"
-			}
+	_, _, vpnGroupLive := vpnBucketSets(c)
+	vpnUnavailable := c.VPN.Enabled && !vpnGroupLive && matchBucket(bk.VPN, t, ip, prog)
+	if vpnGroupLive && matchBucket(bk.VPN, t, ip, prog) {
+		r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+		return r
+	}
+	if matchBucket(bk.Direct, t, ip, prog) {
+		r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN — без Zapret"
+		return r
+	}
+	if matchBucket(bk.Zapret, t, ip, prog) {
+		if prog != "" && bucketHasProg(bk.Zapret, prog) && !matchBucket(bk.Zapret, t, ip, "") {
+			r.Route, r.Reason = "напрямую", "список «Через Zapret»: PROCESS-NAME направляет программу напрямую, но winws не умеет выбирать её по имени"
 			return r
 		}
-		if matchBucket(bk.Zapret, t, ip, prog) {
-			r.Route, r.Reason = "Zapret", "список «Через Zapret» на странице VPN — напрямую, а Zapret обрабатывает трафик сам"
-			return r
-		}
-		if matchBucket(bk.Direct, t, ip, prog) {
-			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN"
-			return r
-		}
+		r.Route, r.Reason = "Zapret", "список «Через Zapret» — напрямую, при включённом и разрешённом политикой Zapret"
+		return r
+	}
+	if c.mode() == "off" && c.TrafficMode == "" && !vpnUnavailable {
+		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
+		return r
 	}
 	if t == "" {
 		switch {
@@ -578,6 +574,8 @@ func ExplainRouteProg(target, program string) Explain {
 		r.Route, r.Reason = "Zapret", "не попадает ни в один список; режим трафика «Только Zapret» — напрямую, а Zapret обрабатывает трафик сам"
 	case c.TrafficMode == TrafficModeDirect:
 		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим трафика «Напрямую»"
+	case vpnUnavailable:
+		r.Route, r.Reason = "напрямую", "строка есть в списке «Через VPN», но серверов нет — правило сейчас не действует"
 	default:
 		r.Route, r.Reason = "напрямую", "не попадает ни в один список"
 	}

@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"sort"
@@ -20,51 +21,34 @@ import (
 // strategy. Refreshed from Restart(), the funnel of every apply
 // path, next to the tunnel exclusion.
 
-// zapretScopeContent splits the effective «Через Zapret» bucket into
-// the parts winws can select by: domains for the scope hostlist,
-// IPs/CIDRs for the scope ipset. Program entries cannot be selected
-// by winws (mihomo still routes them DIRECT; they just get no
-// desync in a scoped mode) and invalid lines are skipped, exactly
-// like the generation side treats them.
+// VPN and Direct take priority over Zapret. Whole overlaps can be
+// removed here; partial overlaps also require negative selectors.
 func zapretScopeContent(c Config) (domains, ips []string) {
-	bk := c.activeBuckets()
-	// The «Через VPN» bucket outranks this one (1.3.18) — the same
-	// priority Generate's rule order enforces (VPN > Zapret >
-	// Direct). A destination the VPN bucket claims must not be
-	// desynced by winws on its way into the tunnel, so it is
-	// subtracted here; the «Напрямую» bucket is handled exactly as
-	// before (not subtracted).
-	vpnDoms, vpnNets := bucketDestSets(bk.VPN)
-	seen := map[string]bool{}
-	for _, l := range splitLines(bk.Zapret) {
-		r, ok := bucketEntry(l, "DIRECT")
-		if !ok {
-			continue
-		}
-		parts := strings.SplitN(r, ",", 3)
-		switch parts[0] {
-		case "DOMAIN-SUFFIX":
-			d := parts[1]
-			if domainClaimedBy(vpnDoms, d) {
-				continue
-			}
-			if !seen["d:"+d] {
-				seen["d:"+d] = true
-				domains = append(domains, d)
-			}
-		case "IP-CIDR", "IP-CIDR6":
-			ip := parts[1]
-			if cidrClaimedBy(vpnNets, ip) {
-				continue
-			}
-			if !seen["i:"+ip] {
-				seen["i:"+ip] = true
-				ips = append(ips, ip)
-			}
+	_, _, live := vpnBucketSets(c)
+	return scopeDestinations(c.activeBuckets(), live)
+}
+
+func protectedDestSets(bk VPNBuckets, vpnLive bool) ([]string, []netip.Prefix) {
+	list := bk.Direct
+	if vpnLive {
+		list += "\n" + bk.VPN
+	}
+	return bucketDestSets(list)
+}
+
+func scopeDestinations(bk VPNBuckets, vpnLive bool) (domains, ips []string) {
+	protectedDoms, protectedNets := protectedDestSets(bk, vpnLive)
+	doms, nets := bucketDestSets(bk.Zapret)
+	for _, d := range doms {
+		if !domainClaimedBy(protectedDoms, d) {
+			domains = append(domains, d)
 		}
 	}
-	sort.Strings(domains)
-	sort.Strings(ips)
+	for _, n := range nets {
+		if !cidrClaimedBy(protectedNets, n.String()) {
+			ips = append(ips, n.String())
+		}
+	}
 	return domains, ips
 }
 
@@ -144,69 +128,102 @@ func vpnBucketSets(c Config) (doms []string, nets []netip.Prefix, live bool) {
 	return doms, nets, true
 }
 
-// WriteScope maintains the scope files for the current config and
-// reports whether their content changed, so Restart can re-apply a
-// running engine onto the fresh files (1.3.18). The files are
-// written even when the bucket is empty — presence is the signal:
-// an empty scope refuses the engine start (zapret's checkScope)
-// instead of letting the full strategy loose. A failed write is
-// logged, never silent: the mode would promise one thing and the
-// engine do another.
+// Compatibility wrappers report changes; Restart uses the checked
+// variants and never treats an I/O failure as unchanged.
 func WriteScope(c Config) bool {
+	changed, err := writeScopeChecked(c)
+	reportPolicyWriteError(err)
+	return changed
+}
+
+func writeScopeChecked(c Config) (bool, error) {
 	switch c.TrafficMode {
 	case TrafficModeVPN, TrafficModeDirect:
 		domains, ips := zapretScopeContent(c)
-		changed := writeScopeFile(zapret.ScopeHostlistPath(), joinScopeLines(domains))
-		changed = writeScopeFile(zapret.ScopeIpsetPath(), joinScopeLines(ips)) || changed
-		return changed
-	default: // "" (not chosen) and TrafficModeZapret: no scope
-		changed := removeScopeFile(zapret.ScopeHostlistPath())
-		changed = removeScopeFile(zapret.ScopeIpsetPath()) || changed
-		return changed
+		h, err := writeScopeFile(zapret.ScopeHostlistPath(), joinScopeLines(domains))
+		if err != nil {
+			return h, err
+		}
+		i, err := writeScopeFile(zapret.ScopeIpsetPath(), joinScopeLines(ips))
+		return h || i, err
+	default:
+		h, err := removeScopeFile(zapret.ScopeHostlistPath())
+		if err != nil {
+			return h, err
+		}
+		i, err := removeScopeFile(zapret.ScopeIpsetPath())
+		return h || i, err
 	}
 }
 
-// WriteVPNHostlistExclude maintains the file with the «Через VPN»
-// bucket's domains for the zapret builders (1.3.18): in unscoped
-// modes the full strategy receives them as a --hostlist-exclude,
-// so the bucket's priority over Zapret holds there too. The file
-// exists only while the bucket can actually claim traffic;
-// otherwise it is removed. Reports whether the content changed.
 func WriteVPNHostlistExclude(c Config) bool {
-	path := zapret.VPNHostlistExcludePath()
-	doms, _, live := vpnBucketSets(c)
-	if !live || len(doms) == 0 {
-		return removeScopeFile(path)
-	}
-	return writeScopeFile(path, joinScopeLines(doms))
+	changed, err := writeBucketHostExclude(c)
+	reportPolicyWriteError(err)
+	return changed
 }
 
-// writeScopeFile writes content only when it differs from what is
-// on disk; a missing file always counts as different — for the
-// scope files presence itself is the signal, an empty file is not
-// the same as no file. A failure is logged and reported as "no
-// change" (the caller must not restart engines onto files that
-// are not there).
-func writeScopeFile(path, content string) bool {
-	if b, err := os.ReadFile(path); err == nil && string(b) == content {
-		return false
+func writeBucketHostExclude(c Config) (bool, error) {
+	_, _, live := vpnBucketSets(c)
+	doms, _ := protectedDestSets(c.activeBuckets(), live)
+	if len(doms) == 0 {
+		return removeScopeFile(zapret.VPNHostlistExcludePath())
+	}
+	return writeScopeFile(zapret.VPNHostlistExcludePath(), joinScopeLines(doms))
+}
+
+func reportPolicyWriteError(err error) {
+	if err != nil {
+		zapret.SetRoutingPolicyError(err)
+		app.Logf("routing: %v", err)
+	}
+}
+
+func writeScopeFile(path, content string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err == nil && string(b) == content {
+		return false, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("не удалось прочитать файл политики Zapret %s: %w", path, err)
 	}
 	if err := app.WriteText(path, content); err != nil {
-		app.Logf("routing: не удалось записать файл состояния %s: %v", path, err)
-		return false
+		return false, fmt.Errorf("не удалось записать файл политики Zapret %s: %w", path, err)
 	}
-	return true
+	return true, nil
 }
 
-func removeScopeFile(path string) bool {
-	if _, err := os.Stat(path); err != nil {
-		return false
-	}
+func removeScopeFile(path string) (bool, error) {
 	if err := os.Remove(path); err != nil {
-		app.Logf("routing: не удалось удалить файл состояния %s: %v", path, err)
-		return false
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("не удалось удалить файл политики Zapret %s: %w", path, err)
 	}
-	return true
+	return true, nil
+}
+
+// Packet filters cannot distinguish a PROCESS-NAME or a redir-host
+// TUN leg from the same real destination on the direct interface.
+func zapretPolicyConstraint(c Config) error {
+	bk := c.activeBuckets()
+	_, _, live := vpnBucketSets(c)
+	_, directProc := bucketRules(bk.Direct, "DIRECT")
+	_, vpnProc := bucketRules(bk.VPN, "VPN")
+	if directProc || (live && vpnProc) {
+		return fmt.Errorf("Zapret остановлен: исключение PROCESS-NAME в списках «Напрямую»/«Через VPN» нельзя точно применить в winws")
+	}
+	if c.mode() == "mixomo" {
+		return fmt.Errorf("Zapret остановлен: правила Mixomo не позволяют гарантировать исключение VPN-трафика")
+	}
+	if c.mode() != "off" && c.DNSMode == "redir-host" {
+		return fmt.Errorf("Zapret остановлен: в DNS-режиме redir-host нельзя безопасно отделить пакеты TUN от прямого трафика; используйте fake-ip")
+	}
+	if c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect {
+		if _, proc := bucketRules(bk.Zapret, "DIRECT"); proc {
+			app.Logf("routing: PROCESS-NAME в списке «Через Zapret» не поддерживается winws; применяются только домены и IP/CIDR")
+		}
+	}
+	return nil
 }
 
 func joinScopeLines(lines []string) string {

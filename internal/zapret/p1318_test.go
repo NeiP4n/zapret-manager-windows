@@ -30,7 +30,7 @@ func TestInsertHostlistExcludeEverywhere(t *testing.T) {
 		"--new",
 		"--filter-udp=443", arg, "--dpi-desync=fake",
 		"--new",
-		"--filter-tcp=80", "--hostlist-exclude=user.txt", "--dpi-desync=fake",
+		"--filter-tcp=80", arg, "--hostlist-exclude=user.txt", "--dpi-desync=fake",
 	}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("got %v\nwant %v", got, want)
@@ -68,8 +68,7 @@ func TestBuildArgsVPNHostlistExclude(t *testing.T) {
 	if n := strings.Count(strings.Join(args, " "), "--hostlist-exclude="+VPNHostlistExcludePath()); n != 2 {
 		t.Fatalf("вставок %d, want 2: %v", n, args)
 	}
-	// Scoped mode: the scope subtraction already handled the
-	// bucket — the arg must not appear.
+	// Scoped mode needs the exclusion too: partial suffix overlap.
 	if err := app.WriteText(ScopeHostlistPath(), "youtube.com\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -80,8 +79,8 @@ func TestBuildArgsVPNHostlistExclude(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(strings.Join(args, " "), "--hostlist-exclude="+VPNHostlistExcludePath()) {
-		t.Fatalf("в scoped-сборке вставки быть не должно: %v", args)
+	if !strings.Contains(strings.Join(args, " "), "--hostlist-exclude="+VPNHostlistExcludePath()) {
+		t.Fatalf("в scoped-сборке исключение обязательно: %v", args)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 const (
@@ -556,22 +557,24 @@ func Generate(c Config) (M, error) {
 	// VPN page (1.3.0): subscription proxies/groups join the same config,
 	// and the three plain-words buckets become rules right here — after
 	// the global exclusions, before sections and Steer (first match wins,
-	// priority «Через VPN» > «Через Zapret» > «Напрямую»).
+	// priority «Через VPN» > «Напрямую» > «Через Zapret»).
 	vpnGroupLive := false
 	if c.VPN.Enabled {
 		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
 		vpnGroupLive = len(grps) > 0
 		proxies = append(proxies, pxs...)
 		groups = append(groups, grps...)
+	}
+	{
 		bk := c.activeBuckets() // switched-off entries give no rules (1.3.13)
 		targets := []struct {
 			list   string
 			target string
 			on     bool
 		}{
-			{bk.VPN, vpnGroup, len(grps) > 0}, // no group → no rule (mihomo -t)
-			{bk.Zapret, "DIRECT", true},
+			{bk.VPN, vpnGroup, vpnGroupLive}, // no group → no rule (mihomo -t)
 			{bk.Direct, "DIRECT", true},
+			{bk.Zapret, "DIRECT", true},
 		}
 		hasProc := false
 		for _, t := range targets {
@@ -844,40 +847,57 @@ func (c Config) mode() string {
 	return "off"
 }
 
-// Restart regenerates the config and (re)starts mihomo, or stops it when nothing is enabled.
+// Routing policy updates serialize with each other. Invalidate the
+// winws gate before writing; only release it after a complete apply.
+var routingApplyMu sync.Mutex
+var errRoutingPending = errors.New("политика маршрутизации Zapret обновляется")
+
 func Restart() error {
-	// Foreign-VPN detection snapshot (1.3.6, Р-4): taken on every apply
-	// path, before anything else — in "off" mode the status and the
-	// winws ipset-exclude file still need it (Р-0). Generate consumes
-	// it via Config.Foreign below.
-	snap := RefreshForeign()
-	if app.S().DirectAll { // «Всё напрямую» (П11)
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	return restartLocked()
+}
+
+func restartLocked() (retErr error) {
+	if app.S().DirectAll {
 		stopEngine()
 		return nil
 	}
+	zapret.SetRoutingPolicyError(errRoutingPending)
+	var policyErr, constraintErr error
+	defer func() {
+		if retErr != nil || policyErr != nil || constraintErr != nil {
+			zapret.SetRoutingPolicyError(errors.Join(retErr, policyErr, constraintErr))
+			retErr = errors.Join(retErr, policyErr)
+			return
+		}
+		zapret.SetRoutingPolicyError(nil)
+		if err := restartZapretEngines(); err != nil {
+			zapret.SetRoutingPolicyError(err)
+			retErr = err
+		}
+	}()
+
+	snap := RefreshForeign()
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
 	c.Foreign = &snap
-	// The Zapret scope and the VPN-bucket hostlist exclusion follow
-	// the traffic mode + buckets (1.3.17/1.3.18): refreshed here,
-	// where the fresh snapshot, config and caches meet — and BEFORE
-	// the tunnel exclusion, whose engine restart must already read
-	// the fresh scope files. Until 1.3.18 the order was reversed,
-	// and a scope change alone never restarted a running engine at
-	// all: a bucket edit left winws on the old scope indefinitely.
-	scopeChanged := WriteScope(c)
-	vpnExcludeChanged := WriteVPNHostlistExclude(c)
-	// The generated config's route exclusions carry the manager's
-	// own node IPs next to the foreign ends (1.3.18).
-	c.OwnEndpoints = resolvedOwnEndpoints(c)
-	// The winws exclusion follows the tunnel set (1.3.17): refreshed
-	// here; when it restarts the engines, they pick up the fresh
-	// scope files too.
-	restarted := applyTunnelExclude(c, snap)
-	if (scopeChanged || vpnExcludeChanged) && !restarted {
-		restartZapretEngines()
+	_, scopeErr := writeScopeChecked(c)
+	_, hostErr := writeBucketHostExclude(c)
+	_, ipErr := writeTunnelExcludeChecked(c, snap)
+	policyErr = errors.Join(scopeErr, hostErr, ipErr)
+	if constraint := zapretPolicyConstraint(c); constraint != nil {
+		if app.S().ZapretEnabled || app.S().Zapret2Enabled {
+			policyErr = errors.Join(policyErr, constraint)
+		} else {
+			constraintErr = constraint
+		}
 	}
+	if err := zapret.CheckSavedCompatibility(); err != nil {
+		policyErr = errors.Join(policyErr, err)
+	}
+	c.OwnEndpoints = resolvedOwnEndpoints(c)
 	mode := c.mode()
 	if mode == "off" || !Installed() {
 		stopEngine()
@@ -963,10 +983,8 @@ func lastLines(s string, n int) string {
 func Stop() { stopEngine() }
 
 func Boot() {
-	if Installed() && Load().mode() != "off" {
-		if err := Restart(); err != nil {
-			app.Logf("routing: %v", err)
-		}
+	if err := Restart(); err != nil {
+		app.Logf("routing: %v", err)
 	}
 }
 

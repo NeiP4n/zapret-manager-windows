@@ -244,13 +244,8 @@ func LoadForeignSnapshot() ForeignSnapshot {
 	return s
 }
 
-// SaveForeignSnapshot persists the snapshot and regenerates the winws
-// exclusion file (B3б). The file's content is the full tunnel set —
-// foreign endpoints + the manager's own tunnel endpoints + the fake-ip
-// pool — composed by the single writer in exclude.go (1.3.17; this
-// function used to write the foreign endpoints alone, which also
-// erased the tunnel entries on every refresh). zapret's builders only
-// guarantee the file's existence; the content is owned here (Р-11).
+// Persist detection only. Restart publishes all winws policy files
+// together; a status refresh must not overwrite live policy mid-apply.
 func SaveForeignSnapshot(s ForeignSnapshot) {
 	b, _ := json.MarshalIndent(s, "", "  ")
 	if err := app.WriteFileAtomic(foreignSnapshotPath(), b); err != nil {
@@ -259,7 +254,6 @@ func SaveForeignSnapshot(s ForeignSnapshot) {
 		// longer there.
 		app.Logf("routing: не удалось записать снимок чужих VPN %s: %v", foreignSnapshotPath(), err)
 	}
-	WriteTunnelExclude(Load(), s)
 }
 
 // ForeignEqual compares two snapshots by what matters (Р-9): the process

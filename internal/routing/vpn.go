@@ -1361,18 +1361,22 @@ func CheckTrafficMode(mode string) error {
 // new MATCH rule takes effect. The Zapret half of the switch is the
 // caller's job (web layer).
 func SetTrafficMode(mode string) error {
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
 	if err := CheckTrafficMode(mode); err != nil {
 		return err
 	}
+	zapret.SetRoutingPolicyError(errRoutingPending)
 	mu.Lock()
 	c := Load()
 	c.TrafficMode = mode
 	err := save(c)
 	mu.Unlock()
 	if err != nil {
+		zapret.SetRoutingPolicyError(err)
 		return err
 	}
-	return Restart()
+	return restartLocked()
 }
 
 // ---------------- status for the page ----------------

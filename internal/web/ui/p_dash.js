@@ -26,7 +26,7 @@ ZM.page('dash', {
          ${z.flowseal ? row('Flowseal', esc(z.flowseal)) : ''}
          ${row('Процесс', procInfo(z.proc) || '—')}
          <div class="zm-actions">
-           ${z.running ? btn('zstop', 'Остановить') : btn('zstart', 'Запустить', 'pri')}
+           ${z.running ? btn('zstop', 'Остановить') : btn('zstart', 'Запустить', 'pri') + (z.enabled ? btn('zstop', 'Отключить автозапуск') : '')}
            ${btn('zrestart', 'Перезапустить')}
            <a class="btn" href="#zapret">Стратегии →</a>
          </div>`
