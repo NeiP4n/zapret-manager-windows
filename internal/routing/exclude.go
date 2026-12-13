@@ -73,14 +73,22 @@ func tunnelExcludeContent(foreign, nodes, bucket []string) string {
 // (1.3.18).
 func ownNodeEndpoints(c Config) []string {
 	var out []string
-	pxs, _, _ := vpnProxiesGroups(c, loadAllCaches(c))
-	for _, px := range pxs {
-		if s, ok := px["server"].(string); ok {
+	if c.VPN.Enabled {
+		pxs, _, _ := vpnProxiesGroups(c, loadAllCaches(c))
+		for _, px := range pxs {
+			s, _ := px["server"].(string)
 			out = append(out, s)
 		}
 	}
-	for _, px := range warpProxies(c) {
-		if s, ok := px["server"].(string); ok {
+	needWarp := c.Steer.Enabled
+	for _, section := range c.Sections {
+		if section.Enabled && (section.Mode == "warp" || section.Chain == "warp") {
+			needWarp = true
+		}
+	}
+	if needWarp {
+		for _, px := range warpProxies(c) {
+			s, _ := px["server"].(string)
 			out = append(out, s)
 		}
 	}
@@ -99,13 +107,25 @@ func WriteTunnelExclude(c Config, snap ForeignSnapshot) bool {
 }
 
 func writeTunnelExcludeChecked(c Config, snap ForeignSnapshot) (bool, error) {
+	endpoints, err := resolvedOwnEndpoints(c)
+	if err != nil {
+		return false, err
+	}
+	return writeResolvedTunnelExclude(c, snap, endpoints)
+}
+
+func tunnelPolicyContent(c Config, snap ForeignSnapshot, endpoints []string) string {
 	_, _, live := vpnBucketSets(c)
 	_, nets := protectedDestSets(c.activeBuckets(), live)
 	var bucketIPs []string
 	for _, n := range nets {
 		bucketIPs = append(bucketIPs, n.String())
 	}
-	return writeScopeFile(zapret.ForeignExcludePath(), tunnelExcludeContent(snap.Endpoints, resolvedOwnEndpoints(c), bucketIPs))
+	return tunnelExcludeContent(snap.Endpoints, endpoints, bucketIPs)
+}
+
+func writeResolvedTunnelExclude(c Config, snap ForeignSnapshot, endpoints []string) (bool, error) {
+	return writeScopeFile(zapret.ForeignExcludePath(), tunnelPolicyContent(c, snap, endpoints))
 }
 
 // restartZapretEngines re-applies every flagged-on Zapret engine.

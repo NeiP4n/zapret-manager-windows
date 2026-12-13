@@ -162,13 +162,18 @@ func WriteVPNHostlistExclude(c Config) bool {
 	return changed
 }
 
-func writeBucketHostExclude(c Config) (bool, error) {
+func bucketHostExcludeContent(c Config) string {
 	_, _, live := vpnBucketSets(c)
 	doms, _ := protectedDestSets(c.activeBuckets(), live)
-	if len(doms) == 0 {
+	return joinScopeLines(doms)
+}
+
+func writeBucketHostExclude(c Config) (bool, error) {
+	content := bucketHostExcludeContent(c)
+	if content == "" {
 		return removeScopeFile(zapret.VPNHostlistExcludePath())
 	}
-	return writeScopeFile(zapret.VPNHostlistExcludePath(), joinScopeLines(doms))
+	return writeScopeFile(zapret.VPNHostlistExcludePath(), content)
 }
 
 func reportPolicyWriteError(err error) {

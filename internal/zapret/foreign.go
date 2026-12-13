@@ -101,8 +101,14 @@ func insertExcludeEverywhere(fields []string, arg string) []string {
 // The protected domain file is optional only when absent, not
 // unreadable. Keep author exclusions and append the manager's own.
 func vpnHostlistExcludeArg() (string, bool, error) {
+	if err := checkPublishedPolicy(); err != nil {
+		return "", false, err
+	}
 	b, err := os.ReadFile(VPNHostlistExcludePath())
 	if os.IsNotExist(err) {
+		if p := appliedPolicy.Load(); p != nil && p.HostExclude != "" {
+			return "", false, errScopeInvalid
+		}
 		return "", false, nil
 	}
 	if err != nil {

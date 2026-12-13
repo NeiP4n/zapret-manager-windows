@@ -1313,10 +1313,12 @@ func vpnAutoRun(ctx context.Context, now time.Time) {
 	}
 	_ = save(c)
 	mu.Unlock()
-	// Restart only a running engine: an auto-update must not resurrect
-	// one the user stopped by hand.
-	if changed && osx.ProcStatus(procName).Running {
-		_ = Restart()
+	// Refresh packet filters even when mihomo is stopped. Preserve
+	// the user's stopped routing state.
+	if changed {
+		if err := refreshForeignPolicyForced(false, true); err != nil {
+			app.Logf("routing: обновление исключений после подписки: %v", err)
+		}
 	}
 }
 

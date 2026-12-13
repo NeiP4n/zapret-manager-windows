@@ -1,6 +1,8 @@
 package routing
 
 import (
+	"errors"
+	"fmt"
 	"context"
 	"net"
 	"net/netip"
@@ -52,11 +54,17 @@ var (
 // as plain IPs: IP spellings pass through, hostnames are resolved.
 // The same list feeds the winws exclusion file (exclude.go) and
 // the generated config's route-exclude-address (engine.go).
-func resolvedOwnEndpoints(c Config) []string {
+func resolvedOwnEndpoints(c Config) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
+	var errs []error
 	for _, s := range ownNodeEndpoints(c) {
-		for _, ip := range resolveEndpointIPs(s) {
+		ips := resolveEndpointIPs(s)
+		if len(ips) == 0 {
+			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s для исключений Zapret", serverHost(s)))
+			continue
+		}
+		for _, ip := range ips {
 			if !seen[ip] {
 				seen[ip] = true
 				out = append(out, ip)
@@ -64,7 +72,25 @@ func resolvedOwnEndpoints(c Config) []string {
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, errors.Join(errs...)
+}
+
+// A policy refresh may reuse a still-valid lookup. Do not extend
+// its effective lifetime merely because another snapshot was applied.
+func ownResolutionStale(nodes []string, now time.Time) bool {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	for _, node := range nodes {
+		host := serverHost(node)
+		if net.ParseIP(host) != nil {
+			continue
+		}
+		entry, ok := resolveCache[host]
+		if !ok || now.Sub(entry.at) >= resolveCacheTTL {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveEndpointIPs turns one server value into IPs. An optional

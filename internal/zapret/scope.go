@@ -45,6 +45,10 @@ type policyFailure struct { err error }
 var routingPolicyFailure atomic.Pointer[policyFailure]
 var routingPolicyStartMu sync.Mutex
 
+// Process start seam shared by both contours; tests inject failure
+// without launching an executable.
+var startRoutingProcess = osx.ProcStart
+
 // SetRoutingPolicyError stops both supervised processes before a
 // policy update or on failure. Only a complete apply releases the gate.
 func SetRoutingPolicyError(err error) {
@@ -56,6 +60,71 @@ func SetRoutingPolicyError(err error) {
 	}
 	routingPolicyFailure.Store(&policyFailure{err: err})
 	stopBoth()
+}
+
+// RoutingPolicyFiles describes the exact lists published by routing.
+// Empty domain exclusions are intentionally absent; empty positive
+// scope files are meaningful and must still exist in a scoped mode.
+type RoutingPolicyFiles struct {
+	Scoped bool
+	ScopeHost, ScopeIP, HostExclude, IPExclude string
+}
+
+var appliedPolicy atomic.Pointer[RoutingPolicyFiles]
+
+// SealRoutingPolicy is called while the routing gate is closed, only
+// after every checked write. A subsequent missing, truncated or changed
+// file must never be treated as an empty exclusion.
+func SealRoutingPolicy(p RoutingPolicyFiles) error {
+	if err := verifyPolicyFiles(&p); err != nil {
+		return err
+	}
+	appliedPolicy.Store(&p)
+	return nil
+}
+
+func verifyPolicyFiles(p *RoutingPolicyFiles) error {
+	for _, f := range []struct {
+		path, content string
+		required bool
+	}{
+		{ScopeHostlistPath(), p.ScopeHost, p.Scoped},
+		{ScopeIpsetPath(), p.ScopeIP, p.Scoped},
+		{VPNHostlistExcludePath(), p.HostExclude, p.HostExclude != ""},
+		{ForeignExcludePath(), p.IPExclude, true},
+	} {
+		b, err := os.ReadFile(f.path)
+		if !f.required && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || string(b) != f.content {
+			return fmt.Errorf("%w: файл %s отсутствует или изменён", errScopeInvalid, f.path)
+		}
+	}
+	return nil
+}
+
+// RoutingPolicyHealthy is a read-only probe for the refresh scheduler.
+// A failed or not-yet-applied policy must be retried.
+func RoutingPolicyHealthy() bool {
+	p := appliedPolicy.Load()
+	return p != nil && routingPolicyFailure.Load() == nil && verifyPolicyFiles(p) == nil
+}
+
+func checkPublishedPolicy() error {
+	if p := appliedPolicy.Load(); p != nil {
+		return verifyPolicyFiles(p)
+	}
+	return nil // legacy standalone builder, before routing is initialized
+}
+
+// Called with routingPolicyStartMu held. A shared file failure must
+// stop both contours; an engine-specific argument/start error must not.
+func stopOnPolicyFailure(err error) {
+	if errors.Is(err, errScopeInvalid) {
+		routingPolicyFailure.Store(&policyFailure{err: err})
+		stopBoth()
+	}
 }
 
 func stopBoth() {
@@ -152,6 +221,9 @@ func hasEntry(content string) bool {
 func checkScope() error {
 	if failed := routingPolicyFailure.Load(); failed != nil {
 		return failed.err
+	}
+	if err := checkPublishedPolicy(); err != nil {
+		return err
 	}
 	scoped, hl, ip, err := scopeState()
 	if err != nil {

@@ -295,6 +295,11 @@ func restartLocked() error {
 	args, err := BuildArgs()
 	if err != nil {
 		osx.ProcStop(ProcName)
+		if errors.Is(err, errScopeEmpty) {
+			// A scoped mode with no eligible destinations is a normal pause.
+			return nil
+		}
+		stopOnPolicyFailure(err)
 		return err
 	}
 	if err := validateArgs(args); err != nil {
@@ -303,11 +308,17 @@ func restartLocked() error {
 		app.Logf("winws не запущен: %v", err)
 		return err
 	}
-	err = osx.ProcStart(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true})
+	err = startRoutingProcess(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true})
+	if err != nil {
+		osx.ProcStop(ProcName)
+		return err
+	}
 	if err == nil {
 		time.Sleep(700 * time.Millisecond)
 		if st := osx.ProcStatus(ProcName); !st.Running && !app.Dev {
-			return crashErr("winws", "zapret", ProcName, WinwsExe())
+			err := crashErr("winws", "zapret", ProcName, WinwsExe())
+			osx.ProcStop(ProcName)
+			return err
 		}
 	}
 	return err
@@ -330,6 +341,7 @@ func SetEnabled(on bool) error {
 		return err
 	}
 	if err := checkScope(); err != nil {
+		stopOnPolicyFailure(err)
 		return err
 	}
 	if !Installed() {

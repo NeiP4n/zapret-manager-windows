@@ -30,12 +30,13 @@ func TestRoutePrefixes(t *testing.T) {
 // A busy foreign client's endpoint set churns every minute; that
 // alone must not count as a material change, or the minute tick
 // restarts the engine forever (1.3.20).
-func TestForeignMaterialEqualIgnoresEndpoints(t *testing.T) {
+func TestForeignMaterialEqualIncludesEndpoints(t *testing.T) {
 	a := ForeignSnapshot{Names: []string{"Clash Verge"}, Exes: []string{"clash-verge.exe"}, Endpoints: []string{"203.0.113.1"}}
 	b := ForeignSnapshot{Names: []string{"Clash Verge"}, Exes: []string{"clash-verge.exe"}, Endpoints: []string{"203.0.113.2", "203.0.113.3"}}
-	if !foreignMaterialEqual(a, b) {
-		t.Fatal("endpoint churn must be immaterial")
+	if foreignMaterialEqual(a, b) {
+		t.Fatal("new endpoint must trigger policy refresh")
 	}
+	b.Endpoints = a.Endpoints
 	b.Exes = []string{"clash-verge.exe", "sing-box.exe"}
 	if foreignMaterialEqual(a, b) {
 		t.Fatal("a new foreign client must be material")

@@ -858,35 +858,66 @@ func Restart() error {
 	return restartLocked()
 }
 
-func restartLocked() (retErr error) {
+func restartLocked() error {
+	zapret.SetRoutingPolicyError(errRoutingPending)
+	return restartWithSnapshotLocked(RefreshForeign(), true)
+}
+
+// A refresh can reapply policy without resurrecting a stopped mihomo.
+// All callers hold routingApplyMu; the applied snapshot is advanced
+// only after actual policy publication and routing apply succeed.
+func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr error) {
 	if app.S().DirectAll {
 		stopEngine()
 		return nil
 	}
 	zapret.SetRoutingPolicyError(errRoutingPending)
 	var policyErr, constraintErr error
+	var appliedNodes []string
 	defer func() {
 		if retErr != nil || policyErr != nil || constraintErr != nil {
 			zapret.SetRoutingPolicyError(errors.Join(retErr, policyErr, constraintErr))
 			retErr = errors.Join(retErr, policyErr)
 			return
 		}
+		// Shared policy remains valid when an individual contour
+		// fails to start. Manual restart can recover independently.
+		foreignApplied = snap
+		foreignAppliedAt = time.Now()
+		foreignAppliedNodes = appliedNodes
 		zapret.SetRoutingPolicyError(nil)
-		if err := restartZapretEngines(); err != nil {
-			zapret.SetRoutingPolicyError(err)
-			retErr = err
-		}
+		retErr = restartZapretEngines()
 	}()
 
-	snap := RefreshForeign()
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
 	c.Foreign = &snap
+	appliedNodes = ownNodeEndpoints(c)
+	sort.Strings(appliedNodes)
+	endpoints, dnsErr := resolvedOwnEndpoints(c)
+	c.OwnEndpoints = endpoints
+	domains, ips := zapretScopeContent(c)
+	scoped := c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect
+	expected := zapret.RoutingPolicyFiles{
+		Scoped: scoped,
+		HostExclude: bucketHostExcludeContent(c),
+		IPExclude: tunnelPolicyContent(c, snap, endpoints),
+	}
+	if scoped {
+		expected.ScopeHost = joinScopeLines(domains)
+		expected.ScopeIP = joinScopeLines(ips)
+	}
 	_, scopeErr := writeScopeChecked(c)
 	_, hostErr := writeBucketHostExclude(c)
-	_, ipErr := writeTunnelExcludeChecked(c, snap)
-	policyErr = errors.Join(scopeErr, hostErr, ipErr)
+	var ipErr error
+	if dnsErr == nil {
+		_, ipErr = writeResolvedTunnelExclude(c, snap, endpoints)
+	}
+	policyErr = errors.Join(scopeErr, hostErr, ipErr, dnsErr)
+	if policyErr == nil {
+		policyErr = zapret.SealRoutingPolicy(expected)
+	}
 	if constraint := zapretPolicyConstraint(c); constraint != nil {
 		if app.S().ZapretEnabled || app.S().Zapret2Enabled {
 			policyErr = errors.Join(policyErr, constraint)
@@ -897,9 +928,8 @@ func restartLocked() (retErr error) {
 	if err := zapret.CheckSavedCompatibility(); err != nil {
 		policyErr = errors.Join(policyErr, err)
 	}
-	c.OwnEndpoints = resolvedOwnEndpoints(c)
 	mode := c.mode()
-	if mode == "off" || !Installed() {
+	if mode == "off" || !Installed() || !startMihomo {
 		stopEngine()
 		return nil
 	}
@@ -935,7 +965,9 @@ func restartLocked() (retErr error) {
 	if err := osx.ProcStart(osx.ProcSpec{Name: procName, Exe: exe(), Args: args, Dir: Dir(), Restart: true}); err != nil {
 		return err
 	}
-	go applyPins(c)
+	if !app.Dev {
+		go applyPins(c)
+	}
 	return nil
 }
 

@@ -3,6 +3,7 @@ package routing
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,7 +25,7 @@ func TestProtectedScopeOverlap(t *testing.T) {
 		t.Fatalf("partial overlaps must also be excluded: %v %v", hd, hn)
 	}
 	d, n = scopeDestinations(bk, false)
-	if !contains(d, "vpn.example.com") || !contains(n, "203.0.113.5/32") {
+	if !slices.Contains(d, "vpn.example.com") || !slices.Contains(n, "203.0.113.5/32") {
 		t.Fatalf("inactive VPN claims nothing: %v %v", d, n)
 	}
 }

@@ -1,6 +1,7 @@
 package zapret
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -258,20 +259,23 @@ func restart2Locked() error {
 	}
 	args, err := build2Args()
 	if err != nil {
-		// Any build failure stops a running winws2 (1.3.18): the
-		// scope errors especially — errScopeNoSections used to leave
-		// the old wide strategy alive, breaking the mode's word.
-		// winws1's Restart has always stopped on any BuildArgs
-		// error; the contours now agree.
 		osx.ProcStop(Proc2Name)
+		if errors.Is(err, errScopeEmpty) {
+			// A scoped mode with no eligible destinations is a normal pause.
+			return nil
+		}
+		stopOnPolicyFailure(err)
 		return err
 	}
-	if err := osx.ProcStart(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {
+	if err := startRoutingProcess(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {
+		osx.ProcStop(Proc2Name)
 		return err
 	}
 	time.Sleep(700 * time.Millisecond)
 	if st := osx.ProcStatus(Proc2Name); !st.Running && !app.Dev {
-		return crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
+		err := crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
+		osx.ProcStop(Proc2Name)
+		return err
 	}
 	return nil
 }
@@ -294,6 +298,7 @@ func SetEnabled2(on bool) error {
 		return err
 	}
 	if err := checkScope(); err != nil {
+		stopOnPolicyFailure(err)
 		return err
 	}
 	if !Installed2() {

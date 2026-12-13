@@ -12,6 +12,7 @@ import (
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 // Foreign VPNs (1.3.6, part B): other VPN clients working next to the
@@ -274,74 +275,81 @@ func ForeignEqual(a, b ForeignSnapshot) bool {
 	return a.ForeignTUN == b.ForeignTUN && eq(a.Names, b.Names) && eq(a.Exes, b.Exes) && eq(a.Endpoints, b.Endpoints)
 }
 
-// foreignMaterialEqual compares the parts of a snapshot whose change
-// justifies re-applying the engine: which foreign clients are present
-// and whether a foreign TUN is up. Endpoints are deliberately
-// excluded (see foreignTick).
+// Endpoint changes are material to the packet filters. Compare
+// against the applied snapshot, never the latest UI observation.
 func foreignMaterialEqual(a, b ForeignSnapshot) bool {
-	eq := func(x, y []string) bool {
-		if len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if x[i] != y[i] {
-				return false
-			}
-		}
-		return true
-	}
-	return a.ForeignTUN == b.ForeignTUN && eq(a.Names, b.Names) && eq(a.Exes, b.Exes)
+	return ForeignEqual(a, b)
 }
 
 var (
 	foreignMu       sync.Mutex
 	foreignDetectAt time.Time
+	detectForeign = Detect
+
+	// Protected by routingApplyMu, independent of the display snapshot.
+	foreignApplied ForeignSnapshot
+	foreignAppliedAt time.Time
+	foreignAppliedNodes []string
 )
 
-// RefreshForeign detects and stores a fresh snapshot. Called at the top
-// of Restart (the apply path, Р-4).
 func RefreshForeign() ForeignSnapshot {
-	snap := Detect()
-	SaveForeignSnapshot(snap)
 	foreignMu.Lock()
+	defer foreignMu.Unlock()
+	snap := detectForeign()
+	SaveForeignSnapshot(snap)
 	foreignDetectAt = time.Now()
-	foreignMu.Unlock()
 	return snap
 }
 
-// MaybeRefreshForeign is the page-open detection point (Р-4), throttled
-// so panel polling cannot turn into a detection loop.
-func MaybeRefreshForeign() {
+// The same refresh pipeline serves the minute tick and the panel.
+// A failed publication never acknowledges the detected snapshot.
+func refreshForeignPolicy(throttle bool) error {
+	return refreshForeignPolicyForced(throttle, false)
+}
+
+func refreshForeignPolicyForced(throttle, force bool) error {
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	if app.S().DirectAll {
+		return nil
+	}
 	foreignMu.Lock()
 	stale := time.Since(foreignDetectAt) > 30*time.Second
 	foreignMu.Unlock()
-	if stale {
-		RefreshForeign()
+	if throttle && !stale {
+		return nil
+	}
+	snap := RefreshForeign()
+	c := Load()
+	settings := app.S()
+	running := osx.ProcRunning(procName)
+	if !running && !settings.ZapretEnabled && !settings.Zapret2Enabled {
+		return nil
+	}
+	nodes := ownNodeEndpoints(c)
+	sort.Strings(nodes)
+	now := time.Now()
+	if !force && !ownResolutionStale(nodes, now) && !foreignPolicyNeedsApply(snap, nodes, now, zapret.RoutingPolicyHealthy()) {
+		return nil
+	}
+	return restartWithSnapshotLocked(snap, running)
+}
+
+func foreignPolicyNeedsApply(snap ForeignSnapshot, nodes []string, now time.Time, healthy bool) bool {
+	return !healthy || !foreignMaterialEqual(snap, foreignApplied) ||
+		strings.Join(nodes, "\n") != strings.Join(foreignAppliedNodes, "\n") ||
+		now.Sub(foreignAppliedAt) >= resolveCacheTTL
+}
+
+func MaybeRefreshForeign() {
+	if err := refreshForeignPolicy(true); err != nil {
+		app.Logf("routing: обновление исключений VPN: %v", err)
 	}
 }
 
-// foreignTick is the minute-Tick detection (Р-9): a material change of
-// the snapshot re-applies a generated engine. Material means the SET
-// of foreign clients or a foreign TUN appearing/disappearing — NOT
-// the endpoint list: a busy client's live connections churn every
-// minute, and comparing endpoints restarted the engine on almost
-// every tick while Clash Verge was in use, so a VPN switch never
-// settled (1.3.20, found live). Endpoint changes are saved with the
-// snapshot and take effect at the next natural Restart, which
-// re-detects anyway.
 func foreignTick() {
-	snap := Detect()
-	foreignMu.Lock()
-	foreignDetectAt = time.Now()
-	foreignMu.Unlock()
-	material := !foreignMaterialEqual(snap, LoadForeignSnapshot())
-	SaveForeignSnapshot(snap)
-	if !material {
-		return
-	}
-	c := Load()
-	if c.mode() == "generated" && Installed() && !app.S().DirectAll {
-		_ = Restart()
+	if err := refreshForeignPolicy(false); err != nil {
+		app.Logf("routing: обновление исключений VPN: %v", err)
 	}
 }
 

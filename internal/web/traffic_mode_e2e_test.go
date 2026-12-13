@@ -28,13 +28,15 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 	t.Cleanup(func() {
 		osx.ProcStop(zapret.ProcName)
 		osx.ProcStop(zapret.Proc2Name)
+		osx.ProcStop("mihomo")
 		zapret.SetRoutingPolicyError(nil)
 		app.Update(func(s *app.Settings) { *s = oldSettings })
 	})
 	routingPath := app.P("state", "routing.json")
 	body1, body2 := app.P("state", "strategy.txt"), app.P("state", "strategy2.txt")
 	cachePath := app.P("state", "vpn", "policy-api-test.json")
-	for _, path := range []string{routingPath, body1, body2, cachePath,
+	mihomoConfig := app.P("tools", "mihomo", "config.json")
+	for _, path := range []string{routingPath, body1, body2, cachePath, mihomoConfig,
 		zapret.ScopeHostlistPath(), zapret.ScopeIpsetPath(), zapret.ForeignExcludePath(),
 		zapret.VPNHostlistExcludePath(), app.P("state", "foreignvpn.json"),
 		app.P("state", "zapret2_ports.json")} {
@@ -88,7 +90,7 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 			s.ZapretEnabled, s.Zapret2Enabled = !two, two
 			s.PortsTCP, s.PortsUDP = "443", "443"
 		})
-		c := routing.Config{TrafficMode: routing.TrafficModeZapret, DNSMode: "fake-ip"}
+		c := routing.Config{TrafficMode: routing.TrafficModeZapret, DNSMode: "fake-ip", Version: "test-simulation"}
 		c.VPN.Enabled = true
 		c.VPN.Subs = []routing.VPNSub{{ID: "policy-api-test", Name: "fixture", Enabled: true}}
 		c.VPN.Buckets = routing.VPNBuckets{Zapret: "zap.example.com", Direct: "direct.example.com", VPN: "vpn.example.com"}
@@ -107,8 +109,53 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 		if !osx.ProcRunning(proc) {
 			t.Fatalf("enabled engine not restarted (two=%v)", two)
 		}
+		if !osx.ProcRunning("mihomo") {
+			t.Fatal("test did not reach simulated mihomo startup")
+		}
+		if !strings.Contains(app.ReadText(mihomoConfig), "MATCH,VPN") {
+			t.Fatal("test did not reach VPN default config generation")
+		}
 		if got := app.ReadText(zapret.ScopeHostlistPath()); got != "zap.example.com\n" {
 			t.Fatalf("unexpected scope: %q", got)
+		}
+
+		// Losing a required exclusion after a successful apply is a
+		// shared policy failure, not a lawful empty list.
+		restart := zapret.Restart
+		if two { restart = zapret.Restart2 }
+		if err := os.Remove(zapret.VPNHostlistExcludePath()); err != nil { t.Fatal(err) }
+		if err := restart(); err == nil {
+			t.Fatal("restart accepted a missing required exclusion")
+		}
+		assertStopped()
+		if st := modeJob(routing.TrafficModeVPN); st.Failed || !osx.ProcRunning(proc) {
+			t.Fatalf("reapply must rebuild exclusions: %+v", st)
+		}
+		write(zapret.VPNHostlistExcludePath(), "wrong.example.com\n")
+		if err := restart(); err == nil {
+			t.Fatal("restart accepted corrupted exclusions")
+		}
+		assertStopped()
+		if st := modeJob(routing.TrafficModeVPN); st.Failed || !osx.ProcRunning(proc) {
+			t.Fatalf("reapply must recover corrupted exclusions: %+v", st)
+		}
+
+		// Empty scope pauses, preserves enablement, and is successful.
+		c = routing.Load()
+		c.VPN.Buckets.Zapret = ""
+		if err := app.NewKV("routing").Save(&c); err != nil { t.Fatal(err) }
+		if st := modeJob(routing.TrafficModeDirect); st.Failed {
+			t.Fatalf("empty scope is a normal pause: %+v", st)
+		}
+		assertStopped()
+		if st := app.S(); st.ZapretEnabled != !two || st.Zapret2Enabled != two {
+			t.Fatal("pause changed saved enablement")
+		}
+		c = routing.Load()
+		c.VPN.Buckets.Zapret = "zap.example.com"
+		if err := app.NewKV("routing").Save(&c); err != nil { t.Fatal(err) }
+		if st := modeJob(routing.TrafficModeVPN); st.Failed || !osx.ProcRunning(proc) {
+			t.Fatalf("refill scope must resume: %+v", st)
 		}
 
 		// Inject a scope WRITE failure while a previously enabled process
@@ -143,6 +190,18 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 			t.Fatalf("restart failure not surfaced: %+v", st)
 		}
 		assertStopped()
+
+		// An engine-local failure does not poison the valid routing
+		// policy; a corrected strategy can restart without routing apply.
+		if two {
+			write(body, "--filter-tcp=443 --hostlist=old.txt --lua-desync=fake\n")
+		} else {
+			write(body, "--filter-tcp=443 --hostlist=old.txt --dpi-desync=fake\n")
+		}
+		if err := restart(); err != nil || !osx.ProcRunning(proc) {
+			t.Fatalf("engine-local recovery failed: %v", err)
+		}
+		osx.ProcStop(proc)
 
 		// The panel's stop action clears the saved preference even after
 		// an error has already stopped the actual process.
