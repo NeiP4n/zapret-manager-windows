@@ -185,8 +185,8 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	// Only snapshot.json may be removed; unknown entries block cleanup.
 	// A cleanup failure leaves a recovery location and is never ignored.
 	fail := func(cause error) (string, error) {
-		if cleanupErr := appearanceCleanupRecovery(dir); cleanupErr != nil {
-			return "", &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: dir}
+		if survivor, cleanupErr := appearanceCleanupRecovery(dir); cleanupErr != nil {
+			return "", &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: survivor}
 		}
 		return "", cause
 	}
@@ -226,17 +226,11 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	return dir, nil
 }
 
-// appearanceCleanupRecovery removes only known-owned objects. It never uses
-// recursive path-based removal: an unexpected child must cause an error,
-// leaving recovery material in place for manual inspection.
-func appearanceCleanupRecovery(dir string) error {
-	if err := appearanceSecureRemove(filepath.Join(dir, "snapshot.json")); err != nil && !appearanceIsNotExist(err) {
-		return fmt.Errorf("не удалось удалить файл снимка %s: %w", dir, err)
-	}
-	if err := appearanceSecureRemoveDir(dir); err != nil && !appearanceIsNotExist(err) {
-		return fmt.Errorf("не удалось удалить каталог снимка %s: %w", dir, err)
-	}
-	return nil
+// appearanceCleanupRecovery never destroys the only durable snapshot before
+// deleting its source directory. On error, survivor names the actual retained
+// recovery material: the original directory or a separately stored JSON file.
+func appearanceCleanupRecovery(dir string) (survivor string, err error) {
+	return appearanceCleanupRecoveryPlatform(dir)
 }
 
 // ApplyFileChanges snapshots every target before the first mutation. The
@@ -297,12 +291,12 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 		if retain {
 			return
 		}
-		if cleanupErr := appearanceCleanupRecovery(recovery); cleanupErr != nil {
+		if survivor, cleanupErr := appearanceCleanupRecovery(recovery); cleanupErr != nil {
 			cause := resultErr
 			if cause == nil {
 				cause = fmt.Errorf("операция завершена, но очистка recovery не подтверждена")
 			}
-			resultErr = &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: recovery}
+			resultErr = &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: survivor}
 		}
 	}()
 	attempted := 0

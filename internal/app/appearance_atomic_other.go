@@ -3,6 +3,9 @@
 package app
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -55,3 +58,52 @@ func appearanceIsNotExist(err error) bool { return os.IsNotExist(err) }
 func appearanceSecureRemove(path string) error               { return os.Remove(path) }
 func appearanceEnsureDir(path string) error                  { return os.MkdirAll(path, 0700) }
 func appearanceMkdirTemp(dir, prefix string) (string, error) { return os.MkdirTemp(dir, prefix) }
+
+// Non-Windows dev-mode cleanup also preserves a separately located snapshot
+// until its source recovery directory has been deleted successfully.
+func appearanceCleanupRecoveryPlatform(dir string) (string, error) {
+	store := P("appearance-recovery-preserved")
+	if err := appearanceEnsureDir(store); err != nil {
+		return dir, fmt.Errorf("create recovery escrow: %w", err)
+	}
+
+	src := filepath.Join(dir, "snapshot.json")
+	staged := ""
+	fi, err := os.Lstat(src)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return dir, err
+		}
+	} else {
+		if !fi.Mode().IsRegular() {
+			return dir, fmt.Errorf("unsafe recovery snapshot: %s", src)
+		}
+		if err := GuardAppearancePath(src); err != nil {
+			return dir, err
+		}
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return dir, err
+		}
+		staged = filepath.Join(store, "snapshot-"+hex.EncodeToString(nonce[:])+".json")
+		if err := GuardAppearancePath(staged); err != nil {
+			return dir, err
+		}
+		if err := os.Rename(src, staged); err != nil {
+			return dir, err
+		}
+	}
+
+	if err := appearanceSecureRemoveDir(dir); err != nil && !appearanceIsNotExist(err) {
+		if staged != "" {
+			return staged, fmt.Errorf("remove recovery directory: %w", err)
+		}
+		return dir, fmt.Errorf("remove empty recovery directory: %w", err)
+	}
+	if staged != "" {
+		if err := appearanceSecureRemove(staged); err != nil {
+			return staged, fmt.Errorf("remove saved recovery snapshot: %w", err)
+		}
+	}
+	return "", nil
+}
