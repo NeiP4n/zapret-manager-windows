@@ -2,7 +2,7 @@
 // Zapret Manager for Windows — panel core: API, navigation, jobs, dialogs, small UI helpers.
 
 const ZM = {
-  pages: {}, order: [], cur: null, timer: null, theme: 'auto', dash: null,
+  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themeSet: false, dash: null,
 
   page(id, def) { this.pages[id] = def; this.order.push(id); },
 
@@ -199,13 +199,23 @@ const ZM = {
         h += `<a href="#${id}" class="${this.cur === id ? 'on' : ''}">${esc(p.title)}${st ? `<span class="dot ${st}"></span>` : ''}</a>`;
       }
     }
-    document.getElementById('nav').innerHTML = h;
+    const nav = document.getElementById('nav');
+    const focused = nav.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
+    nav.innerHTML = h;
+    if (focused) {
+      const link = Array.from(nav.querySelectorAll('a')).find(a => a.getAttribute('href') === focused);
+      if (link) link.focus({ preventScroll: true });
+    }
   },
 
   async go(id) {
     if (!this.pages[id]) id = 'dash';
     this.cur = id;
-    document.getElementById('side').classList.remove('open');
+    const side = document.getElementById('side');
+    const burger = document.getElementById('burger');
+    if (side.classList.contains('open') && side.contains(document.activeElement)) burger.focus();
+    side.classList.remove('open');
+    burger.setAttribute('aria-expanded', 'false');
     document.getElementById('title').textContent = this.pages[id].title;
     this.nav();
     const el = document.getElementById('page');
@@ -236,6 +246,7 @@ const ZM = {
   },
 
   async pollDash() {
+    const revision = this.themeRevision;
     try {
       this.dash = await this.api('status');
       this.nav();
@@ -245,30 +256,73 @@ const ZM = {
       if (this.self && this.self.newer) ver.innerHTML = `<button class="btn sm pri" data-selfupd="1" title="Обновить Zapret Manager">↑ ${esc(this.self.latest)}</button>`;
       else ver.textContent = 'v' + this.dash.sys.version + (this.dash.sys.dev ? ' · dev' : '');
       if (!this.selfChecked) { this.selfChecked = true; this.api('self_check').then(r => { this.self = r; this.nav(); if (r.newer) { this.pollDash(); if (this.cur === 'dash') this.refresh(); } }).catch(() => {}); }
-      if (this.theme !== this.dash.theme && !this.themeSet) this.applyTheme(this.dash.theme);
+      // Ignore a status request that overlaps a manual theme write.
+      if (!this.themeSet && revision === this.themeRevision && ZMTheme.valid(this.dash.theme) && this.serverTheme !== this.dash.theme) {
+        this.serverTheme = this.dash.theme;
+        this.applyTheme(this.serverTheme);
+      }
       const p = this.pages[this.cur];
       if (p && p.live) p.live(this.dash);
     } catch (e) { /* shown elsewhere */ }
   },
 
+  syncThemeControls() {
+    for (const id of ['themeBtn', 'skin']) {
+      const el = document.getElementById(id);
+      if (el) el.value = this.theme;
+    }
+  },
+
   applyTheme(t) {
-    this.theme = t || 'auto';
-    const r = document.documentElement;
-    if (this.theme === 'ultrakill') { r.setAttribute('data-skin', 'ultrakill'); r.setAttribute('data-theme', 'dark'); }
-    else { r.removeAttribute('data-skin'); if (this.theme === 'auto') r.removeAttribute('data-theme'); else r.setAttribute('data-theme', this.theme); }
-    try { localStorage.setItem('zm-theme', this.theme); } catch (e) {}
+    this.theme = ZMTheme.valid(t) ? t : 'dark';
+    ZMTheme.paint(this.theme);
+    ZMTheme.save(this.theme);
+    this.syncThemeControls();
+  },
+
+  async selectTheme(t) {
+    if (!ZMTheme.valid(t) || this.themeSet) {
+      this.syncThemeControls();
+      return false;
+    }
+    const previous = this.theme;
+    this.themeSet = true;
+    this.themeRevision++;
+    this.applyTheme(t);
+    try {
+      await this.api('ui_theme_set', { theme: t });
+      this.serverTheme = t;
+      this.toast('Тема: ' + { dark: 'Тёмная', light: 'Светлая', auto: 'Системная', ultrakill: 'ULTRAKILL' }[t]);
+      return true;
+    } catch (e) {
+      this.applyTheme(previous);
+      this.toast('Не удалось сохранить тему: ' + e.message, 'err');
+      return false;
+    } finally {
+      this.themeSet = false;
+      this.themeRevision++;
+    }
   },
 
   start() {
-    const r0 = document.documentElement;
-    this.theme = r0.getAttribute('data-skin') || r0.getAttribute('data-theme') || 'auto';
-    document.getElementById('burger').onclick = () => document.getElementById('side').classList.toggle('open');
-    document.getElementById('themeBtn').onclick = () => {
-      const next = { auto: 'light', light: 'dark', dark: 'ultrakill', ultrakill: 'auto' }[this.theme] || 'auto';
-      this.themeSet = true;
-      this.applyTheme(next);
-      this.toast('Стиль: ' + { auto: 'Claude, как в системе', light: 'Claude, светлый', dark: 'Claude, тёмный', ultrakill: 'ULTRAKILL' }[next]);
-      this.api('ui_theme_set', { theme: next }).catch(() => {});
+    const side = document.getElementById('side');
+    const burger = document.getElementById('burger');
+    const themeControl = document.getElementById('themeBtn');
+    this.syncThemeControls();
+    burger.onclick = () => {
+      const open = side.classList.toggle('open');
+      burger.setAttribute('aria-expanded', String(open));
+      if (open) (side.querySelector('#nav a.on') || side.querySelector('#nav a') || themeControl).focus();
+    };
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && side.classList.contains('open') && document.getElementById('modal').hidden) {
+        side.classList.remove('open');
+        burger.setAttribute('aria-expanded', 'false');
+        burger.focus();
+      }
+    });
+    themeControl.onchange = async () => {
+      if (await this.selectTheme(themeControl.value) && this.cur === 'system') this.refresh();
     };
     document.addEventListener('click', e => {
       const b = e.target.closest('[data-act]');

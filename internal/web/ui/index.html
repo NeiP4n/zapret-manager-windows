@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zapret Manager</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23c96442'/%3E%3Cpath d='M9 10h14L9 22h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -17,13 +18,20 @@
     <nav id="nav"></nav>
     <div class="uk-portrait"></div>
     <div class="zm-side-foot">
-      <button class="zm-theme" id="themeBtn" title="Тема оформления">◐</button>
+      <label class="zm-theme-label" for="themeBtn">Тема
+        <select class="zm-theme" id="themeBtn" aria-label="Тема оформления">
+          <option value="dark" selected>Тёмная</option>
+          <option value="light">Светлая</option>
+          <option value="auto">Системная</option>
+          <option value="ultrakill">ULTRAKILL</option>
+        </select>
+      </label>
       <span id="ver"></span>
     </div>
   </aside>
   <main class="zm-main">
     <header class="zm-top">
-      <button class="zm-burger" id="burger" aria-label="Меню">☰</button>
+      <button class="zm-burger" id="burger" aria-label="Меню" aria-controls="side" aria-expanded="false">☰</button>
       <h1 id="title">Дашборд</h1>
       <div class="zm-top-right" id="topJobs"></div>
     </header>

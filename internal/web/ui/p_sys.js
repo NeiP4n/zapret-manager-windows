@@ -4,7 +4,7 @@ ZM.page('system', {
   title: 'Система',
   async render() {
     const [s, i] = await Promise.all([ZM.api('system_status'), ZM.api('sysinfo')]);
-    const skins = [['auto', 'Claude · как в системе'], ['light', 'Claude · светлый'], ['dark', 'Claude · тёмный'], ['ultrakill', 'ULTRAKILL']];
+    const skins = [['dark', 'Тёмная'], ['light', 'Светлая'], ['auto', 'Системная'], ['ultrakill', 'ULTRAKILL']];
     return `${selfBanner()}<div class="zm-cards c2">
       ${card('Компьютер', `<div class="kv">
         <span>Система</span><span>${esc(i.os)} ${esc(i.build)}</span><span>Имя</span><span>${esc(i.host)}</span>
@@ -18,9 +18,9 @@ ZM.page('system', {
         ${tog('q', 'Блокировать QUIC (UDP 443 и 80)', 'Браузеры перейдут с QUIC на TCP, который обрабатывает Zapret. Правила «ZM Block…» в брандмауэре Windows', s.quic_blocked, 'quic')}
         ${tog('v6', 'IPv6 в Zapret', 'Включайте, только если провайдер даёт рабочий IPv6', s.ipv6_enabled, 'ipv6')}
         ${tog('ex', 'Expert mode', 'Разрешает одновременно Zapret и Zapret2 и прочие опасные сочетания', s.expert_mode, 'expert')}`)}
-      ${card('Оформление', `${field('Стиль интерфейса', sel('skin', skins, s.theme || 'auto', 'skin'))}
+      ${card('Оформление', `${field('Стиль интерфейса', sel('skin', skins, ZM.theme, 'skin'))}
         <p class="hint">ULTRAKILL — интерфейс в стиле меню игры: тёмные терминальные карточки, красные заголовки, шкала стиля D → ULTRAKILL и HUD здоровья.</p>
-        ${s.theme === 'ultrakill' ? await artSlots() : ''}
+        ${ZM.theme === 'ultrakill' ? await artSlots() : ''}
         ${await stylePresetsHtml()}`)}
       ${card('Зеркало GitHub', `<p class="hint">Если github.com и raw.githubusercontent.com открываются медленно или не открываются, загрузки пойдут через прокси-зеркало.</p>
         ${field('Источник загрузок', sel('mir', s.mirrors.map(m => [m.ID, m.Name]), s.mirror))}
@@ -91,9 +91,25 @@ ZM.page('system', {
     async psave() {
       const name = (document.getElementById('presetName').value || '').trim();
       if (!name) return ZM.toast('Укажите имя профиля стиля', 'err');
+      // A new browser may display dark while the legacy service setting is
+      // still "auto". Persist the visible style before taking its snapshot.
+      if (ZM.serverTheme !== ZM.theme && !await ZM.selectTheme(ZM.theme)) return;
       if (await ZM.call('style_preset_save', { name }, { ok: 'Профиль стиля сохранён', reload: false })) ZM.refresh();
     },
-    async papply(b) { await ZM.call('style_preset_apply', { name: b.dataset.name }, { title: 'Применение профиля стиля', mode: 'auto' }); },
+    async papply(b) {
+      const name = b.dataset.name;
+      if (!await ZM.call('style_preset_apply', { name }, { title: 'Применение профиля стиля', mode: 'auto', reload: false })) return;
+      const r = await ZM.api('style_preset_list').catch(() => null);
+      const active = ((r && r.items) || []).find(p => p.name === name && p.active);
+      // An explicitly applied auto preset must restore system mode even if
+      // the service was already at its legacy auto default.
+      if (active && ZMTheme.valid(active.theme) && !ZM.themeSet) {
+        ZM.themeRevision++;
+        ZM.serverTheme = active.theme;
+        ZM.applyTheme(active.theme);
+      }
+      ZM.refresh();
+    },
     async pdel(b) {
       if (!await ZM.confirm('Удалить профиль стиля?', 'Профиль «' + b.dataset.name + '» и его копии картинок будут удалены. Текущее оформление не изменится.', 'Удалить', true)) return;
       if (await ZM.call('style_preset_delete', { name: b.dataset.name }, { ok: 'Профиль стиля удалён', reload: false })) ZM.refresh();
@@ -113,7 +129,7 @@ ZM.page('system', {
     quic(b) { ZM.call('quic_toggle', {}, { ok: b.checked ? 'QUIC заблокирован' : 'QUIC разблокирован' }); },
     ipv6() { ZM.call('ipv6_toggle', {}, { ok: 'Готово' }); },
     expert() { ZM.call('expert_toggle', {}, { ok: 'Готово' }); },
-    async skin(b) { ZM.themeSet = true; ZM.applyTheme(b.value); await ZM.api('ui_theme_set', { theme: b.value }).catch(() => {}); ZM.refresh(); },
+    async skin(b) { if (await ZM.selectTheme(b.value)) ZM.refresh(); },
     mirror() { ZM.call('mirror_set', { id: val('mir') }, { ok: 'Источник загрузок изменён' }); },
     log(b) { logViewer(b.dataset.n); },
     async vers(b) { b.disabled = true; try { const r = await ZM.api('versions', { refresh: true }); ZM.versCache = r.items; document.getElementById('vers').innerHTML = versTable(r.items); } catch (e) { ZM.toast(e.message, 'err'); } b.disabled = false; },
