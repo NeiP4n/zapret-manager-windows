@@ -39,9 +39,12 @@ func foreignIpsetArg() (string, error) {
 		if mode != "" {
 			return "", errScopeInvalid
 		}
-		if err := app.WriteText(path, ""); err != nil {
-			return "", fmt.Errorf("не удалось создать исключения Zapret: %w", err)
+		// A standalone preview may omit an unpublished exclusion.
+		// Never create a policy file from a builder/validator.
+		if appliedPolicy.Load() != nil {
+			return "", errScopeInvalid
 		}
+		return "", nil
 	}
 	return "--ipset-exclude=" + path, nil
 }
@@ -101,7 +104,7 @@ func insertExcludeEverywhere(fields []string, arg string) []string {
 // The protected domain file is optional only when absent, not
 // unreadable. Keep author exclusions and append the manager's own.
 func vpnHostlistExcludeArg() (string, bool, error) {
-	if err := checkPublishedPolicy(); err != nil {
+	if err := checkBuildPolicy(); err != nil {
 		return "", false, err
 	}
 	b, err := os.ReadFile(VPNHostlistExcludePath())

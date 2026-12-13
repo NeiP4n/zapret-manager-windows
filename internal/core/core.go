@@ -35,6 +35,10 @@ func Run(ctx context.Context) error {
 	healPreviousExit()
 	settleHostBooks()
 
+	// Restore only strategy data before exposing APIs. The launch
+	// gate remains closed until routing publishes its first policy.
+	zapret.RecoverTest()
+
 	errc := make(chan error, 1)
 	go func() { errc <- web.Serve(ctx) }()
 	go ctl.Serve() // tray control channel (1.3.6) — every host serves it
@@ -65,7 +69,6 @@ func boot() {
 			app.Logf("boot panic: %v", r)
 		}
 	}()
-	zapret.RecoverTest()
 	if app.S().DirectAll {
 		// «Всё напрямую» (П11) переживает перезапуск службы: компоненты
 		// остаются выключенными, пока пользователь не выключит режим.

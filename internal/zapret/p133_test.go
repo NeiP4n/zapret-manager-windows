@@ -180,6 +180,7 @@ func TestMutateRawRejectsAndRestoresDoh(t *testing.T) {
 // the assertion is that Restart returns the typed error, not a start).
 func TestRestartRejectsMissingFake(t *testing.T) {
 	p1aState(t)
+	publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
 	app.Update(func(s *app.Settings) { s.ZapretEnabled = true })
 	if err := SaveBody([]string{"--filter-tcp=443", "--dpi-desync=fake",
 		"--dpi-desync-fake-tls=" + FK + "tls_clienthello_www_sferum_ru.bin"}); err != nil {

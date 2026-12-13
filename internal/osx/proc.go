@@ -22,7 +22,16 @@ type ProcSpec struct {
 	Args    []string
 	Dir     string
 	Restart bool
+	// BeforeLaunch is checked on the initial launch AND each supervised
+	// relaunch. It must be read-only and must not call ProcStart/ProcStop:
+	// the lifecycle lock is held for the duration of the callback.
+	BeforeLaunch func() error
 }
+
+type launchBlockedError struct { err error }
+
+func (e *launchBlockedError) Error() string { return e.err.Error() }
+func (e *launchBlockedError) Unwrap() error { return e.err }
 
 type proc struct {
 	spec     ProcSpec
@@ -77,6 +86,11 @@ func ProcStart(spec ProcSpec) error {
 }
 
 func (p *proc) launch() error {
+	if p.spec.BeforeLaunch != nil {
+		if err := p.spec.BeforeLaunch(); err != nil {
+			return &launchBlockedError{err: err}
+		}
+	}
 	app.Logf("start %s: %s %s", p.spec.Name, p.spec.Exe, strings.Join(p.spec.Args, " "))
 	if app.Dev && (!app.Exists(p.spec.Exe) || strings.HasSuffix(strings.ToLower(p.spec.Exe), ".exe")) {
 		procMu.Lock()
@@ -186,6 +200,13 @@ func (p *proc) watch() {
 			procMu.Lock()
 			p.lastErr = err.Error()
 			procMu.Unlock()
+			var blocked *launchBlockedError
+			if errors.As(err, &blocked) {
+				// Do not resurrect old arguments after a policy failure.
+				// Only an explicit start with newly validated args may recover.
+				app.Logf("%s: автоперезапуск запрещён: %v", p.spec.Name, err)
+				return
+			}
 		}
 	}
 }

@@ -43,6 +43,10 @@ func TestRouterParity(t *testing.T) {
 		app.Remove(app.StateDir)
 		_ = os.MkdirAll(app.StateDir, 0o755)
 		resetSettings()
+		// Strategy parity exercises actual Restart paths; give the
+		// isolated fixture an explicit valid routing publication.
+		publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
+		t.Cleanup(stopBoth)
 		_ = app.WriteText(youtubeFile(), NormalizePaths(readFile(t, yt)))
 		_ = app.WriteText(flowsealFile(), NormalizePaths(readFile(t, fs)))
 		if gv := os.Getenv("ZM_GV"); gv != "" {

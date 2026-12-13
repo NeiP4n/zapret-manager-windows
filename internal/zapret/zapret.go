@@ -235,7 +235,9 @@ func buildArgs(body []string) ([]string, error) {
 	// The tunnel exclusion lands in EVERY section (1.3.17), so it is
 	// inserted over the whole body stream, where section boundaries
 	// (the --new tokens) are visible — per line they are not.
-	bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	if ipsetArg != "" {
+		bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	}
 	// Partial overlaps need negative selectors in both modes.
 	arg, ok, err := vpnHostlistExcludeArg()
 	if err != nil {
@@ -292,6 +294,14 @@ func restartLocked() error {
 		osx.ProcStop(ProcName)
 		return nil
 	}
+	if err := checkLaunchPolicy(); err != nil {
+		osx.ProcStop(ProcName)
+		if errors.Is(err, errScopeEmpty) {
+			return nil
+		}
+		stopOnPolicyFailure(err)
+		return err
+	}
 	args, err := BuildArgs()
 	if err != nil {
 		osx.ProcStop(ProcName)
@@ -308,7 +318,7 @@ func restartLocked() error {
 		app.Logf("winws не запущен: %v", err)
 		return err
 	}
-	err = startRoutingProcess(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true})
+	err = startRoutingProcess(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true, BeforeLaunch: policyLaunchGuard(false)})
 	if err != nil {
 		osx.ProcStop(ProcName)
 		return err
@@ -340,7 +350,7 @@ func SetEnabled(on bool) error {
 	if err := savedCompatibility(s); err != nil {
 		return err
 	}
-	if err := checkScope(); err != nil {
+	if err := checkLaunchPolicy(); err != nil {
 		stopOnPolicyFailure(err)
 		return err
 	}

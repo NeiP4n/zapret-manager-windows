@@ -45,10 +45,11 @@ func TestInsertExcludeEverywhere(t *testing.T) {
 	}
 }
 
-// НБ1: every body section carrying --ipset= gets its own exclusion, and
-// the file is materialized by the builder itself — validation right
-// after the build (the checkBody path) must not flag it as missing.
+// Every section must get the already-published exclusion. Building
+// arguments must never manufacture missing routing policy files.
 func TestBuildArgsIpsetExcludeMaterialized(t *testing.T) {
+	scopeTestBase(t)
+	publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
 	body := []string{
 		"--wf-tcp=443",
 		"#sec1",
@@ -76,7 +77,7 @@ func TestBuildArgsIpsetExcludeMaterialized(t *testing.T) {
 		t.Fatalf("want 2 ipset sections, got %d: %v", n, args)
 	}
 	if !app.Exists(ForeignExcludePath()) {
-		t.Fatal("exclude file was not materialized by buildArgs")
+		t.Fatal("published exclusion disappeared during build")
 	}
 	if err := validateArgs(args); err != nil {
 		t.Fatalf("validateArgs after build: %v", err)
@@ -86,6 +87,8 @@ func TestBuildArgsIpsetExcludeMaterialized(t *testing.T) {
 // Zapret2 funnel: the same insertion against a multi-token line whose
 // --new is inline at the end.
 func TestBuild2ArgsIpsetExclude(t *testing.T) {
+	scopeTestBase(t)
+	publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
 	body := "--filter-tcp=443 --ipset=ipset-all.txt --new\n--filter-udp=443 --ipset=ipset-all.txt"
 	if err := app.WriteText(body2Path(), body); err != nil {
 		t.Fatal(err)

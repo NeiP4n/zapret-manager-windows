@@ -220,7 +220,9 @@ func build2Args() ([]string, error) {
 	// The tunnel exclusion lands in EVERY section (1.3.17): inserted
 	// over the whole body stream, where the --new boundaries are
 	// visible — per line they are not.
-	bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	if ipsetArg != "" {
+		bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	}
 	// Partial overlaps need negative selectors in both modes.
 	arg, ok, err := vpnHostlistExcludeArg()
 	if err != nil {
@@ -257,6 +259,14 @@ func restart2Locked() error {
 		osx.ProcStop(Proc2Name)
 		return nil
 	}
+	if err := checkLaunchPolicy(); err != nil {
+		osx.ProcStop(Proc2Name)
+		if errors.Is(err, errScopeEmpty) {
+			return nil
+		}
+		stopOnPolicyFailure(err)
+		return err
+	}
 	args, err := build2Args()
 	if err != nil {
 		osx.ProcStop(Proc2Name)
@@ -267,7 +277,7 @@ func restart2Locked() error {
 		stopOnPolicyFailure(err)
 		return err
 	}
-	if err := startRoutingProcess(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {
+	if err := startRoutingProcess(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true, BeforeLaunch: policyLaunchGuard(true)}); err != nil {
 		osx.ProcStop(Proc2Name)
 		return err
 	}
@@ -297,7 +307,7 @@ func SetEnabled2(on bool) error {
 	if err := savedCompatibility(s); err != nil {
 		return err
 	}
-	if err := checkScope(); err != nil {
+	if err := checkLaunchPolicy(); err != nil {
 		stopOnPolicyFailure(err)
 		return err
 	}

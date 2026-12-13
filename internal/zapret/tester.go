@@ -639,6 +639,9 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (*TestResu
 	if !Installed() {
 		return nil, ErrNotInstalled
 	}
+	if err := checkLaunchPolicy(); err != nil {
+		return nil, err
+	}
 	x, err := resolveExtra(mode, extra)
 	if err != nil {
 		return nil, err
@@ -898,9 +901,13 @@ func RecoverTest() {
 	if !app.Exists(p) || app.GetJob("strategy_test") != nil {
 		return
 	}
-	_ = app.CopyFile(p, bodyPath())
+	if err := app.CopyFile(p, bodyPath()); err != nil {
+		app.Logf("zapret: не удалось восстановить стратегию: %v", err)
+		return
+	}
 	app.Remove(p)
-	_ = Restart()
+	// Recovery is data-only. routing.Boot will start the restored
+	// strategy after it has published a fresh, complete policy.
 }
 
 // ---------------- custom strategies for the test (/root/custom_test.txt) ----------------

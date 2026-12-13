@@ -21,8 +21,9 @@ import (
 // maintains the two scope files below (routing's scope.go); the
 // builders here only read them:
 //
-//   - no scope files: no scope — the full strategy (mode «Только
-//     Zapret», or the mode was never chosen);
+//   - after a successful publication, no scope files in an unscoped
+//     mode permit the full strategy (mode «Только Zapret» or legacy);
+//   - before publication, no engine may start in any mode;
 //   - scope files present: the strategy shrinks to the bucket —
 //     sections are kept only when they select by hostlist/ipset, and
 //     their lists are replaced by the scope files;
@@ -111,11 +112,62 @@ func RoutingPolicyHealthy() bool {
 	return p != nil && routingPolicyFailure.Load() == nil && verifyPolicyFiles(p) == nil
 }
 
+var errPolicyNotApplied = errors.New("политика маршрутизации Zapret ещё не применена — дождитесь запуска маршрутизации или примените настройки")
+
+// An empty in-memory publication is never authorization to launch,
+// even if all files from a previous manager process still exist.
 func checkPublishedPolicy() error {
-	if p := appliedPolicy.Load(); p != nil {
-		return verifyPolicyFiles(p)
+	if failed := routingPolicyFailure.Load(); failed != nil {
+		return failed.err
 	}
-	return nil // legacy standalone builder, before routing is initialized
+	p := appliedPolicy.Load()
+	if p == nil {
+		return errPolicyNotApplied
+	}
+	return verifyPolicyFiles(p)
+}
+
+// Offline argument preview and strategy validation are not launches.
+// Before the first apply they may inspect existing files without
+// creating or repairing them. Every actual start uses checkLaunchPolicy.
+func checkBuildPolicy() error {
+	if failed := routingPolicyFailure.Load(); failed != nil {
+		return failed.err
+	}
+	if appliedPolicy.Load() == nil {
+		return nil
+	}
+	return checkPublishedPolicy()
+}
+
+func checkLaunchPolicy() error {
+	if err := checkPublishedPolicy(); err != nil {
+		return err
+	}
+	return checkScope()
+}
+
+// Bind the supervisor's saved arguments to this exact publication.
+// No routing or process lifecycle locks may be acquired by this
+// read-only callback (osx invokes it under procLifeMu).
+func policyLaunchGuard(two bool) func() error {
+	expected := appliedPolicy.Load()
+	return func() error {
+		if expected == nil {
+			return errPolicyNotApplied
+		}
+		if appliedPolicy.Load() != expected {
+			return errScopeInvalid
+		}
+		if err := checkLaunchPolicy(); err != nil {
+			return err
+		}
+		s := app.S()
+		if s.DirectAll || (two && !s.Zapret2Enabled) || (!two && !s.ZapretEnabled) {
+			return errors.New("движок Zapret выключен")
+		}
+		return savedCompatibility(s)
+	}
 }
 
 // Called with routingPolicyStartMu held. A shared file failure must
@@ -222,7 +274,7 @@ func checkScope() error {
 	if failed := routingPolicyFailure.Load(); failed != nil {
 		return failed.err
 	}
-	if err := checkPublishedPolicy(); err != nil {
+	if err := checkBuildPolicy(); err != nil {
 		return err
 	}
 	scoped, hl, ip, err := scopeState()

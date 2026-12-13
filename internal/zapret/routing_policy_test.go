@@ -143,6 +143,7 @@ func TestEngineStartErrorIsLocalAndRecoverable(t *testing.T) {
 	}()
 	appliedPolicy.Store(nil)
 	SetRoutingPolicyError(nil)
+	publishTestPolicy(t, RoutingPolicyFiles{IPExclude: "198.18.0.1/16\n"})
 	app.Update(func(s *app.Settings) {
 		s.Expert, s.DirectAll = true, false
 		s.ZapretEnabled, s.Zapret2Enabled = true, true
