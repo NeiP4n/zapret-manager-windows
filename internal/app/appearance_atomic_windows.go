@@ -5,6 +5,7 @@ package app
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -284,6 +285,45 @@ func appearanceSecureRemove(path string) error {
 		return fmt.Errorf("refusing to delete reparse point %s", path)
 	}
 	return appearanceDeleteHandle(h)
+}
+
+// appearanceSecureRemoveDir opens every ancestor and the leaf directory
+// relative to held Windows directory handles. Reparse-point leaves and
+// ancestors are rejected before NT handle-based disposition.
+func appearanceSecureRemoveDir(path string) error {
+	if err := GuardAppearancePath(path); err != nil {
+		return err
+	}
+	if appearanceBeforeHandleOperation != nil {
+		appearanceBeforeHandleOperation(path)
+	}
+	parent, leaf, err := appearanceOpenParent(path, false)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(parent)
+	h, err := appearanceNTChild(parent, leaf,
+		windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if err := appearanceValidateDirHandle(h); err != nil {
+		return err
+	}
+	if appearanceBeforeAnchoredDirDelete != nil {
+		appearanceBeforeAnchoredDirDelete(path)
+	}
+	return appearanceDeleteHandle(h)
+}
+
+// Test hook fired after securing all directory handles, before disposition.
+var appearanceBeforeAnchoredDirDelete func(string)
+
+func appearanceIsNotExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) || errors.Is(err, windows.STATUS_OBJECT_PATH_NOT_FOUND)
 }
 
 func appearanceEnsureDir(path string) error {

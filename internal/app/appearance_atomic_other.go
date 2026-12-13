@@ -44,6 +44,14 @@ func atomicAppearanceWrite(path string, data []byte, mode fs.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
+func appearanceSecureRemoveDir(path string) error {
+	if err := GuardAppearancePath(path); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+func appearanceIsNotExist(err error) bool { return os.IsNotExist(err) }
+
 func appearanceSecureRemove(path string) error               { return os.Remove(path) }
 func appearanceEnsureDir(path string) error                  { return os.MkdirAll(path, 0700) }
 func appearanceMkdirTemp(dir, prefix string) (string, error) { return os.MkdirTemp(dir, prefix) }

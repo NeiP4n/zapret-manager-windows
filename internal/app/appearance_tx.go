@@ -182,6 +182,14 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	if err != nil {
 		return "", err
 	}
+	// Only snapshot.json may be removed; unknown entries block cleanup.
+	// A cleanup failure leaves a recovery location and is never ignored.
+	fail := func(cause error) (string, error) {
+		if cleanupErr := appearanceCleanupRecovery(dir); cleanupErr != nil {
+			return "", &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: dir}
+		}
+		return "", cause
+	}
 	type entry struct {
 		Path   string
 		Exists bool
@@ -196,16 +204,14 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	for _, s := range snaps {
 		rel, err := filepath.Rel(Base, s.path)
 		if err != nil {
-			os.RemoveAll(dir)
-			return "", err
+			return fail(err)
 		}
 		record.Files = append(record.Files, entry{filepath.ToSlash(rel), s.exists, s.mode, s.data})
 	}
 	for d := range missing {
 		rel, err := filepath.Rel(Base, d)
 		if err != nil {
-			os.RemoveAll(dir)
-			return "", err
+			return fail(err)
 		}
 		record.MissingDirs = append(record.MissingDirs, filepath.ToSlash(rel))
 	}
@@ -215,10 +221,22 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 		err = atomicAppearanceWrite(filepath.Join(dir, "snapshot.json"), b, 0600)
 	}
 	if err != nil {
-		os.RemoveAll(dir)
-		return "", err
+		return fail(err)
 	}
 	return dir, nil
+}
+
+// appearanceCleanupRecovery removes only known-owned objects. It never uses
+// recursive path-based removal: an unexpected child must cause an error,
+// leaving recovery material in place for manual inspection.
+func appearanceCleanupRecovery(dir string) error {
+	if err := appearanceSecureRemove(filepath.Join(dir, "snapshot.json")); err != nil && !appearanceIsNotExist(err) {
+		return fmt.Errorf("не удалось удалить файл снимка %s: %w", dir, err)
+	}
+	if err := appearanceSecureRemoveDir(dir); err != nil && !appearanceIsNotExist(err) {
+		return fmt.Errorf("не удалось удалить каталог снимка %s: %w", dir, err)
+	}
+	return nil
 }
 
 // ApplyFileChanges snapshots every target before the first mutation. The
@@ -242,7 +260,7 @@ func ApplyFileChanges(changes []FileChange, ops FileOps, finish func() error, me
 // ApplyFileChangesWithRollback retains the pre-change recovery material until
 // the required post-write operation (such as service reapply) has succeeded.
 // On failure it restores files first, then compensates the external effect.
-func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, undo func() error, metadata *AppearanceSnapshot) error {
+func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, undo func() error, metadata *AppearanceSnapshot) (resultErr error) {
 	if ops.Write == nil {
 		ops.Write = atomicAppearanceWrite
 	}
@@ -276,10 +294,15 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 	}
 	retain := false
 	defer func() {
-		if !retain {
-			if err := os.RemoveAll(recovery); err != nil {
-				Logf("appearance: cleanup %s: %v", recovery, err)
+		if retain {
+			return
+		}
+		if cleanupErr := appearanceCleanupRecovery(recovery); cleanupErr != nil {
+			cause := resultErr
+			if cause == nil {
+				cause = fmt.Errorf("операция завершена, но очистка recovery не подтверждена")
 			}
+			resultErr = &RecoveryRequiredError{Cause: cause, Rollback: cleanupErr, RecoveryPath: recovery}
 		}
 	}()
 	attempted := 0
@@ -309,7 +332,7 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 		}
 		sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
 		for _, d := range dirs {
-			if err := os.Remove(d); err != nil && !os.IsNotExist(err) {
+			if err := appearanceSecureRemoveDir(d); err != nil && !appearanceIsNotExist(err) {
 				failures = append(failures, fmt.Errorf("%s: %w", d, err))
 			}
 		}
@@ -395,3 +418,7 @@ func WriteAppearanceFile(path string, data []byte) error {
 
 // RemoveAppearanceFile removes by a directory-anchored file handle on Windows.
 func RemoveAppearanceFile(path string) error { return appearanceSecureRemove(path) }
+
+// RemoveAppearanceDir removes one empty owned directory using native Windows
+// handles. No recursive deletion is permitted during appearance rollback.
+func RemoveAppearanceDir(path string) error { return appearanceSecureRemoveDir(path) }

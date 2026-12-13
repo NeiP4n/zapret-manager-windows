@@ -300,6 +300,10 @@ func applyStylePresetExpected(name, expected string) error {
 	return commitAppearance(changes, m.Name, m.Theme, nil)
 }
 
+// Overridable only for deterministic tests; production uses secure native
+// directory-handle deletion and propagates cleanup errors to rollback.
+var removePresetDirectory = app.RemoveAppearanceDir
+
 func deleteStylePreset(name string) error { return deleteStylePresetExpected(name, "") }
 
 func deleteStylePresetExpected(name, expected string) error {
@@ -332,7 +336,7 @@ func deleteStylePresetExpected(name, expected string) error {
 	if strings.EqualFold(st.Active, m.Name) {
 		st.Active = ""
 	}
-	return commitAppearance(changes, st.Active, "", func() error { return os.Remove(dir) })
+	return commitAppearance(changes, st.Active, "", func() error { return removePresetDirectory(dir) })
 }
 
 func registerStylePresets() {
