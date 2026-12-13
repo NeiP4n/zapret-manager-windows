@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
-	"github.com/zapretmanager/zmwin/internal/sysinfo"
 )
 
 // Style presets (1.2.0): named snapshots of the panel's appearance — the
@@ -30,31 +30,25 @@ type stylePresetManifest struct {
 }
 
 type stylePresetState struct {
-	Active string `json:"active,omitempty"` // last applied/saved preset; cleared on manual appearance changes
+	Active   string `json:"active,omitempty"`
+	Revision uint64 `json:"revision,omitempty"`
 }
-
-var stylePresetKV = app.NewKV("style_presets")
 
 func stylePresetsDir() string { return app.P("state", "style_presets") }
 
 func activeStylePreset() string {
-	var st stylePresetState
-	stylePresetKV.Load(&st)
+	st, _ := readAppearanceState()
 	return st.Active
 }
 
-func setActiveStylePreset(name string) {
-	_ = stylePresetKV.Save(stylePresetState{Active: name})
+// Used by existing fixture helpers as well as manual changes.
+func setActiveStylePreset(name string) error {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	return commitAppearance(nil, name, "", nil)
 }
 
-// clearActiveStylePreset drops the "current preset" mark after a manual
-// appearance change (theme switch, art upload/remove/import): the look no
-// longer matches any saved snapshot exactly.
-func clearActiveStylePreset() {
-	if activeStylePreset() != "" {
-		_ = stylePresetKV.Save(stylePresetState{})
-	}
-}
+func clearActiveStylePreset() error { return setActiveStylePreset("") }
 
 var presetTranslit = map[rune]string{
 	'а': "a", 'б': "b", 'в': "v", 'г': "g", 'д': "d", 'е': "e", 'ё': "e",
@@ -113,10 +107,21 @@ func validPresetName(name string) (string, error) {
 			return "", fmt.Errorf("имя профиля содержит недопустимые символы")
 		}
 	}
-	if presetSlug(name) == "" {
+	if presetSlug(name) == "" || !validPresetSlug(presetSlug(name)) {
 		return "", fmt.Errorf("имя профиля должно содержать буквы или цифры")
 	}
 	return name, nil
+}
+
+func validPresetSlug(slug string) bool {
+	if slug == "" || slug != presetSlug(slug) {
+		return false
+	}
+	switch slug {
+	case "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return false
+	}
+	return true
 }
 
 // listStylePresets reads every preset manifest on disk, oldest first.
@@ -144,19 +149,43 @@ func listStylePresets() []stylePresetManifest {
 	return out
 }
 
-func readPresetManifest(dir string) (stylePresetManifest, error) {
+// decodePresetManifest validates ownership, names, extensions and all
+// slot references before a preset can enter the apply/restore path.
+func decodePresetManifest(slug string, b []byte) (stylePresetManifest, error) {
 	var m stylePresetManifest
-	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
-	if err != nil {
+	if err := strictJSON(b, &m); err != nil {
 		return m, err
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
 		return m, err
 	}
-	if m.Name == "" {
-		return m, fmt.Errorf("битый манифест пресета")
+	for k, v := range fields {
+		if string(bytes.TrimSpace(v)) == "null" {
+			return m, fmt.Errorf("нулевое поле манифеста: %s", k)
+		}
+	}
+	name, err := validPresetName(m.Name)
+	if err != nil || name != m.Name || presetSlug(name) != slug || !validPresetSlug(slug) || !themeKnown(m.Theme) || m.Skin != skinForTheme(m.Theme) || m.Created < 0 {
+		return m, fmt.Errorf("битый манифест профиля: %s", slug)
+	}
+	for slot, fn := range m.Files {
+		if _, err := canonicalSlotFile(m.Skin, slot, fn); err != nil {
+			return m, err
+		}
 	}
 	return m, nil
+}
+
+func readPresetManifest(dir string) (stylePresetManifest, error) {
+	if err := safePresetDir(dir); err != nil {
+		return stylePresetManifest{}, err
+	}
+	b, err := regularFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return stylePresetManifest{}, err
+	}
+	return decodePresetManifest(filepath.Base(dir), b)
 }
 
 // findStylePreset locates a preset by its display name (case-insensitive).
@@ -171,6 +200,8 @@ func findStylePreset(name string) (stylePresetManifest, string, error) {
 
 // saveStylePreset snapshots the current appearance under name.
 func saveStylePreset(rawName string) (stylePresetManifest, error) {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
 	name, err := validPresetName(rawName)
 	if err != nil {
 		return stylePresetManifest{}, err
@@ -180,106 +211,128 @@ func saveStylePreset(rawName string) (stylePresetManifest, error) {
 	}
 	theme := app.S().Theme
 	m := stylePresetManifest{Name: name, Theme: theme, Skin: skinForTheme(theme), Created: time.Now().Unix(), Files: map[string]string{}}
+	if !themeKnown(theme) {
+		return stylePresetManifest{}, fmt.Errorf("неизвестная тема")
+	}
 	dir := filepath.Join(stylePresetsDir(), presetSlug(name))
-	if app.Exists(dir) {
-		return stylePresetManifest{}, fmt.Errorf("профиль с похожим именем уже есть — выберите другое имя")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return stylePresetManifest{}, err
-	}
-	fail := func(err error) (stylePresetManifest, error) {
-		_ = os.RemoveAll(dir)
-		return stylePresetManifest{}, err
-	}
-	if m.Skin != "" {
-		for _, slot := range slotIDs(m.Skin) {
-			src := slotFile(m.Skin, slot)
-			if src == "" {
-				continue
-			}
-			b, err := os.ReadFile(src)
-			if err != nil {
-				return fail(err)
-			}
-			fn := filepath.Base(src)
-			if err := app.WriteFileAtomic(filepath.Join(dir, fn), b); err != nil {
-				return fail(err)
-			}
-			m.Files[slot] = fn
+	if fi, err := os.Lstat(dir); err == nil {
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return stylePresetManifest{}, fmt.Errorf("недопустимый каталог профиля")
 		}
+		ents, err := os.ReadDir(dir)
+		if err != nil || len(ents) != 0 {
+			return stylePresetManifest{}, fmt.Errorf("профиль с похожим именем уже есть или недоступен")
+		}
+	} else if !os.IsNotExist(err) {
+		return stylePresetManifest{}, err
 	}
-	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := app.WriteFileAtomic(filepath.Join(dir, "manifest.json"), b); err != nil {
-		return fail(err)
+	var changes []app.FileChange
+	for _, slot := range slotIDs(m.Skin) {
+		src := slotFile(m.Skin, slot)
+		if src == "" {
+			continue
+		}
+		b, err := regularFile(src)
+		if err != nil {
+			return stylePresetManifest{}, err
+		}
+		fn, err := canonicalSlotFile(m.Skin, slot, filepath.Base(src))
+		if err != nil {
+			return stylePresetManifest{}, err
+		}
+		if err := validateSlotImage(fn, b); err != nil {
+			return stylePresetManifest{}, err
+		}
+		changes = append(changes, app.FileChange{Path: filepath.Join(dir, fn), Data: b})
+		m.Files[slot] = fn
 	}
-	setActiveStylePreset(name)
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return stylePresetManifest{}, err
+	}
+	changes = append(changes, app.FileChange{Path: filepath.Join(dir, "manifest.json"), Data: b})
+	if err := commitAppearance(changes, name, "", nil); err != nil {
+		return stylePresetManifest{}, err
+	}
 	return m, nil
 }
 
-// applyStylePreset restores a snapshot: the skin's art slots are made to
-// match the preset exactly (slots absent from the preset are cleared) and
-// the interface style is switched. Runs inside a job (it rewrites files).
 func applyStylePreset(name string) error {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
 	m, dir, err := findStylePreset(name)
 	if err != nil {
 		return err
 	}
-	if !themeKnown(m.Theme) {
-		return fmt.Errorf("в профиле записан неизвестный стиль интерфейса: %s", m.Theme)
-	}
-	if m.Skin != "" {
-		if !skinKnown(m.Skin) {
-			return fmt.Errorf("в профиле записан неизвестный скин: %s", m.Skin)
-		}
-		for _, slot := range slotIDs(m.Skin) {
-			old := slotFile(m.Skin, slot)
-			fn := m.Files[slot]
-			if fn == "" {
-				if old != "" {
-					_ = os.Remove(old)
-				}
-				continue
-			}
-			b, err := os.ReadFile(filepath.Join(dir, filepath.Base(fn)))
+	var changes []app.FileChange
+	// Read and validate ALL source art before changing any live slot.
+	for _, slot := range slotIDs(m.Skin) {
+		fn := m.Files[slot]
+		var b []byte
+		if fn != "" {
+			fn, err = canonicalSlotFile(m.Skin, slot, fn)
 			if err != nil {
-				return fmt.Errorf("файл картинки профиля повреждён: %v", err)
-			}
-			if old != "" {
-				_ = os.Remove(old)
-			}
-			if err := app.WriteFileAtomic(filepath.Join(skinDir(m.Skin), fn), b); err != nil {
 				return err
 			}
+			b, err = regularFile(filepath.Join(dir, fn))
+			if err != nil {
+				return fmt.Errorf("файл картинки профиля повреждён: %w", err)
+			}
 		}
+		c, err := slotChanges(m.Skin, slot, fn, b)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, c...)
 	}
-	sysinfo.SetTheme(m.Theme)
-	setActiveStylePreset(m.Name)
-	return nil
+	return commitAppearance(changes, m.Name, m.Theme, nil)
 }
 
 func deleteStylePreset(name string) error {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
 	m, dir, err := findStylePreset(name)
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
 		return err
 	}
-	if strings.EqualFold(activeStylePreset(), m.Name) {
-		setActiveStylePreset("")
+	var changes []app.FileChange
+	for _, e := range ents {
+		// No recursive removal: preflight every entry and reject unsafe
+		// directories/symlinks before the first deletion.
+		if !e.Type().IsRegular() {
+			return fmt.Errorf("необычный файл в профиле: %s", e.Name())
+		}
+		changes = append(changes, app.FileChange{Path: filepath.Join(dir, e.Name()), Remove: true})
 	}
-	return nil
+	st, err := readAppearanceState()
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(st.Active, m.Name) {
+		st.Active = ""
+	}
+	return commitAppearance(changes, st.Active, "", func() error { return os.Remove(dir) })
 }
 
 func registerStylePresets() {
 	reg("style_preset_list", func(ctx context.Context, a Args) (any, error) {
-		active := activeStylePreset()
+		app.AppearanceMu.Lock()
+		defer app.AppearanceMu.Unlock()
+		st, err := readAppearanceState()
+		if err != nil {
+			return nil, err
+		}
+		active := st.Active
 		items := []M{}
 		for _, m := range listStylePresets() {
 			items = append(items, M{"name": m.Name, "theme": m.Theme, "skin": m.Skin,
 				"created": m.Created, "files": len(m.Files), "active": strings.EqualFold(m.Name, active)})
 		}
-		return M{"items": items, "active": active}, nil
+		return M{"items": items, "active": active, "revision": st.Revision}, nil
 	})
 	reg("style_preset_save", func(ctx context.Context, a Args) (any, error) {
 		m, err := saveStylePreset(a.S("name"))
@@ -289,16 +342,13 @@ func registerStylePresets() {
 		return M{"name": m.Name, "theme": m.Theme, "files": len(m.Files)}, nil
 	})
 	reg("style_preset_apply", func(ctx context.Context, a Args) (any, error) {
-		m, _, err := findStylePreset(a.S("name"))
-		if err != nil {
-			return nil, err
-		}
+		name := a.S("name")
 		return job("style_preset_apply", "Применение профиля стиля", func(j *app.Job) error {
-			j.Say("==> Применяем профиль стиля «%s»", m.Name)
-			if err := applyStylePreset(m.Name); err != nil {
+			j.Say("==> Применяем профиль стиля «%s»", name)
+			if err := applyStylePreset(name); err != nil {
 				return err
 			}
-			j.Say("   ✓ Стиль «%s», картинок восстановлено: %d", m.Theme, len(m.Files))
+			j.Say("   ✓ Профиль «%s» применён", name)
 			return nil
 		})
 	})

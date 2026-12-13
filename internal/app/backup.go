@@ -83,7 +83,7 @@ func backupsDir() string { return P("backups") }
 // the panel token (a credential, and machine-specific), the ACL marker
 // and the events journal are not settings.
 func backupExcluded(rel string) bool {
-	base := pathBase(rel)
+	base := strings.ToLower(strings.ToUpper(pathBase(rel)))
 	return base == "token" || base == ".acl" || base == "events.json" || strings.HasSuffix(base, ".zmtmp")
 }
 
@@ -101,7 +101,7 @@ func inBackupScope(rel string) bool {
 		return false
 	}
 	for _, part := range strings.Split(rel, "/") {
-		if part == ".." || part == "" {
+		if !backupPathPart(part) {
 			return false
 		}
 	}
@@ -114,38 +114,93 @@ func inBackupScope(rel string) bool {
 	return false
 }
 
+// Windows treats case, trailing dots/spaces, devices and ADS specially.
+// Reject these on every platform so archives have identical ownership.
+func backupPathPart(part string) bool {
+	if part == "" || part == "." || part == ".." || strings.TrimRight(part, ". ") != part || strings.ContainsAny(part, `<>:"|?*`) {
+		return false
+	}
+	for _, r := range part {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	stem := strings.ToLower(strings.ToUpper(strings.SplitN(part, ".", 2)[0]))
+	switch stem {
+	case "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³":
+		return false
+	}
+	return true
+}
+
 // scopedFiles lists the configuration files currently on disk, as
 // slash-separated paths relative to Base.
 func scopedFiles() []string {
+	out, _ := scopedFilesChecked()
+	return out
+}
+
+func scopedFilesChecked() ([]string, error) {
 	var out []string
-	root := StateDir
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	root := P("state")
+	if _, err := os.Lstat(root); err == nil {
+		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("символьная ссылка в настройках: %s", p)
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(Base, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if inBackupScope(rel) {
+				out = append(out, rel)
+			}
 			return nil
-		}
-		rel, err := filepath.Rel(Base, p)
+		})
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		rel = filepath.ToSlash(rel)
-		if inBackupScope(rel) {
-			out = append(out, rel)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if fi, err := os.Lstat(P("awg")); err == nil {
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("недопустимый каталог awg")
 		}
-		return nil
-	})
-	if ents, err := os.ReadDir(P("awg")); err == nil {
+		ents, err := os.ReadDir(P("awg"))
+		if err != nil {
+			return nil, err
+		}
 		for _, e := range ents {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
+				if !e.Type().IsRegular() {
+					return nil, fmt.Errorf("не обычный файл awg: %s", e.Name())
+				}
 				out = append(out, "awg/"+e.Name())
 			}
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
 // CreateBackup packs the current configuration into backups\<…>.zmb.
 func CreateBackup(name string, auto bool, reason string) (BackupInfo, error) {
+	AppearanceMu.Lock()
+	defer AppearanceMu.Unlock()
+	return createBackupLocked(name, auto, reason)
+}
+
+func createBackupLocked(name string, auto bool, reason string) (BackupInfo, error) {
 	name = strings.TrimSpace(name)
 	if len([]rune(name)) > 80 {
 		name = string([]rune(name)[:80])
@@ -153,7 +208,10 @@ func CreateBackup(name string, auto bool, reason string) (BackupInfo, error) {
 	if name == "" {
 		name = "Резервная копия"
 	}
-	files := scopedFiles()
+	files, err := scopedFilesChecked()
+	if err != nil {
+		return BackupInfo{}, err
+	}
 	if len(files) == 0 {
 		return BackupInfo{}, fmt.Errorf("нет файлов настроек — сохранять нечего")
 	}
@@ -173,7 +231,7 @@ func CreateBackup(name string, auto bool, reason string) (BackupInfo, error) {
 	for _, rel := range files {
 		data, err := os.ReadFile(filepath.Join(Base, filepath.FromSlash(rel)))
 		if err != nil {
-			continue // a file rotated away mid-pack is not fatal
+			return BackupInfo{}, fmt.Errorf("не удалось прочитать %s: %w", rel, err)
 		}
 		total += int64(len(data))
 		if total > maxBackupTotal {
@@ -206,7 +264,13 @@ func CreateBackup(name string, auto bool, reason string) (BackupInfo, error) {
 // AutoBackup makes a safety copy before a risky action and prunes automatic
 // copies to the newest keepAutoBackups (the router keeps 5).
 func AutoBackup(reason string) error {
-	if _, err := CreateBackup("Автобэкап: "+reason, true, reason); err != nil {
+	AppearanceMu.Lock()
+	defer AppearanceMu.Unlock()
+	return autoBackupLocked(reason)
+}
+
+func autoBackupLocked(reason string) error {
+	if _, err := createBackupLocked("Автобэкап: "+reason, true, reason); err != nil {
 		return err
 	}
 	var autos []BackupInfo
@@ -310,7 +374,32 @@ func ParseBackup(data []byte) (*Backup, error) {
 	var man backupManifest
 	haveMan := false
 	var total int64
+	paths := map[string]string{}
+	dirs := map[string]string{}
 	for _, f := range zr.File {
+		key := strings.ToUpper(f.Name)
+		if _, ok := paths[key]; ok {
+			return nil, fmt.Errorf("повторный путь в копии: %s", f.Name)
+		}
+		if _, ok := dirs[key]; ok {
+			return nil, fmt.Errorf("конфликт файла и каталога: %s", f.Name)
+		}
+		paths[key] = f.Name
+		parts := strings.Split(f.Name, "/")
+		for n := 1; n < len(parts); n++ {
+			dir := strings.Join(parts[:n], "/")
+			k := strings.ToUpper(dir)
+			if _, ok := paths[k]; ok {
+				return nil, fmt.Errorf("конфликт файла и каталога: %s", dir)
+			}
+			if old, ok := dirs[k]; ok && old != dir {
+				return nil, fmt.Errorf("конфликт регистра каталога: %s", dir)
+			}
+			dirs[k] = dir
+		}
+		if !f.Mode().IsRegular() {
+			return nil, fmt.Errorf("не обычный файл в копии: %s", f.Name)
+		}
 		if f.Name == "manifest.json" {
 			rc, err := f.Open()
 			if err != nil {
@@ -318,7 +407,7 @@ func ParseBackup(data []byte) (*Backup, error) {
 			}
 			mb, err := io.ReadAll(io.LimitReader(rc, 64<<10))
 			_ = rc.Close()
-			if err != nil || json.Unmarshal(mb, &man) != nil {
+			if err != nil || len(mb) >= 64<<10 || json.Unmarshal(mb, &man) != nil {
 				return nil, fmt.Errorf("битый манифест копии")
 			}
 			haveMan = true
@@ -395,20 +484,80 @@ func (b *Backup) Diff() []BackupDiff {
 	return out
 }
 
-// Apply writes the archive over the current configuration: files from the
-// copy replace the current ones, scoped files absent from the copy are
-// removed (the preview shows them as «removed»). Callers make an auto-backup
-// first and ReloadSettings afterwards.
+// FileData returns a copy so a preflight validator cannot mutate the archive.
+func (b *Backup) FileData(rel string) ([]byte, bool) {
+	data, ok := b.files[rel]
+	return bytes.Clone(data), ok
+}
+
+// Apply writes a parsed archive transactionally. The settings lock prevents
+// an unrelated Settings update from being lost during a failed restore.
 func (b *Backup) Apply() error {
-	for _, rel := range b.Files() {
-		if err := WriteFileAtomic(filepath.Join(Base, filepath.FromSlash(rel)), b.files[rel]); err != nil {
-			return fmt.Errorf("не удалось записать %s: %v", rel, err)
-		}
+	AppearanceMu.Lock()
+	defer AppearanceMu.Unlock()
+	return b.applyLocked(nil, FileOps{})
+}
+
+// RestoreAppearance validates and prepares appearance metadata under the same
+// lock as every appearance writer. The auto-backup and apply see one state.
+// prepare may supply checked replacement entries (e.g. monotonic revision).
+func (b *Backup) RestoreAppearance(prepare func() (map[string][]byte, error), ops FileOps) error {
+	AppearanceMu.Lock()
+	defer AppearanceMu.Unlock()
+	extra, err := prepare()
+	if err != nil {
+		return err
 	}
-	for _, rel := range scopedFiles() {
-		if _, ok := b.files[rel]; !ok {
-			_ = os.Remove(filepath.Join(Base, filepath.FromSlash(rel)))
-		}
+	if err := autoBackupLocked("перед восстановлением"); err != nil {
+		return fmt.Errorf("автобэкап не удался (%v) — восстановление отменено, ничего не изменено", err)
 	}
+	return b.applyLocked(extra, ops)
+}
+
+func (b *Backup) applyLocked(extra map[string][]byte, ops FileOps) error {
+	setMu.Lock()
+	defer setMu.Unlock()
+	curFiles, err := scopedFilesChecked()
+	if err != nil {
+		return err
+	}
+	incoming := make(map[string][]byte, len(b.files)+len(extra))
+	for p, data := range b.files {
+		incoming[p] = data
+	}
+	for p, data := range extra {
+		if !inBackupScope(p) {
+			return fmt.Errorf("неверный путь восстановления: %s", p)
+		}
+		incoming[p] = data
+	}
+	keys := make([]string, 0, len(incoming))
+	for p := range incoming {
+		keys = append(keys, p)
+	}
+	sort.Strings(keys)
+	var changes []FileChange
+	seen := map[string]string{}
+	for _, rel := range keys {
+		key := strings.ToUpper(rel)
+		if old, ok := seen[key]; ok {
+			return fmt.Errorf("конфликт путей восстановления: %s / %s", old, rel)
+		}
+		seen[key] = rel
+		changes = append(changes, FileChange{Path: filepath.Join(Base, filepath.FromSlash(rel)), Data: incoming[rel]})
+	}
+	for _, rel := range curFiles {
+		if old, ok := seen[strings.ToUpper(rel)]; ok {
+			if old != rel {
+				return fmt.Errorf("конфликт регистра существующего пути: %s / %s", old, rel)
+			}
+			continue
+		}
+		changes = append(changes, FileChange{Path: filepath.Join(Base, filepath.FromSlash(rel)), Remove: true})
+	}
+	if err := ApplyFileChanges(changes, ops, nil, nil); err != nil {
+		return err
+	}
+	cur = nil
 	return nil
 }

@@ -74,9 +74,7 @@ func register() {
 		return M{"lines": osx.TailLog(n, 300)}, nil
 	})
 	reg("ui_theme_set", func(ctx context.Context, a Args) (any, error) {
-		sysinfo.SetTheme(a.S("theme"))
-		clearActiveStylePreset() // a manual style switch no longer matches a saved preset (1.2.0)
-		return nil, nil
+		return nil, setAppearanceTheme(a.S("theme"))
 	})
 
 	// ---------- адаптивное ядро (docs/adaptive-core.md) ----------

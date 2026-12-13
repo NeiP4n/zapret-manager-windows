@@ -73,8 +73,8 @@ func TestFictitiousSkinPresetRoundTrip(t *testing.T) {
 
 	// Арт фиктивного скина + посторонний файл слота вне декларации.
 	sysinfoSetTheme(t, "testtheme")
-	heroA := []byte("fake-hero-A")
-	badgeA := []byte("fake-badge-A")
+	heroA := fixtureArt(t, ".png", 3)
+	badgeA := fixtureArt(t, ".jpg", 4)
 	for name, b := range map[string][]byte{"hero.png": heroA, "badge.jpg": badgeA, "bg.png": []byte("stray")} {
 		if err := app.WriteFileAtomic(filepath.Join(skinDir("testskin"), name), b); err != nil {
 			t.Fatal(err)
