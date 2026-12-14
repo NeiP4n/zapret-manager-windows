@@ -2,6 +2,7 @@ package main
 
 import (
 	_ "embed"
+	"fmt"
 	"os"
 	"runtime"
 	"time"
@@ -15,7 +16,7 @@ import (
 )
 
 // The tray (1.3.6, part D-final): the SAME exe under the hidden `tray`
-// command. Pure WinAPI — a message-only window, one Shell_NotifyIcon
+// command. Pure WinAPI — a hidden top-level window, one Shell_NotifyIcon
 // icon, a six-item menu rebuilt from live facts at every open. The
 // icon exists only while the program works: «Выключить всё» stops the
 // host and the companion leaves with it; a host that dies from outside
@@ -47,6 +48,10 @@ var (
 	procDestroyWindow   = user32.NewProc("DestroyWindow")
 	procCreateIconRes   = user32.NewProc("CreateIconFromResourceEx")
 	procGetModuleHandle = kernel32w.NewProc("GetModuleHandleW")
+	procRegisterMessage = user32.NewProc("RegisterWindowMessageW")
+	procUnregisterClass = user32.NewProc("UnregisterClassW")
+	procKillTimer       = user32.NewProc("KillTimer")
+	procDestroyIcon     = user32.NewProc("DestroyIcon")
 )
 
 const (
@@ -57,9 +62,10 @@ const (
 	wmDestroy         = 0x0002
 	wmQueryEndSession = 0x0011
 
-	nimAdd    = 0
-	nimModify = 1
 	nimDelete = 2
+
+	wsPopup        = 0x80000000
+	wsExToolWindow = 0x80
 
 	nifMessage = 0x1
 	nifIcon    = 0x2
@@ -126,16 +132,21 @@ type msgStruct struct {
 	Private uint32
 }
 
-var tray struct {
-	backend    trayBackend
-	hwnd       uintptr
-	hicon      uintptr
-	started    time.Time
-	deadStreak int
-	transSince time.Time
-	quit       bool
-	iconAdded  bool
+type trayState struct {
+	backend        trayBackend
+	hwnd           uintptr
+	hicon          uintptr
+	started        time.Time
+	deadStreak     int
+	transSince     time.Time
+	quit           bool
+	iconAdded      bool
+	iconAttempted  bool
+	taskbarCreated uint32
 }
+
+var tray trayState
+var trayWindowCallback uintptr
 
 // acquireTrayMutex enforces the single tray instance per session.
 var trayMutex windows.Handle
@@ -143,43 +154,44 @@ var trayMutex windows.Handle
 func acquireTrayMutex() bool {
 	name, _ := windows.UTF16PtrFromString(`Local\ZapretManagerTray`)
 	h, err := windows.CreateMutex(nil, false, name)
-	if err != nil {
-		return false // ERROR_ALREADY_EXISTS or worse: another tray lives
+	if err != nil || h == 0 {
+		// CreateMutex can return a valid handle AND ERROR_ALREADY_EXISTS.
+		// Do not leak it: that would keep the session name alive even
+		// after the real companion exits, blocking the console host.
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		return false
 	}
 	trayMutex = h
 	return true
 }
 
+func releaseTrayMutex() {
+	if trayMutex != 0 {
+		_ = windows.CloseHandle(trayMutex)
+		trayMutex = 0
+	}
+}
+
 func trayHIcon() uintptr {
-	// pick the largest entry from the embedded .ico and build an HICON
-	// from its image blob
-	if len(trayIconData) < 6 {
-		return 0
-	}
-	count := int(trayIconData[4]) | int(trayIconData[5])<<8
-	bestOff, bestSize, bestW := 0, 0, -1
-	for i := 0; i < count; i++ {
-		e := 6 + i*16
-		if e+16 > len(trayIconData) {
-			break
-		}
-		w := int(trayIconData[e])
-		if w == 0 {
-			w = 256
-		}
-		size := int(trayIconData[e+8]) | int(trayIconData[e+9])<<8 | int(trayIconData[e+10])<<16 | int(trayIconData[e+11])<<24
-		off := int(trayIconData[e+12]) | int(trayIconData[e+13])<<8 | int(trayIconData[e+14])<<16 | int(trayIconData[e+15])<<24
-		if w > bestW && off+size <= len(trayIconData) {
-			bestW, bestOff, bestSize = w, off, size
+	// Use a small DIB from the embedded tray.ico first, rather than
+	// always decoding its largest (PNG) image. Try the other entries
+	// if the preferred image cannot be loaded by this shell.
+	for _, image := range trayIconResources(trayIconData) {
+		// CreateIconFromResourceEx requires DWORD-aligned resource bits.
+		// The offset of an image inside an ICO need not be aligned.
+		aligned := make([]uint32, (len(image)+3)/4)
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&aligned[0])), len(aligned)*4), image)
+		h, _, _ := procCreateIconRes.Call(
+			uintptr(unsafe.Pointer(&aligned[0])), uintptr(len(image)),
+			1, 0x00030000, 0, 0, 0)
+		runtime.KeepAlive(aligned)
+		if h != 0 {
+			return h
 		}
 	}
-	if bestSize == 0 {
-		return 0
-	}
-	h, _, _ := procCreateIconRes.Call(
-		uintptr(unsafe.Pointer(&trayIconData[bestOff])), uintptr(bestSize),
-		1, 0x00030000, 0, 0, 0)
-	return h
+	return 0
 }
 
 func trayNID() *notifyIconData {
@@ -201,6 +213,33 @@ func trayNotify(cmd uint32) bool {
 	return r != 0
 }
 
+// All registration calls run on the window's OS thread. A successful
+// ADD is not a permanent guarantee: Explorer can discard its icons.
+func traySyncIcon(shellRecreated bool) {
+	if tray.quit || tray.hwnd == 0 {
+		return
+	}
+	if tray.hicon == 0 {
+		tray.hicon = trayHIcon()
+		if tray.hicon == 0 {
+			if !tray.iconAttempted {
+				app.Logf("tray: не удалось загрузить tray.ico; повторим")
+			}
+			tray.iconAttempted = true
+			tray.iconAdded = false
+			return
+		}
+	}
+	wasAdded := tray.iconAdded
+	tray.iconAdded = syncTrayRegistration(wasAdded, shellRecreated, trayNotify)
+	if tray.iconAdded && (!wasAdded || shellRecreated) {
+		app.Logf("tray: значок зарегистрирован")
+	} else if !tray.iconAdded && (!tray.iconAttempted || wasAdded) {
+		app.Logf("tray: Shell_NotifyIcon не зарегистрировал значок; повторим")
+	}
+	tray.iconAttempted = true
+}
+
 func trayQuit() {
 	if tray.quit {
 		return
@@ -211,13 +250,17 @@ func trayQuit() {
 }
 
 func trayPoll() {
-	// A companion spawned while the shell itself is still coming up
-	// (logon race, or the service-side spawn in 1.3.7) can miss its
-	// first Shell_NotifyIcon ADD — the icon then never appears even
-	// though the process lives. Retry the ADD on the poll until the
-	// shell takes it.
-	if !tray.iconAdded {
-		tray.iconAdded = trayNotify(nimAdd)
+	// MODIFY also detects a lost icon if the elevated window missed
+	// the shell broadcast. Retry ADD while Explorer is unavailable.
+	traySyncIcon(false)
+	if _, direct := tray.backend.(directBackend); direct {
+		// This tray belongs to the host itself. During a slow core
+		// boot the panel may not answer yet; do not mistake that for
+		// a dead host and remove its only icon.
+		if app.ExitRequested() {
+			trayQuit()
+		}
+		return
 	}
 	svc := osx.ServiceState(app.ServiceName)
 	up := panelUp()
@@ -345,6 +388,12 @@ func trayShowMenu() {
 }
 
 func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
+	if tray.taskbarCreated != 0 && m == tray.taskbarCreated {
+		// Explorer recreated the taskbar (or changed primary DPI).
+		// Treat any previous ADD as stale, and register immediately.
+		traySyncIcon(true)
+		return 0
+	}
 	switch m {
 	case trayCallbackMsg:
 		if l == wmRButtonUp || l == wmContextMenu {
@@ -367,78 +416,135 @@ func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
 		}
 		return 1
 	case wmDestroy:
-		procPostQuitMsg.Call(0)
+		if !tray.quit {
+			procPostQuitMsg.Call(0)
+		}
 		return 0
 	}
 	r, _, _ := procDefWindowProc.Call(hwnd, uintptr(m), w, l)
 	return r
 }
 
-func trayLoop(b trayBackend) {
-	// 1.3.16: the tray is the program's permanent resident in the
-	// user's session — the right place to tell the shell once per
-	// version that the exe's icon changed (updated installs kept the
-	// generic placeholder from the icon cache otherwise).
-	osx.RefreshIconCacheOnce(app.ExePath(), app.Version)
-	tray.backend = b
-	tray.started = time.Now()
+func trayLoop(b trayBackend) error {
+	tray = trayState{backend: b, started: time.Now()}
+	taskbarName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	msg, _, msgErr := procRegisterMessage.Call(uintptr(unsafe.Pointer(taskbarName)))
+	tray.taskbarCreated = uint32(msg)
+	if msg == 0 {
+		app.Logf("tray: RegisterWindowMessageW(TaskbarCreated): %v; используем опрос", msgErr)
+	}
 	hinst, _, _ := procGetModuleHandle.Call(0)
 	className, _ := windows.UTF16PtrFromString("ZapretManagerTray")
+	if trayWindowCallback == 0 {
+		trayWindowCallback = windows.NewCallback(trayWndProc)
+	}
 	wc := &wndClassEx{
-		LpfnWndProc:   windows.NewCallback(trayWndProc),
+		LpfnWndProc:   trayWindowCallback,
 		HInstance:     hinst,
 		LpszClassName: className,
 	}
 	wc.CbSize = uint32(unsafe.Sizeof(*wc))
-	procRegisterClassEx.Call(uintptr(unsafe.Pointer(wc)))
-	hwndMessage := uintptr(^uintptr(2)) // HWND_MESSAGE = (HWND)-3
+	atom, _, err := procRegisterClassEx.Call(uintptr(unsafe.Pointer(wc)))
+	if atom == 0 {
+		return fmt.Errorf("RegisterClassExW: %v", err)
+	}
+	defer func() {
+		procUnregisterClass.Call(uintptr(unsafe.Pointer(className)), hinst)
+		runtime.KeepAlive(className)
+	}()
+	// HWND_MESSAGE windows do not receive broadcast messages. An
+	// unshown top-level tool window receives TaskbarCreated and the
+	// existing end-session messages without a visible window/button.
 	title, _ := windows.UTF16PtrFromString("Zapret Manager")
-	hwnd, _, _ := procCreateWindowEx.Call(0, uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(title)), 0, 0, 0, 0, 0, hwndMessage, 0, hinst, 0)
+	hwnd, _, err := procCreateWindowEx.Call(wsExToolWindow, uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(title)), wsPopup, 0, 0, 0, 0, 0, 0, hinst, 0)
 	if hwnd == 0 {
-		return
+		return fmt.Errorf("CreateWindowExW: %v", err)
 	}
 	tray.hwnd = hwnd
-	tray.hicon = trayHIcon()
-	tray.iconAdded = trayNotify(nimAdd)
-	procSetTimer.Call(hwnd, 1, 3000, 0)
+	defer func() {
+		tray.quit = true // cleanup must not post a second WM_QUIT
+		procKillTimer.Call(hwnd, 1)
+		trayNotify(nimDelete)
+		procDestroyWindow.Call(hwnd)
+		if tray.hicon != 0 {
+			procDestroyIcon.Call(tray.hicon)
+		}
+		tray.hwnd, tray.hicon = 0, 0
+		tray.iconAdded = false
+	}()
+	timer, _, err := procSetTimer.Call(hwnd, 1, 3000, 0)
+	if timer == 0 {
+		return fmt.Errorf("SetTimer: %v", err)
+	}
+	traySyncIcon(false)
 	var m msgStruct
 	for {
-		r, _, _ := procGetMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if r == 0 || r == ^uintptr(0) { // WM_QUIT or error
-			break
+		r, _, err := procGetMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		switch int32(r) {
+		case -1:
+			return fmt.Errorf("GetMessageW: %v", err)
+		case 0:
+			if tray.quit {
+				return nil
+			}
+			return fmt.Errorf("окно трея завершилось неожиданно")
 		}
 		procTranslateMsg.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMsg.Call(uintptr(unsafe.Pointer(&m)))
 	}
-	trayNotify(nimDelete)
-	procDestroyWindow.Call(hwnd)
 }
 
 // runTray is the companion entry (hidden `tray` command): user
 // session, no elevation, the pipe backend.
 func runTray() int {
 	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if !acquireTrayMutex() {
-		return 0 // another tray already shows the icon
+		return 0 // another tray owns this session's registration
 	}
+	defer releaseTrayMutex()
 	self, _ := os.Executable()
 	if osx.ServiceInstalled() {
 		osx.TrayRunEnsureSelf(self) // Р-14 self-heal of the Run entry
 	}
-	trayLoop(pipeBackend{})
+	// The existing cache refresh may wait for Explorer; do not let
+	// it block the tray's registration and message loop.
+	go osx.RefreshIconCacheOnce(app.ExePath(), app.Version)
+	if err := trayLoop(pipeBackend{}); err != nil {
+		app.Logf("tray: %v", err)
+		return 1
+	}
 	return 0
 }
 
 // startHostTray hosts the tray inside the console process (direct
-// backend): no pipe round-trip for its own icon. If a companion
-// already holds the mutex, the host skips — one icon per session.
+// backend): no pipe round-trip for its own icon. If an old companion
+// holds the session mutex, keep trying until it leaves; never create
+// a second icon and never permanently skip the host's tray.
 func startHostTray() {
 	go func() {
 		runtime.LockOSThread()
-		if !acquireTrayMutex() {
-			return
+		defer runtime.UnlockOSThread()
+		cacheStarted := false
+		waitLogged := false
+		for !app.ExitRequested() {
+			if acquireTrayMutex() {
+				if !cacheStarted {
+					cacheStarted = true
+					go osx.RefreshIconCacheOnce(app.ExePath(), app.Version)
+				}
+				err := trayLoop(directBackend{})
+				releaseTrayMutex()
+				if err == nil {
+					return
+				}
+				app.Logf("tray: %v; повторим запуск трея", err)
+			} else if !waitLogged {
+				waitLogged = true
+				app.Logf("tray: мьютекс сеанса недоступен; ждём освобождения")
+			}
+			time.Sleep(3 * time.Second)
 		}
-		trayLoop(directBackend{})
 	}()
 }

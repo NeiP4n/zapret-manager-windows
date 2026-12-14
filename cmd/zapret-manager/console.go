@@ -186,7 +186,9 @@ func panelUp() bool {
 			return true
 		}
 	}
-	resp, err := http.Get(web.BaseURL() + "/byetube.pac")
+	// The fallback is also used on the tray's message thread.
+	// An unresponsive panel must not block shell recovery forever.
+	resp, err := (&http.Client{Timeout: 800 * time.Millisecond}).Get(web.BaseURL() + "/byetube.pac")
 	if err == nil {
 		resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
