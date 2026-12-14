@@ -116,16 +116,16 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 		if !strings.Contains(cfgText, "MATCH,VPN") {
 			t.Fatal("test did not reach VPN default config generation")
 		}
-		early := strings.Index(cfgText, "AND,((DOMAIN-SUFFIX,zap.example.com),(NOT,((DOMAIN-SUFFIX,direct.example.com)))),DIRECT")
+		early := strings.Index(cfgText, "DOMAIN-SUFFIX,zap.example.com,DIRECT")
 		vpn := strings.Index(cfgText, "DOMAIN-SUFFIX,zap.example.com,VPN")
 		if early < 0 || vpn < 0 || early >= vpn {
-			t.Fatalf("effective Zapret scope did not precede the VPN overlap: %s", cfgText)
+			t.Fatalf("explicit Zapret destination did not precede VPN: %s", cfgText)
+		}
+		if got := app.ReadText(zapret.VPNHostlistExcludePath()); got != "direct.example.com\nvpn.example.com\n" {
+			t.Fatalf("overlapping VPN exclusion vetoes Zapret or unrelated protection was lost: %q", got)
 		}
 		if got := app.ReadText(zapret.ScopeHostlistPath()); got != "zap.example.com\n" {
 			t.Fatalf("unexpected scope: %q", got)
-		}
-		if got := app.ReadText(zapret.VPNHostlistExcludePath()); got != "direct.example.com\n" {
-			t.Fatalf("priority scope vetoed or Direct exclusion lost: %q", got)
 		}
 
 		// Losing a required exclusion after a successful apply is a

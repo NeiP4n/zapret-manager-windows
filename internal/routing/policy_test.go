@@ -24,8 +24,8 @@ func TestProtectedScopeOverlap(t *testing.T) {
 	if strings.Join(hd, ",") != "direct.example.com,vpn.example.com" || len(hn) != 3 {
 		t.Fatalf("partial overlaps must also be excluded: %v %v", hd, hn)
 	}
-	// The generated VPN-default policy now promotes the explicit
-	// Zapret scope, but still removes fully covered Direct destinations.
+	// An explicit Zapret assignment wins even with no VPN servers,
+	// while Direct destinations must still be excluded from winws.
 	c := Config{TrafficMode: TrafficModeVPN, VPN: VPNConfig{Buckets: bk}}
 	d, n = zapretScopeContent(c)
 	if !slices.Contains(d, "vpn.example.com") || !slices.Contains(n, "203.0.113.5/32") ||
@@ -74,8 +74,15 @@ func TestPolicyPriorityAndDefault(t *testing.T) {
 				continue
 			}
 			v, d, z := indexOf(rules, "DOMAIN-SUFFIX,vpn.example.com,VPN"), indexOf(rules, "DOMAIN-SUFFIX,direct.example.com,DIRECT"), indexOf(rules, "DOMAIN-SUFFIX,zap.example.com,DIRECT")
-			if v < 0 || !(v < d && d < z) {
-				t.Fatalf("wrong priority: %v", rules)
+			if v < 0 || d < 0 || z < 0 {
+				t.Fatalf("missing bucket rule: %v", rules)
+			}
+			if dns == "fake-ip" {
+				if !(d < v && z < v) {
+					t.Fatalf("Zapret destinations must precede VPN: %v", rules)
+				}
+			} else if !(v < d && d < z) {
+				t.Fatalf("unsupported redir-host must retain protected priority: %v", rules)
 			}
 			want, defaultRoute := "MATCH,DIRECT", "напрямую"
 			if mode == TrafficModeVPN {
@@ -91,14 +98,9 @@ func TestPolicyPriorityAndDefault(t *testing.T) {
 				"zap.example.com": "Zapret", "other.example.com": defaultRoute,
 				"203.0.113.5": "VPN", "192.0.2.5": "напрямую", "192.0.2.200": "Zapret",
 			}
-			if mode == TrafficModeVPN && dns == "fake-ip" {
+			if dns == "fake-ip" {
 				expectedRoutes["vpn.example.com"] = "Zapret"
 				expectedRoutes["203.0.113.5"] = "Zapret"
-				priority := zapretPriorityRules(c)
-				if len(priority) != 2 || indexOf(rules, priority[0]) < 0 ||
-					indexOf(rules, priority[1]) < 0 || indexOf(rules, priority[1]) >= v {
-					t.Fatalf("effective scope must precede VPN: %v", rules)
-				}
 			}
 			for host, expected := range expectedRoutes {
 				if r := ExplainRoute(host); r.Route != expected {
@@ -198,8 +200,12 @@ func TestUnavailableVPNSelectorsRejectOutsideZapretScope(t *testing.T) {
 			d := indexOf(rules, "DOMAIN-SUFFIX,direct.example.com,DIRECT")
 			z := indexOf(rules, "DOMAIN-SUFFIX,zap.example.com,DIRECT")
 			ip := indexOf(rules, "IP-CIDR,203.0.113.0/25,"+target+",no-resolve")
-			if v < 0 || ip < 0 || !(v < d && d < z) {
-				t.Fatalf("protected rule lost priority: %v", rules)
+			if v < 0 || ip < 0 || d < 0 || z < 0 || !(z < v && v < d) {
+				t.Fatalf("wrong priority: %v", rules)
+			}
+			early := indexOf(rules, "IP-CIDR,203.0.113.7/32,DIRECT,no-resolve")
+			if early < 0 || early >= ip {
+				t.Fatalf("explicit Zapret address did not precede VPN: %v", rules)
 			}
 			if groups, ok := m["proxy-groups"].([]M); ok {
 				for _, g := range groups {
@@ -211,8 +217,8 @@ func TestUnavailableVPNSelectorsRejectOutsideZapretScope(t *testing.T) {
 				}
 			}
 			for host, want := range map[string]string{
-				"protected.example.com": "напрямую", "vpn-only.example.net": route,
-				"203.0.113.7": "Zapret", "203.0.113.8": route,
+				"protected.example.com": "напрямую", "203.0.113.7": "Zapret",
+				"vpn-only.example.net": route, "203.0.113.8": route,
 				"default.example.com": route, "direct.example.com": "напрямую", "zap.example.com": "Zapret",
 			} {
 				if r := ExplainRoute(host); r.Route != want {

@@ -562,11 +562,10 @@ func Generate(c Config) (M, error) {
 
 	// VPN page (1.3.0): subscription proxies/groups join the same config,
 	// and the three plain-words buckets become rules right here — after
-	// the global exclusions, before sections and Steer (first match wins,
-	// legacy priority «Через VPN» > «Напрямую» > «Через Zapret»).
-	// In VPN-default mode only explicit Zapret destinations are promoted
-	// ahead of that ordering (Direct still excludes their processing),
-	// not the whole strategy or process entries.
+	// the global exclusions, before sections and Steer (first match wins).
+	// In a supported managed policy the explicit Zapret destinations
+	// go DIRECT ahead of VPN; Direct still excludes them from winws.
+	// Preserve the old ordering for non-Zapret destinations and programs.
 	vpnGroupLive := false
 	if c.VPN.Enabled {
 		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
@@ -576,26 +575,24 @@ func Generate(c Config) (M, error) {
 	}
 	{
 		bk := c.activeBuckets() // switched-off entries give no rules (1.3.13)
-		rules = append(rules, zapretPriorityRules(c)...)
-		targets := []struct {
-			list   string
-			target string
-			on     bool
-		}{
-			{bk.VPN, protectedVPNTarget(vpnGroupLive), true},
-			{bk.Direct, "DIRECT", true},
-			{bk.Zapret, "DIRECT", true},
-		}
-		hasProc := false
-		for _, t := range targets {
-			if !t.on {
-				continue
+		zapretRules, zapretProc := bucketRules(bk.Zapret, "DIRECT")
+		if prioritizeZapretBucket(c) {
+			var late []string
+			for _, rule := range zapretRules {
+				if strings.HasPrefix(rule, "PROCESS-NAME,") {
+					late = append(late, rule) // winws cannot select by process
+				} else {
+					rules = append(rules, rule)
+				}
 			}
-			r, hp := bucketRules(t.list, t.target)
-			rules = append(rules, r...)
-			hasProc = hasProc || hp
+			zapretRules = late
 		}
-		procRules = procRules || hasProc
+		vpnRules, vpnProc := bucketRules(bk.VPN, protectedVPNTarget(vpnGroupLive))
+		directRules, directProc := bucketRules(bk.Direct, "DIRECT")
+		rules = append(rules, vpnRules...)
+		rules = append(rules, directRules...)
+		rules = append(rules, zapretRules...)
+		procRules = procRules || vpnProc || directProc || zapretProc
 	}
 	if procRules {
 		// PROCESS-NAME rules are inert while find-process-mode is off

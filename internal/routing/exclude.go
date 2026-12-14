@@ -34,8 +34,9 @@ import (
 // entry per line. Pure, for tests. The three sources: foreign VPN
 // endpoints, the manager's own tunnel endpoints (already resolved
 // to IPs by the caller — an ipset entry understands only IP/CIDR)
-// and protected bucket addresses (scope.go decides which destinations
-// must stay out of the active Zapret scope).
+// and the protected bucket addresses (scope.go subtracts the
+// explicit priority Zapret scope but keeps Direct and transport
+// exclusions).
 func tunnelExcludeContent(foreign, nodes, bucket []string) string {
 	set := map[string]bool{fakeIPRange: true}
 	for _, s := range foreign {

@@ -22,91 +22,94 @@ import (
 // strategy. Refreshed from Restart(), the funnel of every apply
 // path, next to the tunnel exclusion.
 
-// In generated VPN-default mode the active Zapret destination bucket
-// is an explicit routing assignment, independently of the engine toggle.
-// Only domains/IPs are eligible; Direct exclusions and the existing
-// unsupported-policy constraints still apply. Other modes keep their
-// existing protected VPN priority.
-func prioritizeZapretScope(c Config) bool {
-	if c.TrafficMode != TrafficModeVPN || c.Mixomo.Enabled || c.DNSMode == "redir-host" {
-		return false
-	}
-	bk := c.activeBuckets()
-	if hasProtectedProcess(bk) {
-		return false
-	}
-	domains, ips := bucketDestSets(bk.Zapret)
-	return len(domains)+len(ips) != 0
+// Only a generated fake-IP policy can distinguish the TUN leg from
+// the direct Zapret leg. Keep the existing fail-closed constraints
+// for custom configs, redir-host and protected process selectors.
+func prioritizeZapretBucket(c Config) bool {
+	return c.mode() == "generated" && c.DNSMode != "redir-host" &&
+		!hasProtectedProcess(c.activeBuckets())
 }
 
+// The explicit destination bucket is independent of the engine toggle.
+// Direct exclusions win over Zapret; VPN no longer vetoes a destination
+// assigned to Zapret in a supported managed configuration.
 func zapretScopeContent(c Config) (domains, ips []string) {
 	if c.TrafficMode == TrafficModeDirect {
 		return nil, nil
 	}
-	return scopeDestinations(c.activeBuckets(), !prioritizeZapretScope(c))
+	return scopeDestinations(c.activeBuckets(), !prioritizeZapretBucket(c))
 }
 
-func zapretScopeList(c Config) string {
-	domains, ips := zapretScopeContent(c)
-	return joinScopeLines(append(domains, ips...))
-}
-
-// Include only destinations understood by both routing and winws.
-// PROCESS-NAME retains its legacy routing semantics, not scope priority.
-func zapretDestinationList(c Config) string {
-	domains, nets := bucketDestSets(c.activeBuckets().Zapret)
-	for _, n := range nets {
-		domains = append(domains, n.String())
-	}
-	return joinScopeLines(domains)
-}
-
-// In scoped mode the positive selectors already restrict winws to
-// this destination bucket. A VPN exclusion must not veto that scope.
-// Direct exclusions still apply, and fake-IP/transport exclusions
-// are added independently. Unscoped modes retain both protected sets.
+// In the managed fake-IP policy, remove VPN exclusions that would
+// veto the positive Zapret scope. Keep Direct and transport exclusions
+// and all non-overlapping VPN selectors. CIDR subtraction preserves
+// the remainder of a partially covered VPN prefix. A domain suffix
+// cannot express "parent except child"; the remaining child/sibling
+// routes still follow the earlier generated rules and TUN protection.
 func policyProtectedDestSets(c Config) ([]string, []netip.Prefix) {
-	if prioritizeZapretScope(c) && zapretScopeList(c) != "" {
-		return protectedDestSets(c.activeBuckets(), false)
+	bk := c.activeBuckets()
+	if !prioritizeZapretBucket(c) {
+		return protectedDestSets(bk, true)
 	}
-	return protectedDestSets(c.activeBuckets(), true)
+	directDoms, directNets := bucketDestSets(bk.Direct)
+	vpnDoms, vpnNets := bucketDestSets(bk.VPN)
+	zapDoms, zapIPs := scopeDestinations(bk, false)
+	doms := append([]string(nil), directDoms...)
+	for _, v := range vpnDoms {
+		overlap := false
+		for _, z := range zapDoms {
+			if domainClaimedBy([]string{v}, z) || domainClaimedBy([]string{z}, v) {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			doms = append(doms, v)
+		}
+	}
+	nets := append([]netip.Prefix(nil), directNets...)
+	for _, v := range vpnNets {
+		remaining := []netip.Prefix{v}
+		for _, ip := range zapIPs {
+			z, err := netip.ParsePrefix(ip)
+			if err != nil {
+				continue // scopeDestinations emits only valid masked prefixes
+			}
+			var next []netip.Prefix
+			for _, p := range remaining {
+				next = append(next, subtractPrefix(p, z)...)
+			}
+			remaining = next
+		}
+		nets = append(nets, remaining...)
+	}
+	return sortedUnique(doms), nets
 }
 
-// Convert a nonempty set of compiled bucket rules to a Mihomo logical
-// condition (without the outbound target, retaining no-resolve).
-func anyScopeCondition(rules []string) string {
-	conditions := make([]string, 0, len(rules))
-	for _, rule := range rules {
-		parts := strings.Split(rule, ",")
-		conditions = append(conditions, strings.Join(append(parts[:2], parts[3:]...), ","))
+// subtractPrefix returns p minus cut, without broadening either
+// address family. Both inputs are canonical network prefixes.
+func subtractPrefix(p, cut netip.Prefix) []netip.Prefix {
+	if !p.Overlaps(cut) {
+		return []netip.Prefix{p}
 	}
-	if len(conditions) == 1 {
-		return conditions[0]
-	}
-	return "OR,((" + strings.Join(conditions, "),(") + "))"
-}
-
-// Place the effective Zapret scope ahead of VPN. Where a destination
-// also belongs to Direct, Direct wins (and winws excludes it). Preserve
-// the legacy VPN/Direct order for everything outside the Zapret bucket.
-func zapretPriorityRules(c Config) []string {
-	if !prioritizeZapretScope(c) {
+	if cut.Bits() <= p.Bits() {
 		return nil
 	}
-	rules, _ := bucketRules(zapretScopeList(c), "DIRECT")
-	direct, _ := bucketRules(c.activeBuckets().Direct, "DIRECT")
-	if len(direct) == 0 {
-		return rules
+	bit := p.Bits()
+	addr := p.Addr()
+	var right netip.Addr
+	if addr.Is4() {
+		b := addr.As4()
+		b[bit/8] |= byte(0x80 >> (bit % 8))
+		right = netip.AddrFrom4(b)
+	} else {
+		b := addr.As16()
+		b[bit/8] |= byte(0x80 >> (bit % 8))
+		right = netip.AddrFrom16(b)
 	}
-	destinations, _ := bucketRules(zapretDestinationList(c), "DIRECT")
-	directCondition := anyScopeCondition(direct)
-	priority := []string{fmt.Sprintf("AND,((%s),(%s)),DIRECT",
-		anyScopeCondition(destinations), directCondition)}
-	if len(rules) != 0 {
-		priority = append(priority, fmt.Sprintf("AND,((%s),(NOT,((%s)))),DIRECT",
-			anyScopeCondition(rules), directCondition))
-	}
-	return priority
+	leftPrefix := netip.PrefixFrom(addr, bit+1)
+	rightPrefix := netip.PrefixFrom(right, bit+1)
+	return append(subtractPrefix(leftPrefix, cut), subtractPrefix(rightPrefix, cut)...)
 }
 
 func protectedDestSets(bk VPNBuckets, vpnLive bool) ([]string, []netip.Prefix) {

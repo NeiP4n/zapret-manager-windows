@@ -460,8 +460,8 @@ func bucketHasProg(list, prog string) bool {
 func ExplainRoute(target string) Explain { return ExplainRouteProg(target, "") }
 
 // ExplainRouteProg mirrors Generate step for step (Р-7): global
-// exclusions → private ranges → foreign-VPN rules (B2) → effective
-// Zapret priority scope → legacy buckets by bucketEntry →
+// exclusions → private ranges → foreign-VPN rules (B2) → priority
+// Zapret destinations → remaining buckets by bucketEntry →
 // sections → Steer → default. Direct mode overrides all these routes. The program is optional; sections and Steer
 // judge by address only, so a program-only query answers honestly that
 // the rest depends on the destination.
@@ -501,11 +501,11 @@ func ExplainRouteProg(target, program string) Explain {
 			}
 		}
 	}
-	if prioritizeZapretScope(c) && matchBucket(zapretDestinationList(c), t, ip, "") {
+	if prioritizeZapretBucket(c) && matchBucket(bk.Zapret, t, ip, "") {
 		if matchBucket(bk.Direct, t, ip, "") {
-			r.Route, r.Reason = "напрямую", "пересечение «Через Zapret» и «Напрямую» — DIRECT без Zapret"
+			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN — без Zapret"
 		} else {
-			r.Route, r.Reason = "Zapret", "эффективный список «Через Zapret» — приоритетный DIRECT; обработка при работающем движке, не подтверждение прохождения пакетов"
+			r.Route, r.Reason = "Zapret", "список «Через Zapret» — приоритетный DIRECT; обработка при работающем движке и подходящей стратегии, не подтверждение прохождения пакетов"
 		}
 		return r
 	}
