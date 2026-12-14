@@ -93,7 +93,7 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 		c := routing.Config{TrafficMode: routing.TrafficModeZapret, DNSMode: "fake-ip", Version: "test-simulation"}
 		c.VPN.Enabled = true
 		c.VPN.Subs = []routing.VPNSub{{ID: "policy-api-test", Name: "fixture", Enabled: true}}
-		c.VPN.Buckets = routing.VPNBuckets{Zapret: "zap.example.com", Direct: "direct.example.com", VPN: "vpn.example.com"}
+		c.VPN.Buckets = routing.VPNBuckets{Zapret: "zap.example.com", Direct: "direct.example.com", VPN: "vpn.example.com\nzap.example.com"}
 		write(cachePath, `{"nodes":[{"name":"fixture","proxy":{"type":"vless","server":"192.0.2.99","port":443,"uuid":"11111111-2222-3333-4444-555555555555"}}]}`)
 		if err := app.NewKV("routing").Save(&c); err != nil { t.Fatal(err) }
 		write(body1, "--filter-tcp=443 --hostlist=old.txt --dpi-desync=fake\n")
@@ -112,11 +112,20 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 		if !osx.ProcRunning("mihomo") {
 			t.Fatal("test did not reach simulated mihomo startup")
 		}
-		if !strings.Contains(app.ReadText(mihomoConfig), "MATCH,VPN") {
+		cfgText := app.ReadText(mihomoConfig)
+		if !strings.Contains(cfgText, "MATCH,VPN") {
 			t.Fatal("test did not reach VPN default config generation")
+		}
+		early := strings.Index(cfgText, "AND,((DOMAIN-SUFFIX,zap.example.com),(NOT,((DOMAIN-SUFFIX,direct.example.com)))),DIRECT")
+		vpn := strings.Index(cfgText, "DOMAIN-SUFFIX,zap.example.com,VPN")
+		if early < 0 || vpn < 0 || early >= vpn {
+			t.Fatalf("effective Zapret scope did not precede the VPN overlap: %s", cfgText)
 		}
 		if got := app.ReadText(zapret.ScopeHostlistPath()); got != "zap.example.com\n" {
 			t.Fatalf("unexpected scope: %q", got)
+		}
+		if got := app.ReadText(zapret.VPNHostlistExcludePath()); got != "direct.example.com\n" {
+			t.Fatalf("priority scope vetoed or Direct exclusion lost: %q", got)
 		}
 
 		// Losing a required exclusion after a successful apply is a

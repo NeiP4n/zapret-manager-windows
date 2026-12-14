@@ -22,14 +22,91 @@ import (
 // strategy. Refreshed from Restart(), the funnel of every apply
 // path, next to the tunnel exclusion.
 
-// VPN and Direct take priority over Zapret. Whole overlaps can be
-// removed here; partial overlaps also require negative selectors.
+// In generated VPN-default mode the active Zapret destination bucket
+// is an explicit routing assignment, independently of the engine toggle.
+// Only domains/IPs are eligible; Direct exclusions and the existing
+// unsupported-policy constraints still apply. Other modes keep their
+// existing protected VPN priority.
+func prioritizeZapretScope(c Config) bool {
+	if c.TrafficMode != TrafficModeVPN || c.Mixomo.Enabled || c.DNSMode == "redir-host" {
+		return false
+	}
+	bk := c.activeBuckets()
+	if hasProtectedProcess(bk) {
+		return false
+	}
+	domains, ips := bucketDestSets(bk.Zapret)
+	return len(domains)+len(ips) != 0
+}
+
 func zapretScopeContent(c Config) (domains, ips []string) {
 	if c.TrafficMode == TrafficModeDirect {
 		return nil, nil
 	}
-	// A protected selector remains protected when its VPN is unavailable.
-	return scopeDestinations(c.activeBuckets(), true)
+	return scopeDestinations(c.activeBuckets(), !prioritizeZapretScope(c))
+}
+
+func zapretScopeList(c Config) string {
+	domains, ips := zapretScopeContent(c)
+	return joinScopeLines(append(domains, ips...))
+}
+
+// Include only destinations understood by both routing and winws.
+// PROCESS-NAME retains its legacy routing semantics, not scope priority.
+func zapretDestinationList(c Config) string {
+	domains, nets := bucketDestSets(c.activeBuckets().Zapret)
+	for _, n := range nets {
+		domains = append(domains, n.String())
+	}
+	return joinScopeLines(domains)
+}
+
+// In scoped mode the positive selectors already restrict winws to
+// this destination bucket. A VPN exclusion must not veto that scope.
+// Direct exclusions still apply, and fake-IP/transport exclusions
+// are added independently. Unscoped modes retain both protected sets.
+func policyProtectedDestSets(c Config) ([]string, []netip.Prefix) {
+	if prioritizeZapretScope(c) && zapretScopeList(c) != "" {
+		return protectedDestSets(c.activeBuckets(), false)
+	}
+	return protectedDestSets(c.activeBuckets(), true)
+}
+
+// Convert a nonempty set of compiled bucket rules to a Mihomo logical
+// condition (without the outbound target, retaining no-resolve).
+func anyScopeCondition(rules []string) string {
+	conditions := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		parts := strings.Split(rule, ",")
+		conditions = append(conditions, strings.Join(append(parts[:2], parts[3:]...), ","))
+	}
+	if len(conditions) == 1 {
+		return conditions[0]
+	}
+	return "OR,((" + strings.Join(conditions, "),(") + "))"
+}
+
+// Place the effective Zapret scope ahead of VPN. Where a destination
+// also belongs to Direct, Direct wins (and winws excludes it). Preserve
+// the legacy VPN/Direct order for everything outside the Zapret bucket.
+func zapretPriorityRules(c Config) []string {
+	if !prioritizeZapretScope(c) {
+		return nil
+	}
+	rules, _ := bucketRules(zapretScopeList(c), "DIRECT")
+	direct, _ := bucketRules(c.activeBuckets().Direct, "DIRECT")
+	if len(direct) == 0 {
+		return rules
+	}
+	destinations, _ := bucketRules(zapretDestinationList(c), "DIRECT")
+	directCondition := anyScopeCondition(direct)
+	priority := []string{fmt.Sprintf("AND,((%s),(%s)),DIRECT",
+		anyScopeCondition(destinations), directCondition)}
+	if len(rules) != 0 {
+		priority = append(priority, fmt.Sprintf("AND,((%s),(NOT,((%s)))),DIRECT",
+			anyScopeCondition(rules), directCondition))
+	}
+	return priority
 }
 
 func protectedDestSets(bk VPNBuckets, vpnLive bool) ([]string, []netip.Prefix) {
@@ -166,7 +243,7 @@ func WriteVPNHostlistExclude(c Config) bool {
 }
 
 func bucketHostExcludeContent(c Config) string {
-	doms, _ := protectedDestSets(c.activeBuckets(), true)
+	doms, _ := policyProtectedDestSets(c)
 	return joinScopeLines(doms)
 }
 
@@ -209,13 +286,17 @@ func removeScopeFile(path string) (bool, error) {
 	return true, nil
 }
 
+func hasProtectedProcess(bk VPNBuckets) bool {
+	_, directProc := bucketRules(bk.Direct, "DIRECT")
+	_, vpnProc := bucketRules(bk.VPN, "VPN")
+	return directProc || vpnProc
+}
+
 // Packet filters cannot distinguish a PROCESS-NAME or a redir-host
 // TUN leg from the same real destination on the direct interface.
 func zapretPolicyConstraint(c Config) error {
 	bk := c.activeBuckets()
-	_, directProc := bucketRules(bk.Direct, "DIRECT")
-	_, vpnProc := bucketRules(bk.VPN, "VPN")
-	if directProc || vpnProc {
+	if hasProtectedProcess(bk) {
 		return fmt.Errorf("Zapret остановлен: исключение PROCESS-NAME в списках «Напрямую»/«Через VPN» нельзя точно применить в winws")
 	}
 	if c.mode() == "mixomo" {

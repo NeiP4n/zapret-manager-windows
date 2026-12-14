@@ -563,7 +563,10 @@ func Generate(c Config) (M, error) {
 	// VPN page (1.3.0): subscription proxies/groups join the same config,
 	// and the three plain-words buckets become rules right here — after
 	// the global exclusions, before sections and Steer (first match wins,
-	// priority «Через VPN» > «Напрямую» > «Через Zapret»).
+	// legacy priority «Через VPN» > «Напрямую» > «Через Zapret»).
+	// In VPN-default mode only explicit Zapret destinations are promoted
+	// ahead of that ordering (Direct still excludes their processing),
+	// not the whole strategy or process entries.
 	vpnGroupLive := false
 	if c.VPN.Enabled {
 		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
@@ -573,6 +576,7 @@ func Generate(c Config) (M, error) {
 	}
 	{
 		bk := c.activeBuckets() // switched-off entries give no rules (1.3.13)
+		rules = append(rules, zapretPriorityRules(c)...)
 		targets := []struct {
 			list   string
 			target string

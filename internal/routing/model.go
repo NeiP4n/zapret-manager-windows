@@ -176,8 +176,9 @@ type Config struct {
 	// "vpn" | "direct" | "zapret" — the three plain-words options on
 	// the VPN page. Direct overrides all managed routing and suppresses
 	// Zapret without changing saved preferences. In VPN/Zapret modes
-	// explicit buckets and sections precede the default. Protected VPN
-	// selectors reject traffic when the VPN group is unavailable.
+	// explicit buckets and sections precede the default. In VPN-default
+	// mode the effective Zapret destination scope precedes VPN; other
+	// protected VPN selectors reject if the VPN group is unavailable.
 	TrafficMode string `json:"traffic_mode"`
 	// ForeignVPNOff turns the foreign-VPN peace off (1.3.6, решение №11):
 	// absent/false in old configs = peace ON (the right zero value, Р-6).
