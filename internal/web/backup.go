@@ -160,8 +160,8 @@ func validateBackupAppearance(bk *app.Backup) (map[string]stylePresetManifest, s
 			return fail(err)
 		}
 		for k := range fields {
-			if strings.EqualFold(k, "theme") && k != "theme" {
-				return fail(fmt.Errorf("неверный регистр поля темы"))
+			if (strings.EqualFold(k, "theme") && k != "theme") || (strings.EqualFold(k, "theme_palette") && k != "theme_palette") {
+				return fail(fmt.Errorf("неверный регистр поля оформления"))
 			}
 		}
 		if raw, ok := fields["theme"]; ok {
@@ -176,6 +176,25 @@ func validateBackupAppearance(bk *app.Backup) (map[string]stylePresetManifest, s
 			}
 			if !themeKnown(theme) {
 				return fail(fmt.Errorf("неизвестная тема в копии"))
+			}
+		}
+		if raw, ok := fields["theme_palette"]; ok {
+			var palette app.ThemePalette
+			if string(bytes.TrimSpace(raw)) == "null" || json.Unmarshal(raw, &palette) != nil {
+				return fail(fmt.Errorf("неверная палитра в копии"))
+			}
+			if err := validateThemePalette(palette); err != nil {
+				return fail(err)
+			}
+			if palette.Media != "" {
+				path := "state/appearance/background." + palette.Media
+				media, ok := bk.FileData(path)
+				if !ok && !bk.Complete() {
+					media, _ = regularFile(app.P(filepath.FromSlash(path)))
+				}
+				if len(media) == 0 || appearanceMediaExt(media) != palette.Media {
+					return fail(fmt.Errorf("нет фонового файла в копии: %s", path))
+				}
 			}
 		}
 	}
@@ -239,6 +258,20 @@ func validateBackupAppearance(bk *app.Backup) (map[string]stylePresetManifest, s
 			}
 			if err := validateSlotImage(name, b); err != nil {
 				return fail(err)
+			}
+			if owned[p] {
+				return fail(fmt.Errorf("повторное владение файлом: %s", p))
+			}
+			owned[p] = true
+		}
+		if m.MediaFile != "" {
+			p := dir + m.MediaFile
+			data, ok := bk.FileData(p)
+			if !ok && !bk.Complete() {
+				data, _ = regularFile(app.P(filepath.FromSlash(p)))
+			}
+			if len(data) == 0 || appearanceMediaExt(data) != m.Palette.Media {
+				return fail(fmt.Errorf("нет фонового файла профиля: %s", p))
 			}
 			if owned[p] {
 				return fail(fmt.Errorf("повторное владение файлом: %s", p))

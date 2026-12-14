@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 // Revision and active marker are a single atomic record.
 var appearanceOps app.FileOps // zero in production; failure injection in tests
 var appearanceSetTheme = app.SetThemeChecked
+var appearanceSetPalette = app.SetThemeAppearanceChecked
 
 // Test-only deterministic barrier, called after an asynchronous request has
 // been accepted but before the worker takes AppearanceMu.
@@ -30,11 +32,13 @@ var appearanceWorkerBarrier = func(string) {}
 func markAppearanceJobConflict(j *app.Job, err error) error {
 	var c *AppearanceConflict
 	if errors.As(err, &c) {
+		palette, _ := json.Marshal(c.Current.Palette)
 		j.SetConflict(map[string]string{
 			"revision": strconv.FormatUint(c.Current.Revision, 10),
 			"theme":    c.Current.Theme,
 			"skin":     c.Current.Skin,
 			"active":   c.Current.Active,
+			"palette":  string(palette),
 		})
 	}
 	return err
@@ -51,7 +55,7 @@ func (e *AppearanceConflict) Error() string {
 	return fmt.Sprintf("Conflict: expectedRevision=%q; current={revision:%d, theme:%q, skin:%q, active:%q}", e.Expected, e.Current.Revision, e.Current.Theme, e.Current.Skin, e.Current.Active)
 }
 func appearanceMap(s app.AppearanceSnapshot) M {
-	return M{"revision": strconv.FormatUint(s.Revision, 10), "theme": s.Theme, "skin": s.Skin, "active": s.Active}
+	return M{"revision": strconv.FormatUint(s.Revision, 10), "theme": s.Theme, "skin": s.Skin, "active": s.Active, "palette": s.Palette}
 }
 func currentAppearanceLocked() (app.AppearanceSnapshot, error) {
 	st, err := readAppearanceState()
@@ -59,7 +63,7 @@ func currentAppearanceLocked() (app.AppearanceSnapshot, error) {
 		return app.AppearanceSnapshot{}, err
 	}
 	theme := app.S().Theme
-	return app.AppearanceSnapshot{Theme: theme, Skin: skinForTheme(theme), Active: st.Active, Revision: st.Revision}, nil
+	return app.AppearanceSnapshot{Theme: theme, Palette: app.S().ThemePalette, Skin: skinForTheme(theme), Active: st.Active, Revision: st.Revision}, nil
 }
 func appearanceSnapshot() (M, error) {
 	app.AppearanceMu.Lock()
@@ -185,6 +189,10 @@ func nextAppearanceState(active string) ([]byte, error) {
 }
 
 func commitAppearance(changes []app.FileChange, active, theme string, finish func() error) error {
+	return commitAppearancePalette(changes, active, theme, nil, finish)
+}
+
+func commitAppearancePalette(changes []app.FileChange, active, theme string, palette *app.ThemePalette, finish func() error) error {
 	// Record old logical theme/skin before any file mutation. Theme is
 	// committed LAST, so marker failures cannot clobber settings.
 	oldTheme := app.S().Theme
@@ -192,7 +200,8 @@ func commitAppearance(changes []app.FileChange, active, theme string, finish fun
 	if err != nil {
 		return err
 	}
-	metadata := &app.AppearanceSnapshot{Theme: oldTheme, Skin: skinForTheme(oldTheme), Active: oldState.Active, Revision: oldState.Revision}
+	old := app.S()
+	metadata := &app.AppearanceSnapshot{Theme: oldTheme, Palette: old.ThemePalette, Skin: skinForTheme(oldTheme), Active: oldState.Active, Revision: oldState.Revision}
 	marker, err := nextAppearanceState(active)
 	if err != nil {
 		return err
@@ -204,11 +213,127 @@ func commitAppearance(changes []app.FileChange, active, theme string, finish fun
 				return err
 			}
 		}
+		if palette != nil {
+			return appearanceSetPalette(theme, *palette)
+		}
 		if theme != "" && theme != oldTheme {
 			return appearanceSetTheme(theme)
 		}
 		return nil
 	}, metadata)
+}
+
+func setAppearanceExpected(theme string, palette app.ThemePalette, expected string) error {
+	if !themeKnown(theme) {
+		return fmt.Errorf("неизвестная тема")
+	}
+	if err := validateThemePalette(palette); err != nil {
+		return err
+	}
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
+	return commitAppearancePalette(nil, "", theme, &palette, nil)
+}
+
+func validateThemePalette(p app.ThemePalette) error {
+	for name, value := range map[string]string{"фон": p.Background, "панели": p.Panel, "боковая панель": p.Sidebar, "текст": p.Text, "вторичный текст": p.Muted, "акцент": p.Accent, "границы": p.Border} {
+		if value == "" {
+			continue
+		}
+		if len(value) != 7 || value[0] != '#' {
+			return fmt.Errorf("цвет «%s» должен быть в формате #RRGGBB", name)
+		}
+		for _, c := range value[1:] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return fmt.Errorf("цвет «%s» должен быть в формате #RRGGBB", name)
+			}
+		}
+	}
+	if p.Radius != 0 && (p.Radius < 4 || p.Radius > 24) {
+		return fmt.Errorf("скругление должно быть от 4 до 24")
+	}
+	if p.Backdrop != "" && p.Backdrop != "flat" && p.Backdrop != "glow" && p.Backdrop != "gradient" && p.Backdrop != "media" {
+		return fmt.Errorf("неизвестный фон")
+	}
+	if p.Font != "" && p.Font != "system" && p.Font != "serif" && p.Font != "mono" {
+		return fmt.Errorf("неизвестный шрифт")
+	}
+	if p.SidebarPosition != "" && p.SidebarPosition != "left" && p.SidebarPosition != "right" && p.SidebarPosition != "top" && p.SidebarPosition != "bottom" {
+		return fmt.Errorf("неизвестное расположение меню")
+	}
+	if p.Media != "" && p.Media != "png" && p.Media != "jpg" && p.Media != "gif" && p.Media != "webp" && p.Media != "mp4" && p.Media != "webm" {
+		return fmt.Errorf("неизвестный формат фонового файла")
+	}
+	if p.MediaOpacity < 0 || p.MediaOpacity > 100 {
+		return fmt.Errorf("прозрачность фона должна быть от 0 до 100")
+	}
+	if p.PanelTransparency < 0 || p.PanelTransparency > 80 {
+		return fmt.Errorf("прозрачность панелей должна быть от 0 до 80")
+	}
+	return nil
+}
+
+func setAppearanceMediaExpected(data, expected string) error {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return err
+	}
+	settings := app.S()
+	palette := settings.ThemePalette
+	var changes []app.FileChange
+	mediaDir := app.P("state", "appearance")
+	newExt := ""
+	if data != "" {
+		parts := strings.SplitN(data, ",", 2)
+		if len(parts) != 2 || !strings.Contains(parts[0], ";base64") {
+			return fmt.Errorf("неверный файл фона")
+		}
+		b, err := base64.StdEncoding.DecodeString(parts[1])
+		if err != nil || len(b) == 0 || len(b) > 5<<20 {
+			return fmt.Errorf("фоновый файл должен быть не больше 5 МБ")
+		}
+		ext := appearanceMediaExt(b)
+		if ext == "" {
+			return fmt.Errorf("поддерживаются PNG, JPEG, GIF, WebP, MP4 и WebM")
+		}
+		newExt = ext
+		changes = append(changes, app.FileChange{Path: filepath.Join(mediaDir, "background."+ext), Data: b})
+	}
+	for _, ext := range []string{"png", "jpg", "gif", "webp", "mp4", "webm"} {
+		if ext != newExt {
+			changes = append(changes, app.FileChange{Path: filepath.Join(mediaDir, "background."+ext), Remove: true})
+		}
+	}
+	palette.Media = newExt
+	if newExt != "" {
+		palette.Backdrop = "media"
+	} else if palette.Backdrop == "media" {
+		palette.Backdrop = "flat"
+	}
+	return commitAppearancePalette(changes, "", settings.Theme, &palette, nil)
+}
+
+func appearanceMediaExt(b []byte) string {
+	switch {
+	case len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n":
+		return "png"
+	case len(b) >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff:
+		return "jpg"
+	case len(b) >= 6 && (string(b[:6]) == "GIF87a" || string(b[:6]) == "GIF89a"):
+		return "gif"
+	case len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		return "webp"
+	case len(b) >= 12 && string(b[4:8]) == "ftyp":
+		return "mp4"
+	case len(b) >= 4 && string(b[:4]) == "\x1a\x45\xdf\xa3":
+		return "webm"
+	default:
+		return ""
+	}
 }
 
 func setAppearanceTheme(theme string) error { return setAppearanceThemeExpected(theme, "") }

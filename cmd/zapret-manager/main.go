@@ -228,6 +228,9 @@ func runForeground() error {
 
 // install copies the exe into the data folder, registers the service and shortcuts.
 func install() error {
+	if err := app.InitializeUIMode(); err != nil {
+		return err
+	}
 	app.EnsureDirs()
 	self, err := os.Executable()
 	if err != nil {

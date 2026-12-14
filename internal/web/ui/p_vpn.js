@@ -133,13 +133,8 @@ function vpnNodesHTML(st, sel) {
 let vpnBkState = null, vpnBkDirty = false;
 
 function vpnBkInit(st) {
-  const parse = (txt, offTxt) => {
-    const offKeys = new Set((offTxt || '').split('\n').map(s => s.trim().toLowerCase()).filter(Boolean));
-    return (txt || '').split('\n').map(s => s.trim()).filter(Boolean)
-      .map(text => ({ text, on: !offKeys.has(text.toLowerCase()) }));
-  };
   const b = st.buckets || {}, o = st.buckets_off || {};
-  vpnBkState = { vpn: parse(b.vpn, o.vpn), direct: parse(b.direct, o.direct), zapret: parse(b.zapret, o.zapret) };
+  vpnBkState = ZMRoutePresets.parseBuckets(b, o);
   vpnBkDirty = false;
 }
 
@@ -159,12 +154,7 @@ function vpnBkEditor(b) {
 }
 
 function vpnBkPayload() {
-  const ser = b => vpnBkState[b].map(e => e.text).join('\n');
-  const serOff = b => vpnBkState[b].filter(e => !e.on).map(e => e.text).join('\n');
-  return {
-    buckets: { vpn: ser('vpn'), direct: ser('direct'), zapret: ser('zapret') },
-    off: { vpn: serOff('vpn'), direct: serOff('direct'), zapret: serOff('zapret') },
-  };
+  return ZMRoutePresets.serializeBuckets(vpnBkState);
 }
 
 function vpnBkSave(mode) {
@@ -258,6 +248,29 @@ function vpnModeHTML(st) {
   return h;
 }
 
+function vpnSimpleModeHTML(st) {
+  const modes = [
+    ['vpn', 'Через VPN', 'Остальной трафик пойдёт через сервер.'],
+    ['zapret', 'Через Zapret', 'Остальной трафик пойдёт напрямую с защитой сайтов.'],
+    ['direct', 'Напрямую', 'Без VPN и защиты Zapret.'],
+  ];
+  const current = st.traffic_mode || '';
+  const invalidServer = (st.nodes || []).some(n => n.bad === 'неверный адрес сервера');
+  return `<div class="zm-simple-mode-choices">${modes.map(([id, title, desc]) => `<button class="zm-simple-mode-choice ${current === id ? 'on' : ''}" data-act="vpnMode" data-mode="${id}"><b>${title}</b><span>${desc}</span></button>`).join('')}</div>
+    ${invalidServer ? notice('warn', 'В подписке найден сервер с неправильным адресом. Он пропущен; обновите подписку или исправьте её в дополнительных настройках.') : ''}
+    ${current === 'vpn' && (!st.enabled || !(st.nodes || []).some(n => !n.bad)) ? notice('warn', 'VPN сейчас выключен или в подписках нет рабочего сервера. Пока трафик может идти напрямую.') : ''}`;
+}
+
+function vpnSimpleStatusLine(st) {
+  if (!st.enabled) return 'VPN выключен. Включите переключатель выше.';
+  if (st.mixomo_on) return 'Сейчас используется другое VPN-подключение.';
+  if (st.direct_all) return 'Включён режим «Всё напрямую», поэтому VPN не работает.';
+  if (st.selection_lost) return 'Выбранный раньше сервер недоступен. Панель переключилась на автовыбор.';
+  if (!(st.nodes || []).some(n => !n.bad)) return 'Нет рабочего сервера. Откройте список ниже и обновите подписку.';
+  if (!st.running || !st.ready) return 'VPN подключается. Подождите несколько секунд.';
+  return st.active_label ? `Подключён сервер: ${esc(st.active_label)}.` : 'VPN подключён. Сервер выбирается автоматически.';
+}
+
 ZM.page('vpn', {
   title: 'VPN',
   noAutoRefresh: true,
@@ -267,6 +280,7 @@ ZM.page('vpn', {
     const st = this.st = await ZM.api('vpn_status');
     vpnBkState = null; vpnPickerBucket = null; // fresh editor state per visit
     this.selCountry = undefined;
+    if (ZM.uiMode === 'simple') return this.renderSimple(st);
     let h = `<div id="vpnTop">${vpnTopHTML(st)}</div>`;
     h += card('Добавить подписку', `
       <p class="hint">Вставьте ссылку на подписку или её текст целиком — панель сама поймёт формат (Clash, base64 или список ссылок vless / vmess / trojan / ss / hysteria2 / tuic).</p>
@@ -282,7 +296,34 @@ ZM.page('vpn', {
     h += serversCard();
     return h;
   },
+  renderSimple(st) {
+    if (!st.installed) return card('VPN', `<p>VPN помогает подключаться к интернету через выбранный сервер.</p>${btn('rtInstall', 'Подготовить VPN', 'pri')}`);
+    const more = `<details class="zm-simple-more" data-simple-advanced ${this.simpleAdvancedOpen ? 'open' : ''}>
+      <summary>Подписки, серверы и точные правила</summary>
+      <div class="zm-simple-more-body">
+        ${card('Добавить подписку', `<p class="hint">Вставьте ссылку, которую выдал ваш VPN-провайдер.</p><textarea class="mono" id="vpnNew" style="min-height:64px" placeholder="Ссылка от VPN-провайдера"></textarea><div class="zm-actions">${btn('vpnAdd', 'Добавить подписку', 'pri')}</div>`)}
+        ${card('Мои подписки', `<div id="vpnSubs">${vpnSubsHTML(st)}</div>`)}
+        ${card('Выбор сервера', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`, btn('vpnPing', 'Проверить серверы', 'sm'))}
+        ${card('Маршруты сайтов и программ', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`)}
+        ${card('Сведения о подключении', vpnTechHTML(st))}${serversCard()}
+      </div>
+    </details>`;
+    return `<div class="zm-simple-feature-page">
+      ${card(`${ZMRoutePresets.icon('vpn')}Подключение VPN`, `${tog('vpnOn', 'Использовать VPN', 'Включает подключение через выбранный сервер.', st.enabled, 'vpnOnOff')}
+        <p class="zm-simple-status-copy">${vpnSimpleStatusLine(st)}</p>`, st.enabled ? (st.running && st.ready ? badge('ok', 'подключён') : badge('warn', 'подключается')) : badge('off', 'выключен'))}
+      ${card(`${ZMRoutePresets.icon('direct')}Куда направлять трафик`, `<p class="hint">Выбери маршрут для всего, чему не назначено отдельное правило на главной схеме.</p><div id="vpnMode">${vpnSimpleModeHTML(st)}</div>`)}
+      ${card(`${ZMRoutePresets.icon('vpn')}Текущий сервер`, `<p class="zm-simple-server-name">${esc(st.active_label || (st.enabled ? 'Автовыбор сервера' : 'VPN выключен'))}</p>
+        <p class="hint">${st.best_delay ? `Лучший отклик: ${st.best_delay} мс.` : 'Список серверов и выбор страны находятся ниже.'}</p>
+        <button class="btn" data-act="simpleVpnOpenDetails">${ZMRoutePresets.icon('vpn')} Выбрать сервер</button>`)}
+      ${more}
+    </div>`;
+  },
+  mounted(el) {
+    const more = el.querySelector('[data-simple-advanced]');
+    if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
+  },
   async update() {
+    if (ZM.uiMode === 'simple') { await ZM.render(); return; }
     if (!this.st) return;
     const st = this.st = await ZM.api('vpn_status').catch(() => null);
     if (!st) return;
@@ -295,8 +336,33 @@ ZM.page('vpn', {
     if (bw && !vpnBkDirty && !vpnPickerBucket && !bw.contains(document.activeElement)) { vpnBkState = null; bw.innerHTML = vpnBucketsHTML(st); }
   },
   act: Object.assign({}, rtActs, {
-    vpnOnOff(b) { ZM.call('vpn_enable', { on: b.checked }, { title: 'VPN', mode: 'quiet', busy: b }); },
-    vpnMode(b) { ZM.call('vpn_traffic_mode', { mode: b.dataset.mode }, { title: 'Режим трафика', mode: 'auto' }); },
+    simpleVpnOpenDetails() { this.simpleAdvancedOpen = true; const d = document.querySelector('#page [data-simple-advanced]'); if (d) { d.open = true; d.scrollIntoView({ behavior: 'smooth', block: 'center' }); } },
+    vpnOnOff(b) {
+      const on = b.checked;
+      const opts = ZM.uiMode === 'simple' ? {
+        title: 'VPN', mode: 'silent', busy: b,
+        onFailure: async () => {
+          const current = await ZM.api('vpn_status').catch(() => null);
+          if (!current || current.enabled !== on) return false;
+          ZM.toast('Настройка сохранена, но VPN не смог примениться. Проверьте адрес сервера в подписке.', 'err');
+          return true;
+        },
+      } : { title: 'VPN', mode: 'quiet', busy: b };
+      ZM.call('vpn_enable', { on }, opts);
+    },
+    vpnMode(b) {
+      const mode = b.dataset.mode;
+      const opts = ZM.uiMode === 'simple' ? {
+        title: 'Маршрут трафика', mode: 'silent',
+        onFailure: async () => {
+          const current = await ZM.api('vpn_status').catch(() => null);
+          if (!current || current.traffic_mode !== mode) return false;
+          ZM.toast('Режим сохранён, но сеть не смогла его применить. Проверьте адрес VPN-сервера в подписке.', 'err');
+          return true;
+        },
+      } : { title: 'Режим трафика', mode: 'auto' };
+      ZM.call('vpn_traffic_mode', { mode }, opts);
+    },
     vpnAdd() {
       const v = val('vpnNew');
       if (!v.trim()) { ZM.toast('Вставьте ссылку или текст подписки', 'err'); return; }

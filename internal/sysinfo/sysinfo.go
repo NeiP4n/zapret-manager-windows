@@ -105,6 +105,10 @@ func InternetOK() bool {
 
 const fwQuic443, fwQuic80 = "ZM Block QUIC UDP443", "ZM Block UDP80"
 
+var quicStatusCache boolStatusCache
+
+const quicStatusCacheTTL = 30 * time.Second
+
 type Status struct {
 	QuicBlocked bool   `json:"quic_blocked"`
 	IPv6        bool   `json:"ipv6_enabled"`
@@ -132,7 +136,8 @@ func GetStatus() Status {
 	} else if app.ServiceMode {
 		host = "service"
 	}
-	return Status{QuicBlocked: osx.FirewallRuleExists(fwQuic443), IPv6: !s.DisableIPv6, Expert: s.Expert, Mirror: m,
+	quicBlocked := quicStatusCache.get(time.Now(), quicStatusCacheTTL, func() bool { return osx.FirewallRuleExists(fwQuic443) })
+	return Status{QuicBlocked: quicBlocked, IPv6: !s.DisableIPv6, Expert: s.Expert, Mirror: m,
 		Mirrors: app.Mirrors, Service: osx.ServiceInstalled(), Port: s.Port, Theme: s.Theme,
 		Time: time.Now().Format("02.01.2006 15:04:05 MST"), HostMode: host}
 }
@@ -143,12 +148,15 @@ func ToggleQuic() (bool, error) {
 	if osx.FirewallRuleExists(fwQuic443) {
 		osx.FirewallRemove(fwQuic443)
 		osx.FirewallRemove(fwQuic80)
+		quicStatusCache.set(time.Now(), false)
 		return false, nil
 	}
 	if err := osx.FirewallBlock(fwQuic443, "UDP", "443"); err != nil {
+		quicStatusCache.invalidate()
 		return false, err
 	}
 	_ = osx.FirewallBlock(fwQuic80, "UDP", "80")
+	quicStatusCache.set(time.Now(), true)
 	return true, nil
 }
 

@@ -96,6 +96,15 @@ func loadCache(id string) []ParsedNode {
 	if err := json.Unmarshal([]byte(b), &c); err != nil {
 		return nil
 	}
+	for i := range c.Nodes {
+		if c.Nodes[i].Proxy == nil {
+			continue
+		}
+		if !validServerAddress(fmt.Sprint(c.Nodes[i].Proxy["server"])) {
+			c.Nodes[i].Proxy = nil
+			c.Nodes[i].Bad = "неверный адрес сервера"
+		}
+	}
 	return c.Nodes
 }
 
@@ -1438,10 +1447,10 @@ type VPNStatusInfo struct {
 	// Traffic mode (1.3.9): the chosen default-route category and
 	// whether a Zapret engine is really up, so the page can warn
 	// when the chosen mode cannot currently do its job.
-	TrafficMode string `json:"traffic_mode"`
-	ZapretOn    bool   `json:"zapret_on"`
-	ZapretSuppressed bool `json:"zapret_suppressed"`
-	ZapretPreference bool `json:"zapret_preference"`
+	TrafficMode      string `json:"traffic_mode"`
+	ZapretOn         bool   `json:"zapret_on"`
+	ZapretSuppressed bool   `json:"zapret_suppressed"`
+	ZapretPreference bool   `json:"zapret_preference"`
 }
 
 func VPNStatus() VPNStatusInfo {
@@ -1457,7 +1466,7 @@ func VPNStatus() VPNStatusInfo {
 		BucketWarnings: c.VPN.BucketWarnings,
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
-		TrafficMode: c.TrafficMode,
+		TrafficMode:      c.TrafficMode,
 		ZapretSuppressed: c.TrafficMode == TrafficModeDirect || s.DirectAll,
 		ZapretPreference: s.ZapretEnabled || s.Zapret2Enabled,
 		ZapretOn: (s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)) ||

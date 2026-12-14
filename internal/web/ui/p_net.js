@@ -5,6 +5,24 @@ ZM.page('hosts', {
   title: 'Hosts',
   async render() {
     const s = await ZM.api('hosts_status');
+    if (ZM.uiMode === 'simple') {
+      const items = s.items.map(i => tog('h_' + i.id, esc(i.title), `${i.count} адресов сайта`, i.enabled, 'htog', { id: i.id })).join('');
+      return `<div class="zm-simple-feature-page">
+        ${s.geohide ? notice('info', 'Используется дополнительный системный список адресов.') : ''}
+        ${card(`${ZMRoutePresets.icon('shield')}Блокировки сайтов`, `<p class="hint">Включи набор, чтобы блокировать указанные в нём сайты на этом компьютере. Изменения применяются сразу.</p>${items || '<p class="empty">Готовых наборов пока нет.</p>'}`)}
+        <details class="zm-simple-more" data-simple-advanced ${this.simpleAdvancedOpen ? 'open' : ''}>
+          <summary>Дополнительные сетевые настройки</summary>
+          <div class="zm-simple-more-body">
+            ${card('Системный список адресов', `${row('Файл', `<span class="mono">${esc(s.path)}</span>`)}${row('Размер', `${bytes(s.size)} · строк: ${s.lines}`)}
+              <div class="zm-actions">${btn('edit', 'Изменить список')}${btn('reset', 'Очистить и вернуть стандартный', 'dng')}</div><div id="hed"></div>`)}
+            ${card('Дополнительный список сайтов', `<p class="hint">Заменяет системный список адресов готовым вариантом. Включённые выше блокировки сохраняются.</p>
+              <div class="grid-btns">${btn('geo', 'Европа', '', { r: 'eu' })}${btn('geo', 'США', '', { r: 'us' })}${btn('geo', 'MALW', '', { r: 'malw' })}</div>
+              ${tog('h_auto', 'Обновлять список раз в сутки', 'Сохраняет выбранные блокировки.', !!s.auto, 'hauto')}
+              ${s.auto_err ? `<p class="hint" style="color:var(--bad)">Ошибка обновления: ${esc(s.auto_err)}</p>` : ''}`)}
+          </div>
+        </details>
+      </div>`;
+    }
     const items = s.items.map(i => tog('h_' + i.id, esc(i.title), `${i.count} записей`, i.enabled, 'htog', { id: i.id })).join('');
     return `${s.geohide ? notice('info', `hosts заменён списком ${s.geohide === 'malw' ? 'dns.malw.link' : 'GeoHide DNS (' + esc(s.geohide.toUpperCase()) + ')'} — блоки ниже могут не совпадать.`) : ''}
     <div class="zm-cards c2">
@@ -22,6 +40,10 @@ ZM.page('hosts', {
         ${s.auto_err ? `<p class="hint" style="color:var(--bad)">Ошибка обновления: ${esc(s.auto_err)}</p>` : ''}`)}
       </div>
     </div>`;
+  },
+  mounted(el) {
+    const more = el.querySelector('[data-simple-advanced]');
+    if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
   },
   act: {
     htog(b) { ZM.call('hosts_toggle', { id: b.dataset.id }, { ok: b.checked ? 'Блок добавлен' : 'Блок убран' }); },

@@ -39,6 +39,13 @@ func registerAll() { once.Do(func() { register(); registerSkin(); registerStyleP
 func register() {
 	// ---------- common ----------
 	reg("status", func(ctx context.Context, a Args) (any, error) { return Dashboard(), nil })
+	reg("ui_mode_set", func(ctx context.Context, a Args) (any, error) {
+		mode := a.S("mode")
+		if err := app.SetUIMode(mode); err != nil {
+			return nil, err
+		}
+		return M{"ui_mode": mode}, nil
+	})
 	// Part C (1.3.6): the panel's own off switch — answers at once, the
 	// host stops in the background (see shutdown.go).
 	reg("app_shutdown", func(ctx context.Context, a Args) (any, error) {
@@ -86,6 +93,57 @@ func register() {
 			return nil, err
 		}
 		return M{"appearance": snap}, nil
+	})
+	reg("ui_appearance_set", func(ctx context.Context, a Args) (any, error) {
+		var palette app.ThemePalette
+		if err := a.Into("palette", &palette); err != nil {
+			return nil, fmt.Errorf("неверные настройки цветов")
+		}
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
+		if err := setAppearanceExpected(a.S("theme"), palette, expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
+	})
+	reg("ui_background_set", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := setAppearanceMediaExpected(a.S("data"), expected); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
+	})
+	reg("ui_background_url_set", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
+		source := strings.TrimSpace(a.S("url"))
+		if source == "" {
+			return nil, fmt.Errorf("вставьте прямую ссылку на файл GIF, фото или видео")
+		}
+		return job("appearance_media_url", "Загрузка фонового файла", func(j *app.Job) error {
+			j.Say("==> Скачиваем файл по ссылке")
+			data, err := downloadAppearanceMedia(source)
+			if err != nil {
+				return err
+			}
+			if err := setAppearanceMediaExpected("data:application/octet-stream;base64,"+base64.StdEncoding.EncodeToString(data), expected); err != nil {
+				return markAppearanceJobConflict(j, err)
+			}
+			j.Say("==> Файл сохранён на компьютере и будет доступен без интернета")
+			return nil
+		})
 	})
 
 	// ---------- адаптивное ядро (docs/adaptive-core.md) ----------
@@ -1009,10 +1067,13 @@ type DashInfo struct {
 	Internet           bool               `json:"internet"`
 	Jobs               []app.JobStatus    `json:"jobs"`
 	Theme              string             `json:"theme"`
+	ThemePalette       app.ThemePalette   `json:"theme_palette"`
 	AppearanceRevision string             `json:"appearance_revision"`
 	Quic               bool               `json:"quic_blocked"`
 	Direct             bool               `json:"direct"` // «Всё напрямую» (П11)
 	Host               string             `json:"host"`   // 1.3.5: "console" | "service" | "" — who hosts this process
+	UIMode             string             `json:"ui_mode"`
+	OnboardingPending  bool               `json:"onboarding_pending"`
 }
 
 var (
@@ -1049,8 +1110,10 @@ func Dashboard() DashInfo {
 	inetMu.Unlock()
 	d := DashInfo{Sys: sysinfo.Get(), Zapret: zapret.GetStatus(), Zapret2: zapret.GetStatus2(), DoH: doh.Status(false),
 		TG: tg.Status(), AWG: awg.Tunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
-		Jobs: app.RunningJobs(), Theme: app.S().Theme, AppearanceRevision: appearanceRevision(), Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
+		Jobs: app.RunningJobs(), Theme: app.S().Theme, ThemePalette: app.S().ThemePalette, AppearanceRevision: appearanceRevision(), Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
 		Host: HostKind()}
+	s := app.S()
+	d.UIMode, d.OnboardingPending = s.UIMode, s.OnboardingPending
 	for _, it := range hosts.Status().Items {
 		if it.Enabled {
 			d.Hosts++

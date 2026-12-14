@@ -2,12 +2,37 @@
 // Zapret Manager for Windows — panel core: API, navigation, jobs, dialogs, small UI helpers.
 
 const APPEARANCE_MUTATIONS = new Set([
-  'ui_theme_set', 'style_preset_save', 'style_preset_apply', 'style_preset_delete',
+  'ui_theme_set', 'ui_appearance_set', 'ui_background_set', 'ui_background_url_set', 'style_preset_save', 'style_preset_apply', 'style_preset_delete',
   'skin_upload', 'skin_remove', 'skin_steam_import', 'skin_steam_cdn', 'backup_restore'
 ]);
 
+const SIMPLE_PAGE_LABELS = {
+  simple: 'Главная', dash: 'Главная', zapret: 'Защита сайтов', vpn: 'VPN и маршруты', hosts: 'Фильтрация сайтов',
+  appearance: 'Оформление', system: 'Система', zapret2: 'Дополнительная защита', byetube: 'Доступ к видеосервисам',
+  steer: 'Маршруты через VPN', forkozz: 'Маршруты через VPN · альтернативный', mixomo: 'Другой VPN-движок',
+  awg: 'Amnezia / WARP', doh: 'Защита DNS-запросов', tgproxy: 'Прокси Telegram',
+};
+
+const SIMPLE_PAGE_INTROS = {
+  zapret: 'Включайте защиту, если сайт блокирует провайдер. Если он не открылся, попробуйте другой способ обхода.',
+  zapret2: 'Дополнительный способ обхода. Включайте его, если обычная защита не помогла.',
+  byetube: 'Дополнительный способ доступа к видеосайтам через локальный прокси.',
+  vpn: 'Включите VPN, выберите сервер и укажите, куда направлять остальной трафик. Сайты и программы настраиваются на главной схеме.',
+  steer: 'Выберите, какие сайты направлять через VPN-серверы. Маршрут определяет, куда пойдёт их интернет-трафик.',
+  forkozz: 'Альтернативный список маршрутов через VPN. Используйте его, если основной список вам не подходит.',
+  mixomo: 'Подключение к другому VPN-движку. Не включайте его одновременно с управляемым VPN без необходимости.',
+  awg: 'AmneziaWG и WARP — дополнительные способы защищённого подключения к интернету.',
+  hosts: 'Включайте готовые наборы, чтобы блокировать выбранные сайты на этом компьютере.',
+  doh: 'DNS находит адрес сайта. Защищённый DNS шифрует этот запрос при отправке провайдеру.',
+  tgproxy: 'Прокси помогает подключить Telegram через отдельный сетевой маршрут.',
+  appearance: 'Настройте тему, цвета и форму карточек. Изменения можно сразу увидеть в предварительном просмотре.',
+  system: 'Настройки программы и компьютера.',
+};
+
 const ZM = {
-  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, appearanceRevision: null, dash: null,
+  pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, palette: {}, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, appearanceRevision: null, dash: null, uiMode: 'advanced',
+  jobDialogTail: Promise.resolve(),
+  activeJobCount: 0, polling: false,
 
   page(id, def) { this.pages[id] = def; this.order.push(id); },
 
@@ -37,10 +62,22 @@ const ZM = {
     return j;
   },
 
+  async setUIMode(mode) {
+    const r = await this.api('ui_mode_set', { mode });
+    this.uiMode = r.ui_mode;
+    await this.pollDash();
+    const target = this.uiMode === 'simple' ? 'simple' : 'dash';
+    if (this.cur !== target) {
+      history.replaceState(null, '', '#' + target);
+      await this.go(target);
+    }
+    return r;
+  },
+
   // call: API + toast on error; returns null on failure. Starts a job dialog if the API returned one.
-  // opts.mode picks how a returned job is presented (see jobDialog): 'modal'
-  // (default), 'auto' (the window closes itself on success), 'quiet' (no
-  // window at all unless the job fails). opts.busy is a control (a toggle)
+  // opts.mode picks how a returned job is presented (see jobDialog): 'auto'
+  // (default; closes after success), 'modal' (waits for «Закрыть»), and
+  // 'quiet' (no window unless the job fails). opts.busy is a control (a toggle)
   // to hold disabled for the duration of the call.
   async call(cmd, args, opts) {
     opts = opts || {};
@@ -54,9 +91,17 @@ const ZM = {
     try {
       const r = await this.api(cmd, args);
       if (r && r.job) {
-        const terminal = await this.jobDialog(r.job, opts.title || 'Выполняется операция', opts.mode);
+        const mode = opts.mode || 'auto';
+        this.activeJobCount++;
+        let terminal;
+        try { terminal = await this.queuedJobDialog(r.job, opts.title || 'Выполняется операция', mode); }
+        finally { this.activeJobCount = Math.max(0, this.activeJobCount - 1); }
         await this.pollDash();
         if (terminal && terminal.failed) {
+          if (opts.onFailure) {
+            try { if (await opts.onFailure(terminal)) return { job: r.job, recovered: true }; }
+            catch (e) { this.toast(e.message || String(e), 'err'); }
+          }
           if (!terminal.conflict) this.toast(terminal.error || 'Операция завершилась с ошибкой', 'err');
           return null;
         }
@@ -71,6 +116,13 @@ const ZM = {
   },
 
   toast(msg, kind) {
+    const now = Date.now();
+    const key = `${kind || ''}\n${String(msg)}`;
+    this.recentToasts ||= new Map();
+    const last = this.recentToasts.get(key) || 0;
+    if (now - last < 5000) return;
+    this.recentToasts.set(key, now);
+    setTimeout(() => { if (this.recentToasts.get(key) === now) this.recentToasts.delete(key); }, 5100);
     const t = document.createElement('div');
     t.className = 'toast ' + (kind || '');
     t.textContent = msg;
@@ -124,10 +176,8 @@ const ZM = {
   //  - 'auto': the window is shown while the job runs and closes itself on
   //    success — nobody should have to click «Закрыть» just to dismiss the
   //    word «Готово». On failure (or a follow-up action) it stays open.
-  //  - 'quiet': no window at all while the job runs — for toggles and other
-  //    quick switches whose own control shows the resulting state. The
-  //    window opens only if the job failed or asks for a follow-up action;
-  //    a silent failure is not an option.
+  //  - 'quiet': no window while the job runs; it opens if the job fails.
+  //  - 'silent': no window; the caller handles failure and reports state.
   // A job that ends with a follow-up action (state.action, e.g.
   // "defender:zapret") gets that action as a button right in this dialog —
   // the error text in the log names the button, so it must exist in the same
@@ -135,14 +185,14 @@ const ZM = {
   // Pressing it starts the follow-up job and the dialog tails the new job
   // without closing.
   jobDialog(job, title, mode) {
-    if (mode === 'quiet') {
+    if (mode === 'quiet' || mode === 'silent') {
       return new Promise(res => {
         const poll = async () => {
           let st = null;
           try { st = await this.api('job_status', { job }); } catch (e) { /* service hiccup — keep polling */ }
           if (st && !st.running) {
             this.processAppearanceJobConflict(job, st);
-            if (st.failed || st.action) { this.jobDialog(job, title, 'modal').then(() => res(st)); }
+            if ((st.failed || st.action) && mode === 'quiet') { this.jobDialog(job, title, 'modal').then(() => res(st)); }
             else res(st);
             return;
           }
@@ -227,7 +277,38 @@ const ZM = {
     });
   },
 
+  queuedJobDialog(job, title, mode) {
+    const show = () => this.jobDialog(job, title, mode);
+    const pending = this.jobDialogTail.then(show, show);
+    this.jobDialogTail = pending.catch(() => {});
+    return pending;
+  },
+
   nav() {
+    if (this.uiMode === 'simple') {
+      const primary = [['Главная', 'simple'], ['Защита сайтов', 'zapret'], ['VPN и маршруты', 'vpn'], ['Сеть', 'hosts']];
+      const primaryIDs = new Set(primary.map(([, id]) => id).concat('system', 'dash', 'appearance'));
+      const nav = document.getElementById('nav');
+      const focused = nav.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
+      const linkHTML = ([label, id]) => {
+        const p = this.pages[id], st = p.dot ? p.dot(this.dash) : '';
+        return `<a href="#${id}" class="${this.cur === id ? 'on' : ''}">${esc(label)}${st ? `<span class="dot ${st}"></span>` : ''}</a>`;
+      };
+      const mainLinks = primary.filter(([, id]) => this.pages[id]).map(linkHTML).join('');
+      const extra = this.order.filter(id => !primaryIDs.has(id) && this.pages[id]).map(id => [SIMPLE_PAGE_LABELS[id] || this.pages[id].title, id]);
+      const wasOpen = nav.querySelector('.zm-nav-more')?.open;
+      const extraOpen = (wasOpen || extra.some(([, id]) => id === this.cur)) ? ' open' : '';
+      const currentSidebar = document.documentElement.getAttribute('data-sidebar') || (this.dash && this.dash.theme_palette && this.dash.theme_palette.sidebar_position) || this.palette.sidebar_position;
+      const horizontal = ['top','bottom'].includes(currentSidebar);
+      const extraHTML = !extra.length ? '' : horizontal ? extra.map(linkHTML).join('') : `<details class="zm-nav-more"${extraOpen}><summary>Дополнительно</summary>${extra.map(linkHTML).join('')}</details>`;
+      const systemHTML = this.pages.system ? linkHTML(['Система', 'system']) : '';
+      const markup = mainLinks + extraHTML + systemHTML;
+      if (nav.innerHTML !== markup) nav.innerHTML = markup;
+      if (focused) { const link = Array.from(nav.querySelectorAll('a')).find(a => a.getAttribute('href') === focused); if (link) link.focus({ preventScroll: true }); }
+      const appearanceLink = document.getElementById('appearanceLink');
+      if (appearanceLink) appearanceLink.classList.toggle('on', this.cur === 'appearance');
+      return;
+    }
     const groups = [
       ['', ['dash']], ['Обход блокировок', ['zapret', 'zapret2', 'bytetube']],
       ['VPN и маршрутизация', ['vpn', 'steer', 'forkozz', 'mixomo', 'awg']],
@@ -245,14 +326,18 @@ const ZM = {
     }
     const nav = document.getElementById('nav');
     const focused = nav.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
-    nav.innerHTML = h;
+    if (nav.innerHTML !== h) nav.innerHTML = h;
     if (focused) {
       const link = Array.from(nav.querySelectorAll('a')).find(a => a.getAttribute('href') === focused);
       if (link) link.focus({ preventScroll: true });
     }
+    const appearanceLink = document.getElementById('appearanceLink');
+    if (appearanceLink) appearanceLink.classList.toggle('on', this.cur === 'appearance');
   },
 
   async go(id) {
+    if (this.uiMode === 'simple' && id === 'dash') id = 'simple';
+    else if (this.uiMode !== 'simple' && id === 'simple') id = 'dash';
     if (!this.pages[id]) id = 'dash';
     this.cur = id;
     const side = document.getElementById('side');
@@ -260,20 +345,29 @@ const ZM = {
     if (side.classList.contains('open') && side.contains(document.activeElement)) burger.focus();
     side.classList.remove('open');
     burger.setAttribute('aria-expanded', 'false');
-    document.getElementById('title').textContent = this.pages[id].title;
+    document.getElementById('title').textContent = this.uiMode === 'simple' ? (SIMPLE_PAGE_LABELS[id] || this.pages[id].title) : this.pages[id].title;
     this.nav();
     const el = document.getElementById('page');
+    el.classList.remove('zm-page-enter');
     el.innerHTML = '<div class="empty"><span class="spin"></span></div>';
     el.dataset.page = id;
     await this.render();
+    if (this.cur === id) {
+      el.classList.add('zm-page-enter');
+      setTimeout(() => el.classList.remove('zm-page-enter'), 260);
+    }
   },
 
   async render() {
     const id = this.cur, el = document.getElementById('page');
+    document.body.classList.toggle('zm-simple-mode', this.uiMode === 'simple');
     try {
       const html = await this.pages[id].render(el);
       if (this.cur !== id) return;
-      if (typeof html === 'string') el.innerHTML = html;
+      if (typeof html === 'string') {
+        const intro = this.uiMode === 'simple' && SIMPLE_PAGE_INTROS[id] ? `<aside class="zm-simple-page-intro">${esc(SIMPLE_PAGE_INTROS[id])}</aside>` : '';
+        el.innerHTML = intro + html;
+      }
       if (this.pages[id].mounted) this.pages[id].mounted(el);
     } catch (e) {
       el.innerHTML = `<div class="zm-card"><h3>Ошибка</h3><p>${esc(e.message)}</p></div>`;
@@ -290,10 +384,14 @@ const ZM = {
   },
 
   async pollDash() {
+    if (this.polling) return;
+    if (document.hidden && this.activeJobCount === 0 && !(this.dash && this.dash.jobs && this.dash.jobs.length)) return;
+    this.polling = true;
     const revision = this.themeRevision;
     const themePoll = ++this.themePoll;
     try {
       this.dash = await this.api('status');
+      this.uiMode = this.dash.ui_mode || 'advanced';
       this.nav();
       const jobs = (this.dash.jobs || []).map(j => `<span class="badge warn"><span class="spin"></span>${esc(j.label)}</span>`).join('');
       document.getElementById('topJobs').innerHTML = jobs;
@@ -307,22 +405,26 @@ const ZM = {
         if (this.dash.appearance_revision === undefined || this.dash.appearance_revision === null || this.dash.appearance_revision === '') {
           // Older service responses (and offline fixture data) have no revision.
           // Preserve theme polling without weakening revision checks for writes.
-          if (this.serverTheme !== this.dash.theme || this.theme !== this.dash.theme) {
+          if (!this.appearanceDraftDirty && (this.serverTheme !== this.dash.theme || this.theme !== this.dash.theme || JSON.stringify(this.palette) !== JSON.stringify(this.dash.theme_palette || {}))) {
             this.serverTheme = this.dash.theme;
             this.applyTheme(this.serverTheme);
+            this.palette = this.dash.theme_palette || {};
+            this.applyPalette(this.palette);
             this.themeCommitted();
           }
         } else {
-          this.adoptAppearance({ revision: this.dash.appearance_revision, theme: this.dash.theme });
+          this.adoptAppearance({ revision: this.dash.appearance_revision, theme: this.dash.theme, palette: this.dash.theme_palette || {} });
         }
       }
       const p = this.pages[this.cur];
       if (p && p.live) p.live(this.dash);
     } catch (e) { /* shown elsewhere */ }
+    finally { this.polling = false; }
   },
 
   adoptAppearance(snapshot) {
     if (!snapshot) return;
+    if (typeof snapshot.palette === 'string') { try { snapshot = { ...snapshot, palette: JSON.parse(snapshot.palette) }; } catch (e) {} }
     const v = String(snapshot.revision ?? '');
     if (!/^\d+$/.test(v)) return;
     if (this.appearanceRevision !== null && /^\d+$/.test(this.appearanceRevision) &&
@@ -330,10 +432,14 @@ const ZM = {
     this.appearanceRevision = v;
     if (ZMTheme.valid(snapshot.theme)) {
       this.serverTheme = snapshot.theme;
-      if (!this.themeSet && this.theme !== snapshot.theme) {
+      if (!this.themeSet && !this.appearanceDraftDirty && this.theme !== snapshot.theme) {
         this.applyTheme(snapshot.theme);
         this.themeCommitted();
       }
+    }
+    if (!this.themeSet && !this.appearanceDraftDirty && snapshot.palette && JSON.stringify(this.palette) !== JSON.stringify(snapshot.palette)) {
+      this.palette = snapshot.palette;
+      this.applyPalette(this.palette);
     }
   },
 
@@ -354,6 +460,65 @@ const ZM = {
     this.syncThemeControls();
     const p = this.pages[this.cur];
     if (p && p.themeChanged) p.themeChanged();
+  },
+
+  applyPalette(palette) {
+    palette = palette && typeof palette === 'object' ? palette : {};
+    const root = document.documentElement;
+    const vars = { background: '--bg', panel: '--panel', sidebar: '--side', text: '--text', muted: '--muted', accent: '--accent', border: '--line' };
+    Object.values(vars).forEach(v => root.style.removeProperty(v));
+    for (const [key, css] of Object.entries(vars)) {
+      const value = palette[key];
+      if (/^#[0-9a-f]{6}$/i.test(value || '')) root.style.setProperty(css, value);
+    }
+    const transparency = Math.max(0, Math.min(80, Number(palette.panel_transparency ?? 0)));
+    const surfaceMix = `${100 - transparency}%`;
+    root.style.setProperty('--panel-surface', `color-mix(in srgb, var(--panel) ${surfaceMix}, transparent)`);
+    root.style.setProperty('--side-surface', `color-mix(in srgb, var(--side) ${surfaceMix}, transparent)`);
+    root.style.setProperty('--inset-surface', `color-mix(in srgb, var(--bg) ${surfaceMix}, transparent)`);
+    if (Number.isInteger(palette.radius) && palette.radius >= 0 && palette.radius <= 24) root.style.setProperty('--r', `${palette.radius}px`);
+    else root.style.removeProperty('--r');
+    const backgrounds = { flat: 'none', glow: 'radial-gradient(ellipse at 18% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 58%)', gradient: 'linear-gradient(145deg, color-mix(in srgb, var(--bg) 94%, var(--accent)), var(--bg) 58%)' };
+    root.style.setProperty('--page-bg-image', backgrounds[palette.backdrop] || 'none');
+    const fonts = { system: '"Segoe UI Variable Text", "Segoe UI", -apple-system, "Noto Sans", Arial, sans-serif', serif: '"Iowan Old Style", "Palatino Linotype", "Noto Serif", Georgia, serif', mono: '"Cascadia Mono", Consolas, monospace' };
+    root.style.setProperty('--font', fonts[palette.font] || fonts.system);
+    root.style.setProperty('--accent-bg', 'color-mix(in srgb, var(--accent) 16%, transparent)');
+    root.style.setProperty('--accent-2', 'color-mix(in srgb, var(--accent) 82%, var(--text))');
+    const accent = (palette.accent || '').replace('#', '');
+    const rgb = accent.length === 6 ? [0, 2, 4].map(i => parseInt(accent.slice(i, i + 2), 16)) : null;
+    const lightness = rgb ? (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 : 0.5;
+    root.style.setProperty('--on-accent', lightness > 0.62 ? '#211e1b' : '#fffaf4');
+    root.style.setProperty('--focus', 'var(--accent)');
+    root.style.setProperty('--control-line', 'var(--line)');
+    root.style.setProperty('--control-hover', 'color-mix(in srgb, var(--text) 32%, transparent)');
+    root.style.setProperty('--hover', 'color-mix(in srgb, var(--text) 6%, transparent)');
+    root.style.setProperty('--active', 'color-mix(in srgb, var(--panel-surface) 88%, var(--text))');
+    root.style.setProperty('--code', 'var(--panel-surface)');
+    const sidebar = ['left','right','top','bottom'].includes(palette.sidebar_position) ? palette.sidebar_position : 'left';
+    const previousSidebar = root.getAttribute('data-sidebar');
+    const sidebarChanged = previousSidebar !== sidebar;
+    root.setAttribute('data-sidebar', sidebar);
+    if (sidebarChanged && previousSidebar) {
+      document.body.classList.remove('zm-layout-transition');
+      void document.body.offsetWidth;
+      document.body.classList.add('zm-layout-transition');
+      clearTimeout(this.layoutMotionTimer);
+      this.layoutMotionTimer = setTimeout(() => document.body.classList.remove('zm-layout-transition'), 360);
+    }
+    if (sidebarChanged && this.pages) this.nav();
+    root.setAttribute('data-glass', palette.glass ? 'true' : 'false');
+    root.style.setProperty('--media-opacity', `${Math.max(0, Math.min(100, Number(palette.media_opacity ?? 35))) / 100}`);
+    const mediaLayer = document.getElementById('zm-bg-media');
+    const mediaToken = `${palette.media || ''}:${this.appearanceRevision || '0'}`;
+    if (mediaLayer && mediaLayer.dataset.media !== mediaToken) {
+      mediaLayer.dataset.media = mediaToken;
+      if (!palette.media) mediaLayer.innerHTML = '';
+      else if (['mp4','webm'].includes(palette.media)) mediaLayer.innerHTML = `<video autoplay muted loop playsinline src="/appearance-background?v=${encodeURIComponent(this.appearanceRevision || '0')}"></video>`;
+      else mediaLayer.innerHTML = `<img alt="" src="/appearance-background?v=${encodeURIComponent(this.appearanceRevision || '0')}">`;
+    }
+    if (mediaLayer) mediaLayer.hidden = !palette.media || palette.backdrop !== 'media';
+    const p = this.pages[this.cur];
+    if (p && p.appearanceChanged) p.appearanceChanged();
   },
 
   themeCommitted() {
@@ -390,12 +555,11 @@ const ZM = {
   start() {
     const side = document.getElementById('side');
     const burger = document.getElementById('burger');
-    const themeControl = document.getElementById('themeBtn');
     this.syncThemeControls();
     burger.onclick = () => {
       const open = side.classList.toggle('open');
       burger.setAttribute('aria-expanded', String(open));
-      if (open) (side.querySelector('#nav a.on') || side.querySelector('#nav a') || themeControl).focus();
+      if (open) (side.querySelector('#nav a.on') || side.querySelector('#nav a')).focus();
     };
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && side.classList.contains('open') && document.getElementById('modal').hidden) {
@@ -404,8 +568,16 @@ const ZM = {
         burger.focus();
       }
     });
-    themeControl.onchange = () => this.selectTheme(themeControl.value);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        this.pollDash();
+        const page = this.pages[this.cur];
+        if (page && page.update) page.update();
+      }
+    });
     document.addEventListener('click', e => {
+      const summary = e.target.closest('.zm-nav-more > summary');
+      if (summary) { e.preventDefault(); const box = summary.parentElement; box.open = !box.open; return; }
       const b = e.target.closest('[data-act]');
       if (b && !b.disabled) { e.preventDefault(); const p = this.pages[this.cur]; const fn = p && p.act && p.act[b.dataset.act]; if (fn) fn.call(p, b, e); }
       if (e.target.closest('[data-fixconf]')) { e.preventDefault(); fixConflicts(); return; }
@@ -418,8 +590,15 @@ const ZM = {
       const b = e.target.closest('[data-chg]');
       if (b) { const p = this.pages[this.cur]; const fn = p && p.act && p.act[b.dataset.chg]; if (fn) fn.call(p, b, e); }
     });
+    document.addEventListener('input', e => {
+      if (!e.target.matches('[data-live="appearance"]')) return;
+      const p = this.pages[this.cur]; if (p && p.act && p.act.preview) p.act.preview.call(p, e.target, e);
+    });
     window.addEventListener('hashchange', () => this.go(location.hash.slice(1)));
-    this.pollDash().then(() => this.go(location.hash.slice(1) || 'dash'));
+    this.pollDash().then(() => {
+      if (this.dash && this.dash.onboarding_pending) { UIModeOnboarding.open(); return; }
+      this.go(location.hash.slice(1) || 'dash');
+    });
     this.timer = setInterval(() => this.pollDash(), 5000);
   },
 };

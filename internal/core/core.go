@@ -28,6 +28,9 @@ var bootDoneCh chan struct{}
 
 // Run starts the panel and all components; it blocks until ctx is cancelled.
 func Run(ctx context.Context) error {
+	if err := app.InitializeUIMode(); err != nil {
+		return err
+	}
 	app.EnsureDirs()
 	secureState()
 	_ = web.Token()

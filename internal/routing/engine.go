@@ -868,13 +868,18 @@ func restartLocked() error {
 	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
 		return err
 	}
-	return restartWithSnapshotLocked(RefreshForeign(), true)
+	return restartWithSnapshot(RefreshForeign(), true, true)
 }
 
 // A refresh can reapply policy without resurrecting a stopped mihomo.
 // All callers hold routingApplyMu; the applied snapshot is advanced
 // only after actual policy publication and routing apply succeed.
 func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr error) {
+	return restartWithSnapshot(snap, startMihomo, true)
+}
+
+func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart bool) (retErr error) {
+	policyWasHealthy := zapret.RoutingPolicyHealthy()
 	if app.S().DirectAll {
 		stopEngine()
 		return nil
@@ -886,6 +891,7 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 	var appliedNodes []string
 	var direct bool
 	var scopedStartRequired bool
+	var policyFilesChanged bool
 	defer func() {
 		if retErr != nil || policyErr != nil || constraintErr != nil {
 			zapret.SetRoutingPolicyError(errors.Join(retErr, policyErr, constraintErr))
@@ -908,7 +914,9 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 				return
 			}
 		}
-		retErr = restartZapretEngines()
+		if forceEngineRestart || policyFilesChanged || !policyWasHealthy {
+			retErr = restartZapretEngines()
+		}
 	}()
 
 	mu.Lock()
@@ -928,20 +936,22 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 	scopedStartRequired = c.TrafficMode == TrafficModeVPN && len(domains)+len(ips) != 0
 	scoped := c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect
 	expected := zapret.RoutingPolicyFiles{
-		Scoped: scoped,
+		Scoped:      scoped,
 		HostExclude: bucketHostExcludeContent(c),
-		IPExclude: tunnelPolicyContent(c, snap, endpoints),
+		IPExclude:   tunnelPolicyContent(c, snap, endpoints),
 	}
 	if scoped {
 		expected.ScopeHost = joinScopeLines(domains)
 		expected.ScopeIP = joinScopeLines(ips)
 	}
-	_, scopeErr := writeScopeChecked(c)
-	_, hostErr := writeBucketHostExclude(c)
+	scopeChanged, scopeErr := writeScopeChecked(c)
+	hostChanged, hostErr := writeBucketHostExclude(c)
 	var ipErr error
+	ipChanged := false
 	if dnsErr == nil {
-		_, ipErr = writeResolvedTunnelExclude(c, snap, endpoints)
+		ipChanged, ipErr = writeResolvedTunnelExclude(c, snap, endpoints)
 	}
+	policyFilesChanged = scopeChanged || hostChanged || ipChanged
 	policyErr = errors.Join(scopeErr, hostErr, ipErr, dnsErr)
 	if policyErr == nil {
 		policyErr = zapret.SealRoutingPolicy(expected)
@@ -974,13 +984,20 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 		return nil
 	}
 	conf := genConf()
+	configUnchanged := false
 	if mode == "generated" {
 		m, err := Generate(c)
 		if err != nil {
 			return err
 		}
 		b, _ := json.MarshalIndent(m, "", "  ")
-		if err := app.WriteFileAtomic(conf, b); err != nil {
+		// Foreign VPN endpoints are re-resolved periodically. If DNS still
+		// returns the same addresses, the generated config is byte-for-byte
+		// identical; restarting Mihomo in that case briefly tears down its
+		// TUN and interrupts long-running game connections for no benefit.
+		if old, err := os.ReadFile(conf); err == nil && bytes.Equal(old, b) && osx.ProcRunning(procName) {
+			configUnchanged = true
+		} else if err := app.WriteFileAtomic(conf, b); err != nil {
 			return err
 		}
 	} else {
@@ -997,6 +1014,12 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 		if out, err := osx.Run(nil, 30*time.Second, exe(), "-t", "-d", Dir(), "-f", conf); err != nil {
 			return fmt.Errorf("mihomo отклонил конфигурацию: %s", lastLines(out, 4))
 		}
+	}
+	if configUnchanged {
+		if !app.Dev {
+			go applyPins(c)
+		}
+		return nil
 	}
 	// No second instance: a stray from an earlier race would keep the
 	// controller port and the TUN, and the new process would start

@@ -167,6 +167,28 @@ func Handler() http.Handler {
 		}
 		skinHandler(w, r)
 	})
+	mux.HandleFunc("/appearance-background", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		app.AppearanceMu.Lock()
+		defer app.AppearanceMu.Unlock()
+		mediaExt := app.S().ThemePalette.Media
+		mime, ok := map[string]string{"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "mp4": "video/mp4", "webm": "video/webm"}[mediaExt]
+		if ok {
+			w.Header().Set("Content-Type", mime)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, app.P("state", "appearance", "background."+mediaExt))
+			return
+		}
+		http.NotFound(w, r)
+	})
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
 		if subtle.ConstantTimeCompare([]byte(t), []byte(Token())) != 1 {

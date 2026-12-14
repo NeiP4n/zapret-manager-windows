@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -28,30 +30,49 @@ var trayIconData []byte
 var (
 	shell32   = windows.NewLazySystemDLL("shell32")
 	user32    = windows.NewLazySystemDLL("user32")
+	gdi32     = windows.NewLazySystemDLL("gdi32")
 	kernel32w = windows.NewLazySystemDLL("kernel32")
 
-	procShellNotifyIcon = shell32.NewProc("Shell_NotifyIconW")
-	procRegisterClassEx = user32.NewProc("RegisterClassExW")
-	procCreateWindowEx  = user32.NewProc("CreateWindowExW")
-	procDefWindowProc   = user32.NewProc("DefWindowProcW")
-	procGetMessage      = user32.NewProc("GetMessageW")
-	procTranslateMsg    = user32.NewProc("TranslateMessage")
-	procDispatchMsg     = user32.NewProc("DispatchMessageW")
-	procPostQuitMsg     = user32.NewProc("PostQuitMessage")
-	procSetTimer        = user32.NewProc("SetTimer")
-	procCreatePopupMenu = user32.NewProc("CreatePopupMenu")
-	procAppendMenu      = user32.NewProc("AppendMenuW")
-	procDestroyMenu     = user32.NewProc("DestroyMenu")
-	procTrackPopupMenu  = user32.NewProc("TrackPopupMenu")
-	procGetCursorPos    = user32.NewProc("GetCursorPos")
-	procSetForeground   = user32.NewProc("SetForegroundWindow")
-	procDestroyWindow   = user32.NewProc("DestroyWindow")
-	procCreateIconRes   = user32.NewProc("CreateIconFromResourceEx")
-	procGetModuleHandle = kernel32w.NewProc("GetModuleHandleW")
-	procRegisterMessage = user32.NewProc("RegisterWindowMessageW")
-	procUnregisterClass = user32.NewProc("UnregisterClassW")
-	procKillTimer       = user32.NewProc("KillTimer")
-	procDestroyIcon     = user32.NewProc("DestroyIcon")
+	procShellNotifyIcon       = shell32.NewProc("Shell_NotifyIconW")
+	procRegisterClassEx       = user32.NewProc("RegisterClassExW")
+	procCreateWindowEx        = user32.NewProc("CreateWindowExW")
+	procDefWindowProc         = user32.NewProc("DefWindowProcW")
+	procGetMessage            = user32.NewProc("GetMessageW")
+	procTranslateMsg          = user32.NewProc("TranslateMessage")
+	procDispatchMsg           = user32.NewProc("DispatchMessageW")
+	procPostQuitMsg           = user32.NewProc("PostQuitMessage")
+	procSetTimer              = user32.NewProc("SetTimer")
+	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
+	procSetMenuInfo           = user32.NewProc("SetMenuInfo")
+	procAppendMenu            = user32.NewProc("AppendMenuW")
+	procDestroyMenu           = user32.NewProc("DestroyMenu")
+	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
+	procGetCursorPos          = user32.NewProc("GetCursorPos")
+	procSetForeground         = user32.NewProc("SetForegroundWindow")
+	procDestroyWindow         = user32.NewProc("DestroyWindow")
+	procCreateIconRes         = user32.NewProc("CreateIconFromResourceEx")
+	procGetModuleHandle       = kernel32w.NewProc("GetModuleHandleW")
+	procRegisterMessage       = user32.NewProc("RegisterWindowMessageW")
+	procUnregisterClass       = user32.NewProc("UnregisterClassW")
+	procKillTimer             = user32.NewProc("KillTimer")
+	procDestroyIcon           = user32.NewProc("DestroyIcon")
+	procRtlMoveMemory         = kernel32w.NewProc("RtlMoveMemory")
+	procCreateBrush           = gdi32.NewProc("CreateSolidBrush")
+	procDeleteObject          = gdi32.NewProc("DeleteObject")
+	procSetTextColor          = gdi32.NewProc("SetTextColor")
+	procSetBkMode             = gdi32.NewProc("SetBkMode")
+	procSelectObject          = gdi32.NewProc("SelectObject")
+	procCreateFont            = gdi32.NewProc("CreateFontW")
+	procDrawText              = user32.NewProc("DrawTextW")
+	procEllipse               = gdi32.NewProc("Ellipse")
+	procRoundRect             = gdi32.NewProc("RoundRect")
+	procCreatePen             = gdi32.NewProc("CreatePen")
+	procDwmSetWindowAttribute = windows.NewLazySystemDLL("dwmapi").NewProc("DwmSetWindowAttribute")
+	procFindWindow            = user32.NewProc("FindWindowW")
+	procGetWindowThread       = user32.NewProc("GetWindowThreadProcessId")
+	procGetWindowLongPtr      = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtr      = user32.NewProc("SetWindowLongPtrW")
+	procSetWindowPos          = user32.NewProc("SetWindowPos")
 )
 
 const (
@@ -61,30 +82,59 @@ const (
 	wmTimer           = 0x0113
 	wmDestroy         = 0x0002
 	wmQueryEndSession = 0x0011
+	wmMeasureItem     = 0x002C
+	wmDrawItem        = 0x002B
+	wmLButtonUp       = 0x0202
+	wmLButtonDblClk   = 0x0203
 
 	nimDelete = 2
 
-	wsPopup        = 0x80000000
-	wsExToolWindow = 0x80
+	wsPopup         = 0x80000000
+	wsExToolWindow  = 0x80
+	wsBorder        = 0x00800000
+	gwlStyle        = ^uintptr(15) // -16
+	swpNoSize       = 0x0001
+	swpNoMove       = 0x0002
+	swpNoZOrder     = 0x0004
+	swpNoActivate   = 0x0010
+	swpFrameChanged = 0x0020
 
 	nifMessage = 0x1
 	nifIcon    = 0x2
 	nifTip     = 0x4
 
 	mfString    = 0x0
-	mfChecked   = 0x8
 	mfDisabled  = 0x2
 	mfGrayed    = 0x1
-	mfSeparator = 0x800
+	mfOwnerDraw = 0x100
+
+	mimBackground = 0x2
+	psSolid       = 0
+
+	odtMenu     = 1
+	odsSelected = 0x0001
+	odsDisabled = 0x0004
+
+	dtSingleLine  = 0x20
+	dtVCenter     = 0x04
+	dtLeft        = 0x00
+	dtRight       = 0x02
+	dtEndEllipsis = 0x8000
 
 	tpmReturnCmd = 0x0100
 	tpmRightBtn  = 0x0002
 
-	menuOpen      = 1002
-	menuZapret    = 1003
-	menuVPN       = 1004
-	menuShutdown  = 1005
-	menuAutostart = 1006
+	menuOpen                  = 1002
+	menuZapret                = 1003
+	menuVPN                   = 1004
+	menuShutdown              = 1005
+	menuAutostart             = 1006
+	menuStatus                = 1001
+	menuGap                   = 1007
+	dwmWindowCornerPreference = 33
+	dwmBorderColor            = 34
+	dwmCornerRound            = 2
+	dwmColorNone              = 0xFFFFFFFE
 )
 
 type notifyIconData struct {
@@ -121,6 +171,26 @@ type wndClassEx struct {
 }
 
 type point struct{ X, Y int32 }
+type trayRect struct{ Left, Top, Right, Bottom int32 }
+type menuInfo struct {
+	CbSize        uint32
+	FMask         uint32
+	DwStyle       uint32
+	CyMax         uint32
+	HbrBack       uintptr
+	DwContextHelp uint32
+	DwMenuData    uintptr
+}
+type measureItemStruct struct {
+	CtlType, CtlID, ItemID, ItemWidth, ItemHeight uint32
+	ItemData                                      uintptr
+}
+type drawItemStruct struct {
+	CtlType, CtlID, ItemID, ItemAction, ItemState uint32
+	HwndItem, HDC                                 uintptr
+	RcItem                                        trayRect
+	ItemData                                      uintptr
+}
 
 type msgStruct struct {
 	Hwnd    uintptr
@@ -143,10 +213,35 @@ type trayState struct {
 	iconAdded      bool
 	iconAttempted  bool
 	taskbarCreated uint32
+	drawItems      map[uint]ctl.MenuItem
 }
 
 var tray trayState
 var trayWindowCallback uintptr
+
+func styleTrayPopupWindow() {
+	className, _ := windows.UTF16PtrFromString("#32768")
+	hwnd, _, _ := procFindWindow.Call(uintptr(unsafe.Pointer(className)), 0)
+	runtime.KeepAlive(className)
+	if hwnd == 0 {
+		return
+	}
+	threadID, _, _ := procGetWindowThread.Call(hwnd, 0)
+	if threadID != uintptr(windows.GetCurrentThreadId()) {
+		return
+	}
+	style, _, _ := procGetWindowLongPtr.Call(hwnd, gwlStyle)
+	if style&wsBorder != 0 {
+		procSetWindowLongPtr.Call(hwnd, gwlStyle, style&^uintptr(wsBorder))
+		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoZOrder|swpNoActivate|swpFrameChanged)
+	}
+	corner := uint32(dwmCornerRound)
+	procDwmSetWindowAttribute.Call(hwnd, dwmWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
+	color := uint32(dwmColorNone)
+	procDwmSetWindowAttribute.Call(hwnd, dwmBorderColor, uintptr(unsafe.Pointer(&color)), unsafe.Sizeof(color))
+	runtime.KeepAlive(&corner)
+	runtime.KeepAlive(&color)
+}
 
 // acquireTrayMutex enforces the single tray instance per session.
 var trayMutex windows.Handle
@@ -289,9 +384,94 @@ func trayPoll() {
 	}
 }
 
-func appendItem(menu uintptr, id uint, flags uintptr, label string) {
-	p, _ := windows.UTF16PtrFromString(label)
-	procAppendMenu.Call(menu, flags, uintptr(id), uintptr(unsafe.Pointer(p)))
+func appendItem(menu uintptr, id uint, flags uintptr, item ctl.MenuItem) {
+	if tray.drawItems == nil {
+		tray.drawItems = map[uint]ctl.MenuItem{}
+	}
+	tray.drawItems[id] = item
+	procAppendMenu.Call(menu, flags|mfOwnerDraw, uintptr(id), uintptr(id))
+}
+
+func trayColor(value, fallback string) uintptr {
+	value = strings.TrimPrefix(value, "#")
+	if len(value) != 6 {
+		value = strings.TrimPrefix(fallback, "#")
+	}
+	n, err := strconv.ParseUint(value, 16, 32)
+	if err != nil {
+		n, _ = strconv.ParseUint(strings.TrimPrefix(fallback, "#"), 16, 32)
+	}
+	r, g, b := (n>>16)&255, (n>>8)&255, n&255
+	return uintptr(r | g<<8 | b<<16)
+}
+
+func trayColors() (bg, hover, text, muted, accent, danger uintptr) {
+	p := app.S().ThemePalette
+	if app.S().Theme == "light" {
+		return trayColor(p.Sidebar, "#f3f1eb"), trayColor(p.Panel, "#e9e6de"), trayColor(p.Text, "#242321"), trayColor(p.Muted, "#77736c"), trayColor(p.Accent, "#bd6547"), trayColor("", "#a83f31")
+	}
+	return trayColor(p.Sidebar, "#1f1e1d"), trayColor(p.Panel, "#30302e"), trayColor(p.Text, "#f5f4ef"), trayColor(p.Muted, "#aaa69c"), trayColor(p.Accent, "#e99b80"), trayColor("", "#f29c88")
+}
+
+func drawTrayMenuItem(item drawItemStruct) uintptr {
+	if item.CtlType != odtMenu {
+		return 0
+	}
+	entry, ok := tray.drawItems[uint(item.ItemData)]
+	if !ok {
+		return 0
+	}
+	if entry.ID == "gap" {
+		return 1
+	}
+	bg, hover, fg, muted, accent, danger := trayColors()
+	fill := bg
+	if item.ItemState&odsSelected != 0 {
+		fill = hover
+	}
+	brush, _, _ := procCreateBrush.Call(fill)
+	pen, _, _ := procCreatePen.Call(psSolid, 1, fill)
+	oldBrush, _, _ := procSelectObject.Call(item.HDC, brush)
+	oldPen, _, _ := procSelectObject.Call(item.HDC, pen)
+	procRoundRect.Call(item.HDC, uintptr(item.RcItem.Left+5), uintptr(item.RcItem.Top+1), uintptr(item.RcItem.Right-5), uintptr(item.RcItem.Bottom-1), 18, 18)
+	procSelectObject.Call(item.HDC, oldPen)
+	procSelectObject.Call(item.HDC, oldBrush)
+	procDeleteObject.Call(pen)
+	procDeleteObject.Call(brush)
+	if entry.Checked {
+		markBrush, _, _ := procCreateBrush.Call(accent)
+		oldBrush, _, _ := procSelectObject.Call(item.HDC, markBrush)
+		centerY := (item.RcItem.Top + item.RcItem.Bottom) / 2
+		procEllipse.Call(item.HDC, uintptr(item.RcItem.Left+8), uintptr(centerY-3), uintptr(item.RcItem.Left+14), uintptr(centerY+3))
+		procSelectObject.Call(item.HDC, oldBrush)
+		procDeleteObject.Call(markBrush)
+	}
+	if entry.ID == "status" {
+		fg = muted
+	}
+	if entry.ID == "shutdown" {
+		fg = danger
+	}
+	if item.ItemState&odsDisabled != 0 {
+		fg = muted
+	}
+	procSetBkMode.Call(item.HDC, 1)
+	procSetTextColor.Call(item.HDC, fg)
+	weight := uintptr(500)
+	if entry.ID == "open" {
+		weight = 600
+	}
+	fontName, _ := windows.UTF16PtrFromString("Segoe UI Variable Text")
+	font, _, _ := procCreateFont.Call(uintptr(^uint32(13)), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(fontName)))
+	oldFont, _, _ := procSelectObject.Call(item.HDC, font)
+	text, _ := windows.UTF16FromString(entry.Label)
+	r := item.RcItem
+	r.Left += 17
+	r.Right -= 10
+	procDrawText.Call(item.HDC, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)-1), uintptr(unsafe.Pointer(&r)), dtSingleLine|dtVCenter|dtLeft|dtEndEllipsis)
+	procSelectObject.Call(item.HDC, oldFont)
+	procDeleteObject.Call(font)
+	return 1
 }
 
 // trayDownNote is what the companion can honestly say when the pipe
@@ -324,30 +504,37 @@ func trayShowMenu() {
 	if menu == 0 {
 		return
 	}
+	bg, _, _, _, _, _ := trayColors()
+	backgroundBrush, _, _ := procCreateBrush.Call(bg)
+	if backgroundBrush != 0 {
+		info := menuInfo{CbSize: uint32(unsafe.Sizeof(menuInfo{})), FMask: mimBackground, HbrBack: backgroundBrush}
+		procSetMenuInfo.Call(menu, uintptr(unsafe.Pointer(&info)))
+		runtime.KeepAlive(&info)
+		defer procDeleteObject.Call(backgroundBrush)
+	}
 	defer procDestroyMenu.Call(menu)
+	tray.drawItems = map[uint]ctl.MenuItem{}
+	defer func() { tray.drawItems = nil }()
 	for _, it := range items {
-		flags := uintptr(mfString)
-		if it.Checked {
-			flags |= mfChecked
-		}
+		flags := uintptr(0)
 		if !it.Enabled {
 			flags |= mfDisabled | mfGrayed
 		}
 		switch it.ID {
 		case "status":
-			appendItem(menu, 0, flags, it.Label)
-			procAppendMenu.Call(menu, mfSeparator, 0, 0)
+			appendItem(menu, menuStatus, flags, it)
+			appendItem(menu, menuGap, 0, ctl.MenuItem{ID: "gap"})
 		case "open":
-			appendItem(menu, menuOpen, flags, it.Label)
+			appendItem(menu, menuOpen, flags, it)
 		case "zapret":
-			appendItem(menu, menuZapret, flags, it.Label)
+			appendItem(menu, menuZapret, flags, it)
 		case "vpn":
-			appendItem(menu, menuVPN, flags, it.Label)
+			appendItem(menu, menuVPN, flags, it)
 		case "autostart":
-			appendItem(menu, menuAutostart, flags, it.Label)
+			appendItem(menu, menuAutostart, flags, it)
 		case "shutdown":
-			procAppendMenu.Call(menu, mfSeparator, 0, 0)
-			appendItem(menu, menuShutdown, flags, it.Label)
+			appendItem(menu, menuGap+1, 0, ctl.MenuItem{ID: "gap"})
+			appendItem(menu, menuShutdown, flags, it)
 		}
 	}
 	var pt point
@@ -394,9 +581,33 @@ func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
 		traySyncIcon(true)
 		return 0
 	}
+	if m == wmMeasureItem && l != 0 {
+		var mi measureItemStruct
+		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&mi)), l, unsafe.Sizeof(mi))
+		if mi.CtlType == odtMenu {
+			if _, ok := tray.drawItems[uint(mi.ItemData)]; ok {
+				styleTrayPopupWindow()
+				mi.ItemWidth = 224
+				mi.ItemHeight = 34
+				if mi.ItemID == menuStatus {
+					mi.ItemHeight = 40
+				}
+				if mi.ItemID == menuGap || mi.ItemID == menuGap+1 {
+					mi.ItemHeight = 8
+				}
+				procRtlMoveMemory.Call(l, uintptr(unsafe.Pointer(&mi)), unsafe.Sizeof(mi))
+				return 1
+			}
+		}
+	}
+	if m == wmDrawItem && l != 0 {
+		var item drawItemStruct
+		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&item)), l, unsafe.Sizeof(item))
+		return drawTrayMenuItem(item)
+	}
 	switch m {
 	case trayCallbackMsg:
-		if l == wmRButtonUp || l == wmContextMenu {
+		if l == wmRButtonUp || l == wmContextMenu || l == wmLButtonUp || l == wmLButtonDblClk {
 			trayShowMenu()
 		}
 		return 0

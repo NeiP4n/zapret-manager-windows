@@ -22,11 +22,13 @@ import (
 // stays in skins\ (user-supplied images, not settings).
 
 type stylePresetManifest struct {
-	Name    string            `json:"name"`
-	Theme   string            `json:"theme"`
-	Skin    string            `json:"skin,omitempty"`
-	Created int64             `json:"created"`
-	Files   map[string]string `json:"files,omitempty"` // slot -> file name inside the preset dir
+	Name      string            `json:"name"`
+	Theme     string            `json:"theme"`
+	Palette   app.ThemePalette  `json:"palette,omitempty"`
+	MediaFile string            `json:"media_file,omitempty"`
+	Skin      string            `json:"skin,omitempty"`
+	Created   int64             `json:"created"`
+	Files     map[string]string `json:"files,omitempty"` // slot -> file name inside the preset dir
 }
 
 type stylePresetState struct {
@@ -149,6 +151,14 @@ func listStylePresets() []stylePresetManifest {
 	return out
 }
 
+func stylePresetFileCount(m stylePresetManifest) int {
+	count := len(m.Files)
+	if m.MediaFile != "" {
+		count++
+	}
+	return count
+}
+
 // decodePresetManifest validates ownership, names, extensions and all
 // slot references before a preset can enter the apply/restore path.
 func decodePresetManifest(slug string, b []byte) (stylePresetManifest, error) {
@@ -173,6 +183,18 @@ func decodePresetManifest(slug string, b []byte) (stylePresetManifest, error) {
 		if _, err := canonicalSlotFile(m.Skin, slot, fn); err != nil {
 			return m, err
 		}
+	}
+	if err := validateThemePalette(m.Palette); err != nil {
+		return m, err
+	}
+	if m.MediaFile != "" && m.MediaFile != "background.png" && m.MediaFile != "background.jpg" && m.MediaFile != "background.gif" && m.MediaFile != "background.webp" && m.MediaFile != "background.mp4" && m.MediaFile != "background.webm" {
+		return m, fmt.Errorf("неверный файл фона в профиле")
+	}
+	if m.MediaFile != "" && m.Palette.Media == "" {
+		return m, fmt.Errorf("файл фона не связан с оформлением профиля")
+	}
+	if m.Palette.Media != "" && m.MediaFile != "background."+m.Palette.Media {
+		return m, fmt.Errorf("в профиле отсутствует файл фонового оформления")
 	}
 	return m, nil
 }
@@ -204,6 +226,10 @@ func saveStylePreset(rawName string) (stylePresetManifest, error) {
 }
 
 func saveStylePresetExpected(rawName, expected string) (stylePresetManifest, error) {
+	return saveStylePresetExpectedMode(rawName, expected, false)
+}
+
+func saveStylePresetExpectedMode(rawName, expected string, overwrite bool) (stylePresetManifest, error) {
 	app.AppearanceMu.Lock()
 	defer app.AppearanceMu.Unlock()
 	if err := checkExpectedRevisionLocked(expected, false); err != nil {
@@ -213,25 +239,37 @@ func saveStylePresetExpected(rawName, expected string) (stylePresetManifest, err
 	if err != nil {
 		return stylePresetManifest{}, err
 	}
-	if _, _, err := findStylePreset(name); err == nil {
+	var existingDir string
+	for _, preset := range listStylePresets() {
+		if strings.EqualFold(preset.Name, name) {
+			existingDir = filepath.Join(stylePresetsDir(), presetSlug(preset.Name))
+			break
+		}
+	}
+	if existingDir != "" && !overwrite {
 		return stylePresetManifest{}, fmt.Errorf("профиль стиля «%s» уже есть — удалите его или выберите другое имя", name)
 	}
 	theme := app.S().Theme
-	m := stylePresetManifest{Name: name, Theme: theme, Skin: skinForTheme(theme), Created: time.Now().Unix(), Files: map[string]string{}}
+	m := stylePresetManifest{Name: name, Theme: theme, Palette: app.S().ThemePalette, Skin: skinForTheme(theme), Created: time.Now().Unix(), Files: map[string]string{}}
 	if !themeKnown(theme) {
 		return stylePresetManifest{}, fmt.Errorf("неизвестная тема")
 	}
 	dir := filepath.Join(stylePresetsDir(), presetSlug(name))
-	if fi, err := os.Lstat(dir); err == nil {
-		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return stylePresetManifest{}, fmt.Errorf("недопустимый каталог профиля")
+	if existingDir != "" {
+		dir = existingDir
+	}
+	if existingDir == "" {
+		if fi, err := os.Lstat(dir); err == nil {
+			if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				return stylePresetManifest{}, fmt.Errorf("недопустимый каталог профиля")
+			}
+			ents, err := os.ReadDir(dir)
+			if err != nil || len(ents) != 0 {
+				return stylePresetManifest{}, fmt.Errorf("профиль с похожим именем уже есть или недоступен")
+			}
+		} else if !os.IsNotExist(err) {
+			return stylePresetManifest{}, err
 		}
-		ents, err := os.ReadDir(dir)
-		if err != nil || len(ents) != 0 {
-			return stylePresetManifest{}, fmt.Errorf("профиль с похожим именем уже есть или недоступен")
-		}
-	} else if !os.IsNotExist(err) {
-		return stylePresetManifest{}, err
 	}
 	var changes []app.FileChange
 	for _, slot := range slotIDs(m.Skin) {
@@ -253,11 +291,46 @@ func saveStylePresetExpected(rawName, expected string) (stylePresetManifest, err
 		changes = append(changes, app.FileChange{Path: filepath.Join(dir, fn), Data: b})
 		m.Files[slot] = fn
 	}
+	if m.Palette.Media != "" {
+		fn := "background." + m.Palette.Media
+		b, err := regularFile(app.P("state", "appearance", fn))
+		if err != nil {
+			return stylePresetManifest{}, fmt.Errorf("не удалось прочитать фоновый файл: %w", err)
+		}
+		m.MediaFile = fn
+		changes = append(changes, app.FileChange{Path: filepath.Join(dir, fn), Data: b})
+	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return stylePresetManifest{}, err
 	}
 	changes = append(changes, app.FileChange{Path: filepath.Join(dir, "manifest.json"), Data: b})
+	if existingDir != "" {
+		keep := make(map[string]bool, len(changes))
+		for _, change := range changes {
+			if !change.Remove {
+				keep[filepath.Clean(change.Path)] = true
+			}
+		}
+		entries, err := os.ReadDir(existingDir)
+		if err != nil {
+			return stylePresetManifest{}, err
+		}
+		for _, entry := range entries {
+			path := filepath.Join(existingDir, entry.Name())
+			if keep[filepath.Clean(path)] {
+				continue
+			}
+			info, err := os.Lstat(path)
+			if err != nil {
+				return stylePresetManifest{}, err
+			}
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+				return stylePresetManifest{}, fmt.Errorf("необычный файл в профиле: %s", entry.Name())
+			}
+			changes = append(changes, app.FileChange{Path: path, Remove: true})
+		}
+	}
 	if err := commitAppearance(changes, name, "", nil); err != nil {
 		return stylePresetManifest{}, err
 	}
@@ -297,7 +370,20 @@ func applyStylePresetExpected(name, expected string) error {
 		}
 		changes = append(changes, c...)
 	}
-	return commitAppearance(changes, m.Name, m.Theme, nil)
+	mediaDir := app.P("state", "appearance")
+	for _, ext := range []string{"png", "jpg", "gif", "webp", "mp4", "webm"} {
+		if ext != m.Palette.Media {
+			changes = append(changes, app.FileChange{Path: filepath.Join(mediaDir, "background."+ext), Remove: true})
+		}
+	}
+	if m.MediaFile != "" {
+		b, err := regularFile(filepath.Join(dir, m.MediaFile))
+		if err != nil {
+			return fmt.Errorf("фоновый файл профиля повреждён: %w", err)
+		}
+		changes = append(changes, app.FileChange{Path: filepath.Join(mediaDir, m.MediaFile), Data: b})
+	}
+	return commitAppearancePalette(changes, m.Name, m.Theme, &m.Palette, nil)
 }
 
 // Overridable only for deterministic tests; production uses secure native
@@ -350,8 +436,8 @@ func registerStylePresets() {
 		active := st.Active
 		items := []M{}
 		for _, m := range listStylePresets() {
-			items = append(items, M{"name": m.Name, "theme": m.Theme, "skin": m.Skin,
-				"created": m.Created, "files": len(m.Files), "active": strings.EqualFold(m.Name, active)})
+			items = append(items, M{"name": m.Name, "theme": m.Theme, "skin": m.Skin, "palette": m.Palette,
+				"created": m.Created, "files": stylePresetFileCount(m), "active": strings.EqualFold(m.Name, active)})
 		}
 		snapshot, err := currentAppearanceLocked()
 		if err != nil {
@@ -364,7 +450,7 @@ func registerStylePresets() {
 		if err := appearancePrecheck(expected); err != nil {
 			return nil, err
 		}
-		m, err := saveStylePresetExpected(a.S("name"), expected)
+		m, err := saveStylePresetExpectedMode(a.S("name"), expected, a.B("overwrite"))
 		if err != nil {
 			return nil, err
 		}
@@ -372,7 +458,7 @@ func registerStylePresets() {
 		if err != nil {
 			return nil, err
 		}
-		return M{"name": m.Name, "theme": m.Theme, "files": len(m.Files), "appearance": snap}, nil
+		return M{"name": m.Name, "theme": m.Theme, "files": stylePresetFileCount(m), "appearance": snap}, nil
 	})
 	reg("style_preset_apply", func(ctx context.Context, a Args) (any, error) {
 		name := a.S("name")

@@ -55,9 +55,31 @@ type Settings struct {
 	NightUpdTime string `json:"night_upd_time"` // HH:MM
 
 	// UI
-	Theme  string `json:"theme"`
-	Mirror string `json:"mirror"` // GitHub proxy prefix ("" = direct)
-	Port   int    `json:"port"`
+	Theme             string       `json:"theme"`
+	ThemePalette      ThemePalette `json:"theme_palette,omitempty"`
+	Mirror            string       `json:"mirror"` // GitHub proxy prefix ("" = direct)
+	Port              int          `json:"port"`
+	UIMode            string       `json:"ui_mode"`
+	OnboardingPending bool         `json:"onboarding_pending,omitempty"`
+}
+
+// ThemePalette stores user-selected colors and corner roundness for the shared UI.
+type ThemePalette struct {
+	Background        string `json:"background,omitempty"`
+	Panel             string `json:"panel,omitempty"`
+	Sidebar           string `json:"sidebar,omitempty"`
+	Text              string `json:"text,omitempty"`
+	Muted             string `json:"muted,omitempty"`
+	Accent            string `json:"accent,omitempty"`
+	Border            string `json:"border,omitempty"`
+	Radius            int    `json:"radius,omitempty"`
+	Backdrop          string `json:"backdrop,omitempty"`
+	Font              string `json:"font,omitempty"`
+	SidebarPosition   string `json:"sidebar_position,omitempty"`
+	Media             string `json:"media,omitempty"`
+	MediaOpacity      int    `json:"media_opacity,omitempty"`
+	Glass             bool   `json:"glass,omitempty"`
+	PanelTransparency int    `json:"panel_transparency,omitempty"`
 }
 
 func defaultSettings() Settings {
@@ -70,6 +92,7 @@ func defaultSettings() Settings {
 		Theme:        "dark", // a stored "auto" is an explicit system-theme preference
 		Port:         DefaultPort,
 		NightUpdTime: "04:40",
+		UIMode:       "advanced",
 	}
 }
 
@@ -79,6 +102,43 @@ var (
 )
 
 func settingsPath() string { return P("state", "settings.json") }
+
+// InitializeUIMode records whether the shared data root is a first install
+// before EnsureDirs or the installer creates new files. A prior settings file
+// or any existing data marks a legacy install; legacy installs stay Advanced.
+// A clean install persists onboarding state so it survives service restarts.
+func InitializeUIMode() error {
+	if Exists(settingsPath()) {
+		return nil
+	}
+	entries, err := os.ReadDir(Base)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("не удалось определить, является ли установка новой: %w", err)
+	}
+	fresh := os.IsNotExist(err) || len(entries) == 0
+	Update(func(s *Settings) {
+		if fresh {
+			s.UIMode = ""
+			s.OnboardingPending = true
+			return
+		}
+		s.UIMode = "advanced"
+		s.OnboardingPending = false
+	})
+	return nil
+}
+
+// SetUIMode saves a supported presentation mode and completes first-run onboarding.
+func SetUIMode(mode string) error {
+	if mode != "simple" && mode != "advanced" {
+		return fmt.Errorf("неизвестный режим интерфейса: %q", mode)
+	}
+	Update(func(s *Settings) {
+		s.UIMode = mode
+		s.OnboardingPending = false
+	})
+	return nil
+}
 
 // S returns a copy of the current settings.
 func S() Settings {
@@ -122,6 +182,11 @@ func loadLocked() {
 	}
 	if s.Port == 0 {
 		s.Port = DefaultPort
+	}
+	if s.OnboardingPending {
+		s.UIMode = ""
+	} else if s.UIMode != "simple" && s.UIMode != "advanced" {
+		s.UIMode = "advanced"
 	}
 	cur = &s
 }

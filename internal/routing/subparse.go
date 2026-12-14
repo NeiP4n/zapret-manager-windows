@@ -2,6 +2,7 @@ package routing
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -25,6 +26,31 @@ type ParseResult struct {
 	Kind  string       `json:"kind"` // clash | links
 	Nodes []ParsedNode `json:"nodes"`
 	Good  int          `json:"good"`
+}
+
+// validServerAddress rejects malformed single-label values such as "120".
+// Public VPN endpoints must be IP addresses or fully qualified DNS names;
+// accepting a bare label postpones the error until Zapret policy apply.
+func validServerAddress(value string) bool {
+	host := strings.TrimSpace(serverHost(value))
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if !strings.Contains(host, ".") || strings.ContainsAny(host, "_/ ") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 const maxNodesPerSub = 500
@@ -151,6 +177,8 @@ func parseClash(t string) (ParseResult, error) {
 			port, ok := yamlPort(raw["port"])
 			if yamlStr(raw["server"]) == "" || !ok {
 				bad = "не указан сервер или порт"
+			} else if !validServerAddress(yamlStr(raw["server"])) {
+				bad = "неверный адрес сервера"
 			} else {
 				raw["port"] = port // coerce "443" → 443, mihomo is strict
 			}
@@ -193,6 +221,8 @@ func parseLinks(t string) (ParseResult, error) {
 			}
 		case junkName(name):
 			n.Bad = "служебная строка провайдера, не сервер"
+		case !validServerAddress(fmt.Sprint(px["server"])):
+			n.Bad = "неверный адрес сервера"
 		default:
 			n.Proxy = px
 		}

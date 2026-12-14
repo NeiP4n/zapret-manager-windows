@@ -1,9 +1,9 @@
 package routing
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"context"
 	"net"
 	"net/netip"
 	"sort"
@@ -56,12 +56,18 @@ var (
 // the generated config's route-exclude-address (engine.go).
 func resolvedOwnEndpoints(c Config) ([]string, error) {
 	seen := map[string]bool{}
+	seenHosts := map[string]bool{}
 	var out []string
 	var errs []error
 	for _, s := range ownNodeEndpoints(c) {
+		host := strings.ToLower(strings.TrimSuffix(serverHost(s), "."))
+		if host == "" || seenHosts[host] {
+			continue
+		}
+		seenHosts[host] = true
 		ips := resolveEndpointIPs(s)
 		if len(ips) == 0 {
-			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s для исключений Zapret", serverHost(s)))
+			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s для исключений Zapret", host))
 			continue
 		}
 		for _, ip := range ips {

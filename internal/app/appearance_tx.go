@@ -198,29 +198,35 @@ func recoveryFailure(cause, rollback error, verifiedPath string) error {
 // on a source pathname that no longer resolves to the original snapshot.
 func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadata *AppearanceSnapshot) (string, []byte, error) {
 	type entry struct {
-		Path string
+		Path   string
 		Exists bool
-		Mode fs.FileMode
-		Data []byte
+		Mode   fs.FileMode
+		Data   []byte
 	}
 	record := struct {
-		Files []entry
+		Files       []entry
 		MissingDirs []string
-		Appearance *AppearanceSnapshot
+		Appearance  *AppearanceSnapshot
 	}{Appearance: metadata}
 	for _, snap := range snaps {
 		rel, err := filepath.Rel(Base, snap.path)
-		if err != nil { return "", nil, err }
+		if err != nil {
+			return "", nil, err
+		}
 		record.Files = append(record.Files, entry{filepath.ToSlash(rel), snap.exists, snap.mode, snap.data})
 	}
 	for path := range missing {
 		rel, err := filepath.Rel(Base, path)
-		if err != nil { return "", nil, err }
+		if err != nil {
+			return "", nil, err
+		}
 		record.MissingDirs = append(record.MissingDirs, filepath.ToSlash(rel))
 	}
 	sort.Strings(record.MissingDirs)
 	snapshotBytes, err := json.Marshal(record)
-	if err != nil { return "", nil, err }
+	if err != nil {
+		return "", nil, err
+	}
 
 	if fi, err := os.Lstat(Base); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return "", nil, fmt.Errorf("недопустимая база оформления: %v", err)
@@ -233,9 +239,13 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 	if err := GuardAppearancePath(P("tmp", "appearance-recovery-snapshot")); err != nil {
 		return "", nil, err
 	}
-	if err := appearanceEnsureDir(P("tmp")); err != nil { return "", nil, err }
+	if err := appearanceEnsureDir(P("tmp")); err != nil {
+		return "", nil, err
+	}
 	dir, err := appearanceMkdirTemp(P("tmp"), "appearance-recovery-")
-	if err != nil { return "", nil, err }
+	if err != nil {
+		return "", nil, err
+	}
 	if err := atomicAppearanceWrite(filepath.Join(dir, "snapshot.json"), snapshotBytes, 0600); err != nil {
 		if survivor, cleanupErr := appearanceCleanupRecovery(dir, snapshotBytes); cleanupErr != nil {
 			return "", nil, recoveryFailure(err, cleanupErr, survivor)
@@ -251,7 +261,9 @@ func saveRecoverySnapshot(snaps []fileSnapshot, missing map[string]bool, metadat
 // handle-relative write. Failure to publish is explicitly unverified.
 func appearanceCleanupRecovery(dir string, snapshotBytes []byte) (string, error) {
 	_, cleanupErr := appearanceCleanupRecoveryPlatform(dir)
-	if cleanupErr == nil { return "", nil }
+	if cleanupErr == nil {
+		return "", nil
+	}
 	survivor, rescueErr := appearancePublishVerifiedRecovery(snapshotBytes)
 	if rescueErr != nil {
 		return "", errors.Join(cleanupErr, fmt.Errorf("аварийный снимок не удалось независимо сохранить и проверить: %w", rescueErr))
@@ -268,6 +280,7 @@ func appearanceCleanupRecovery(dir string, snapshotBytes []byte) (string, error)
 // unrelated settings fields. Skin is derived from Theme.
 type AppearanceSnapshot struct {
 	Theme    string
+	Palette  ThemePalette
 	Skin     string
 	Active   string
 	Revision uint64
@@ -422,11 +435,17 @@ func ApplyFileChangesWithRollback(changes []FileChange, ops FileOps, finish, und
 // under setMu. It is the last operation of an appearance transaction;
 // a failed write leaves both the cached settings and disk unchanged.
 func SetThemeChecked(theme string) error {
+	return SetThemeAppearanceChecked(theme, S().ThemePalette)
+}
+
+// SetThemeAppearanceChecked atomically persists the base theme and palette.
+func SetThemeAppearanceChecked(theme string, palette ThemePalette) error {
 	setMu.Lock()
 	defer setMu.Unlock()
 	loadLocked()
 	next := *cur
 	next.Theme = theme
+	next.ThemePalette = palette
 	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err

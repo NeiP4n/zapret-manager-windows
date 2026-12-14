@@ -284,12 +284,18 @@ func foreignMaterialEqual(a, b ForeignSnapshot) bool {
 var (
 	foreignMu       sync.Mutex
 	foreignDetectAt time.Time
-	detectForeign = Detect
+	detectForeign   = Detect
 
 	// Protected by routingApplyMu, independent of the display snapshot.
-	foreignApplied ForeignSnapshot
-	foreignAppliedAt time.Time
+	foreignApplied      ForeignSnapshot
+	foreignAppliedAt    time.Time
 	foreignAppliedNodes []string
+	// A cached DNS failure must not make the minute refresh restart mihomo
+	// over and over. Retry when the endpoint cache expires or the desired
+	// endpoint policy changes; explicit forced applies still run immediately.
+	foreignResolutionFailed bool
+	foreignFailedSnapshot   ForeignSnapshot
+	foreignFailedNodes      []string
 )
 
 func RefreshForeign() ForeignSnapshot {
@@ -329,10 +335,26 @@ func refreshForeignPolicyForced(throttle, force bool) error {
 	nodes := ownNodeEndpoints(c)
 	sort.Strings(nodes)
 	now := time.Now()
+	if !force && foreignResolutionFailed &&
+		foreignMaterialEqual(snap, foreignFailedSnapshot) &&
+		strings.Join(nodes, "\n") == strings.Join(foreignFailedNodes, "\n") &&
+		!ownResolutionStale(nodes, now) {
+		return nil
+	}
 	if !force && !ownResolutionStale(nodes, now) && !foreignPolicyNeedsApply(snap, nodes, now, zapret.RoutingPolicyHealthy()) {
 		return nil
 	}
-	return restartWithSnapshotLocked(snap, running)
+	err := restartWithSnapshot(snap, running, force)
+	if err != nil && strings.Contains(err.Error(), "не удалось разрешить адрес VPN-узла") {
+		foreignResolutionFailed = true
+		foreignFailedSnapshot = snap
+		foreignFailedNodes = append(foreignFailedNodes[:0], nodes...)
+	} else if err == nil {
+		foreignResolutionFailed = false
+		foreignFailedSnapshot = ForeignSnapshot{}
+		foreignFailedNodes = nil
+	}
+	return err
 }
 
 func foreignPolicyNeedsApply(snap ForeignSnapshot, nodes []string, now time.Time, healthy bool) bool {

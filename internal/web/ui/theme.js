@@ -8,14 +8,9 @@ const ZMTheme = (() => {
   const marker = root.getAttribute('data-skin') || root.getAttribute('data-theme');
   const initial = valid(marker) ? marker : 'dark';
   function paint(theme) {
-    if (theme === 'ultrakill') {
-      root.setAttribute('data-skin', 'ultrakill');
-      root.setAttribute('data-theme', 'dark');
-    } else {
-      root.removeAttribute('data-skin');
-      if (theme === 'auto') root.removeAttribute('data-theme');
-      else root.setAttribute('data-theme', theme);
-    }
+    root.removeAttribute('data-skin');
+    if (theme === 'auto') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', theme === 'ultrakill' ? 'dark' : theme);
   }
   function save(theme) {
     try { localStorage.setItem('zm-theme', theme); } catch (e) {}

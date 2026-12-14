@@ -34,6 +34,9 @@ ZM.page('zapret', {
     head += conflictsBlock(z.conflicts);
     if (z.defender_blocked) head += defBlock('defallow');
     if (!z.installed) {
+      if (ZM.uiMode === 'simple') return head + card('Защита сайтов', `
+        <p>Zapret помогает открывать сайты, которые провайдер блокирует.</p>
+        <div class="zm-actions">${btn('install', 'Установить защиту', 'pri')}</div>`);
       return head + card('Zapret не установлен', `
         <p>Zapret — это <b>winws.exe</b> из проекта bol-van/zapret с драйвером WinDivert. Он меняет первые пакеты соединений так, что DPI провайдера не узнаёт заблокированный сайт. Устанавливается последняя версия с GitHub.</p>
         <div class="zm-actions">${btn('install', 'Установить', 'pri')}${btn('full', 'Установить и настроить (v7 + hosts + Gv1)')}</div>`);
@@ -48,8 +51,34 @@ ZM.page('zapret', {
         ${btn('restart', 'Перезапустить')}${btn('install', 'Обновить')}${btn('full', 'Переустановить и настроить')}
         ${btn('log', 'Журнал winws')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}
       </div>`, stBadge(true, z.running, { off: z.enabled ? 'не запущен' : 'выключен' }));
+    if (ZM.uiMode === 'simple') return this.renderSimple(z, head);
     head += tabs('zapret', [['str', 'Стратегии'], ['dg', 'Discord и игры'], ['lists', 'Списки'], ['test', 'Тест и автоподбор'], ['edit', 'Редактор']], this.tab);
     return head + await this['tab_' + this.tab](z);
+  },
+
+  async renderSimple(z, head) {
+    const flowseal = await ZM.api('strategy_list', { kind: 'flowseal', peek: true }).catch(() => ({ items: [] }));
+    const currentV = Number(((z.strategy || '').match(/\bv(\d+)\b/i) || [])[1]) || 7;
+    const variants = Array.from({ length: 10 }, (_, i) => [i + 1, `Вариант ${i + 1}`]);
+    const extra = await this['tab_' + this.tab](z);
+    return `${head}<div class="zm-simple-feature-page">
+      ${card(`${ZMRoutePresets.icon('shield')}Защита сайтов`, `
+        <p class="hint">${z.running ? 'Защита работает.' : 'Защита сейчас выключена.'} Изменение применится сразу.</p>
+        <div class="zm-simple-feature-actions">${z.running ? btn('stop', 'Выключить защиту') : btn('start', 'Включить защиту', 'pri')}${btn('restart', 'Перезапустить')}</div>`, stBadge(true, z.running, { off: z.enabled ? 'не запущена' : 'выключена' }))}
+      ${card(`${ZMRoutePresets.icon('globe')}Выбрать способ обхода`, `
+        <p class="hint">Начните с рекомендованного варианта. Если сайты не открываются, выберите другой.</p>
+        <label class="field"><span>Основной вариант</span>${sel('simpleZapretVariant', variants, currentV, 'simpleZapretVariant')}</label>
+        ${flowseal.items && flowseal.items.length ? `<label class="field"><span>Готовый профиль сайтов, видео и игр</span>${sel('simpleFlowseal', flowseal.items, z.flowseal, 'simpleFlowseal')}</label>` : ''}
+        ${tog('quic', 'Помочь с видео в браузере', 'Некоторые браузеры используют особый режим передачи видео.', z.quic_yt, 'quic')}`)}
+      <details class="zm-simple-more" data-simple-advanced ${this.simpleAdvancedOpen ? 'open' : ''}>
+        <summary>Другие настройки защиты</summary>
+        <div class="zm-simple-more-body">${tabs('zapret', [['str', 'Способы обхода'], ['dg', 'Discord и игры'], ['lists', 'Списки сайтов'], ['test', 'Проверка'], ['edit', 'Технические настройки']], this.tab)}${extra}</div>
+      </details>
+    </div>`;
+  },
+  mounted(el) {
+    const more = el.querySelector('[data-simple-advanced]');
+    if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
   },
 
   async tab_str(z) {
@@ -198,6 +227,8 @@ ZM.page('zapret', {
 
   act: {
     tab(b) { this.tab = b.dataset.tab; ZM.refresh(); },
+    simpleZapretVariant(b) { ZM.call('strategy_set', { kind: 'v', id: b.value }, { ok: 'Способ обхода изменён' }); },
+    simpleFlowseal(b) { ZM.call('strategy_set', { kind: 'flowseal', id: b.value }, { ok: 'Готовый профиль применён' }); },
     async install() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret', mode: 'auto' }); },
     defallow() { ZM.call('zapret_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret', mode: 'auto' }); },
     async full() { if (!await beforeZapret()) return; if (await ZM.confirm('Переустановить и настроить?', 'Zapret будет удалён и поставлен заново, затем применятся v7, блоки hosts и игровая стратегия Gv1.')) ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret', mode: 'auto' }); },

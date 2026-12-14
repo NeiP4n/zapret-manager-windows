@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div id="zm-bg-media" aria-hidden="true"></div>
 <div class="zm-shell">
   <aside class="zm-side" id="side">
     <div class="zm-brand">
@@ -16,16 +17,8 @@
       <div><b>Zapret Manager</b><small>для Windows</small></div>
     </div>
     <nav id="nav"></nav>
-    <div class="uk-portrait"></div>
     <div class="zm-side-foot">
-      <label class="zm-theme-label" for="themeBtn">Тема
-        <select class="zm-theme" id="themeBtn" aria-label="Тема оформления">
-          <option value="dark" selected>Тёмная</option>
-          <option value="light">Светлая</option>
-          <option value="auto">Системная</option>
-          <option value="ultrakill">ULTRAKILL</option>
-        </select>
-      </label>
+      <a class="zm-appearance-link" id="appearanceLink" href="#appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.2a2.1 2.1 0 0 0 1.5-3.6 1.2 1.2 0 0 1 .9-2h1.2A4.2 4.2 0 0 0 21 11.2C21 6.7 16.9 3 12 3Z"/><circle cx="7.8" cy="10" r="1"/><circle cx="11" cy="6.8" r="1"/><circle cx="15.2" cy="7.8" r="1"/></svg><span>Оформление</span></a>
       <span id="ver"></span>
     </div>
   </aside>
@@ -41,13 +34,16 @@
 <div id="toasts"></div>
 <div id="modal" class="zm-modal" hidden></div>
 <script src="core.js"></script>
+<script src="onboarding.js"></script>
+<script src="route_presets.js"></script>
 <script src="p_dash.js"></script>
 <script src="p_zapret.js"></script>
 <script src="p_net.js"></script>
 <script src="p_route.js"></script>
 <script src="p_vpn.js"></script>
+<script src="p_simple.js"></script>
 <script src="p_sys.js"></script>
-<script src="uk.js"></script>
+<script src="p_appearance.js"></script>
 <script>ZM.start();</script>
 </body>
 </html>
