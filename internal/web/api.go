@@ -34,7 +34,9 @@ func job(name, label string, fn func(j *app.Job) error) (any, error) {
 
 var once sync.Once
 
-func registerAll() { once.Do(func() { register(); registerSkin(); registerStylePresets() }) }
+func registerAll() {
+	once.Do(func() { register(); registerSkin(); registerStylePresets(); registerAppIcon() })
+}
 
 func register() {
 	// ---------- common ----------
@@ -1072,6 +1074,7 @@ type DashInfo struct {
 	Quic               bool               `json:"quic_blocked"`
 	Direct             bool               `json:"direct"` // «Всё напрямую» (П11)
 	Host               string             `json:"host"`   // 1.3.5: "console" | "service" | "" — who hosts this process
+	AppIcon            string             `json:"app_icon"`
 	UIMode             string             `json:"ui_mode"`
 	OnboardingPending  bool               `json:"onboarding_pending"`
 }
@@ -1114,6 +1117,7 @@ func Dashboard() DashInfo {
 		Host: HostKind()}
 	s := app.S()
 	d.UIMode, d.OnboardingPending = s.UIMode, s.OnboardingPending
+	d.AppIcon = s.AppIcon
 	for _, it := range hosts.Status().Items {
 		if it.Enabled {
 			d.Hosts++

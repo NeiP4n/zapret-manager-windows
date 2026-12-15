@@ -212,6 +212,10 @@ type trayState struct {
 	quit           bool
 	iconAdded      bool
 	iconAttempted  bool
+	iconID         string
+	wantedIcon     string
+	iconReply      chan string
+	iconPending    bool
 	taskbarCreated uint32
 	drawItems      map[uint]ctl.MenuItem
 }
@@ -269,11 +273,24 @@ func releaseTrayMutex() {
 	}
 }
 
-func trayHIcon() uintptr {
+func trayHIcon() uintptr { return trayIconHandle(trayIconData) }
+
+func trayIconFor(id string) uintptr {
+	if id == app.DefaultAppIcon {
+		return trayHIcon()
+	}
+	data, ok := app.AppIconBytes(id)
+	if !ok {
+		return 0
+	}
+	return trayIconHandle(data)
+}
+
+func trayIconHandle(data []byte) uintptr {
 	// Use a small DIB from the embedded tray.ico first, rather than
 	// always decoding its largest (PNG) image. Try the other entries
 	// if the preferred image cannot be loaded by this shell.
-	for _, image := range trayIconResources(trayIconData) {
+	for _, image := range trayIconResources(data) {
 		// CreateIconFromResourceEx requires DWORD-aligned resource bits.
 		// The offset of an image inside an ICO need not be aligned.
 		aligned := make([]uint32, (len(image)+3)/4)
@@ -316,6 +333,9 @@ func traySyncIcon(shellRecreated bool) {
 	}
 	if tray.hicon == 0 {
 		tray.hicon = trayHIcon()
+		if tray.hicon != 0 {
+			tray.iconID = app.DefaultAppIcon
+		}
 		if tray.hicon == 0 {
 			if !tray.iconAttempted {
 				app.Logf("tray: не удалось загрузить tray.ico; повторим")
@@ -344,7 +364,51 @@ func trayQuit() {
 	procPostQuitMsg.Call(0)
 }
 
+// Poll the narrow, read-only host command asynchronously: a slow pipe must
+// never block the tray's window thread or discard the last known selection.
+func trayPollIconChoice() {
+	if tray.iconPending {
+		select {
+		case id := <-tray.iconReply:
+			tray.iconPending = false
+			if app.ValidAppIcon(id) {
+				tray.wantedIcon = id
+			}
+		default:
+		}
+	}
+	if !tray.iconPending {
+		tray.iconPending = true
+		reply, backend := tray.iconReply, tray.backend
+		go func() {
+			id, ok := backend.Icon()
+			if !ok {
+				id = ""
+			}
+			reply <- id
+		}()
+	}
+	if tray.hicon == 0 || !app.ValidAppIcon(tray.wantedIcon) {
+		return
+	}
+	id, handle, changed := replaceTrayIcon(tray.iconID, tray.hicon, tray.wantedIcon, trayIconFor,
+		func(h uintptr) bool {
+			old := tray.hicon
+			tray.hicon = h
+			tray.iconAdded = syncTrayRegistration(tray.iconAdded, false, trayNotify)
+			tray.hicon = old
+			return tray.iconAdded
+		},
+		func(h uintptr) { procDestroyIcon.Call(h) })
+	tray.iconID, tray.hicon = id, handle
+	if changed {
+		// Refresh Explorer in the actual user session, not only in session 0.
+		go osx.NotifyIconRefresh(osx.ShortcutIconPath(app.ExePath(), id))
+	}
+}
+
 func trayPoll() {
+	trayPollIconChoice()
 	// MODIFY also detects a lost icon if the elevated window missed
 	// the shell broadcast. Retry ADD while Explorer is unavailable.
 	traySyncIcon(false)
@@ -637,7 +701,7 @@ func trayWndProc(hwnd uintptr, m uint32, w, l uintptr) uintptr {
 }
 
 func trayLoop(b trayBackend) error {
-	tray = trayState{backend: b, started: time.Now()}
+	tray = trayState{backend: b, started: time.Now(), iconReply: make(chan string, 1)}
 	taskbarName, _ := windows.UTF16PtrFromString("TaskbarCreated")
 	msg, _, msgErr := procRegisterMessage.Call(uintptr(unsafe.Pointer(taskbarName)))
 	tray.taskbarCreated = uint32(msg)
@@ -689,6 +753,7 @@ func trayLoop(b trayBackend) error {
 		return fmt.Errorf("SetTimer: %v", err)
 	}
 	traySyncIcon(false)
+	trayPollIconChoice()
 	var m msgStruct
 	for {
 		r, _, err := procGetMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)

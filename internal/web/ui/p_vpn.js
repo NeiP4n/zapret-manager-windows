@@ -277,7 +277,20 @@ ZM.page('vpn', {
   dot: d => d && d.routing && d.routing.config && d.routing.config.vpn && d.routing.config.vpn.enabled
     ? (d.routing.running ? 'ok' : 'bad') : '',
   async render() {
-    const st = this.st = await ZM.api('vpn_status');
+    // A failed full render leaves no controls for a partial update to repair.
+    const request = this.renderRequest = {};
+    this.renderRetry = false;
+    this.statusRetry = false;
+    let st;
+    try {
+      st = await ZM.api('vpn_status');
+    } catch (e) {
+      if (ZM.cur !== 'vpn' || this.renderRequest !== request) return;
+      this.renderRetry = true;
+      throw e;
+    }
+    if (ZM.cur !== 'vpn' || this.renderRequest !== request) return;
+    this.st = st;
     vpnBkState = null; vpnPickerBucket = null; // fresh editor state per visit
     this.selCountry = undefined;
     if (ZM.uiMode === 'simple') return this.renderSimple(st);
@@ -322,11 +335,19 @@ ZM.page('vpn', {
     const more = el.querySelector('[data-simple-advanced]');
     if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
   },
+  live() {
+    // Retry a failed partial update on the next successful dashboard poll.
+    // Do not re-render the editor or poll VPN status continuously.
+    if (this.renderRetry) return ZM.render();
+    if (this.statusRetry && ZM.uiMode !== 'simple') return this.update();
+  },
   async update() {
-    if (ZM.uiMode === 'simple') { await ZM.render(); return; }
+    if (this.renderRetry || ZM.uiMode === 'simple') { await ZM.render(); return; }
     if (!this.st) return;
-    const st = this.st = await ZM.api('vpn_status').catch(() => null);
-    if (!st) return;
+    this.statusRetry = false;
+    const st = await ZM.api('vpn_status').catch(() => null);
+    if (!st) { this.statusRetry = true; return; }
+    this.st = st;
     const set = (id, html) => { const e = document.getElementById(id); if (e) e.innerHTML = html; };
     set('vpnTop', vpnTopHTML(st));
     set('vpnMode', vpnModeHTML(st));

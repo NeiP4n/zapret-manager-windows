@@ -202,13 +202,8 @@ ZM.page('simple', {
         const accepted = await ZM.confirm('Есть пересечения маршрутов', `${exact ? `${exact} доменов уже указано в другом маршруте. ` : ''}${parent ? `${parent} доменов пересекаются с более широкими правилами. ` : ''}Продолжить и добавить выбранный набор?`, 'Продолжить');
         if (!accepted) return;
       }
-      const next = JSON.parse(JSON.stringify(simpleRouteState));
-      // Exact entries move to the requested route; disabled state is retained.
-      for (const id of ['vpn', 'direct', 'zapret']) {
-        if (id === target) continue;
-        next[id] = next[id].filter(e => !domains.includes(ZMRoutePresets.normalizeDomain(e.text)));
-      }
-      next[target] = ZMRoutePresets.mergeEntries(next[target], domains);
+      // Exact entries move to the requested route without changing their enabled state.
+      const next = ZMRoutePresets.moveDomains(simpleRouteState, target, domains);
       ZM.closeModal();
       await simpleCommit(next, 'Добавление готовых маршрутов');
     },

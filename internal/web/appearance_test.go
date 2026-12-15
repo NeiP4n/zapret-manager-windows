@@ -43,10 +43,17 @@ func appearanceFixture(t *testing.T) {
 	oldBase := app.Base
 	app.Base = t.TempDir()
 	app.ReloadSettings()
-	oldOps, oldSet := appearanceOps, appearanceSetTheme
+	oldOps, oldSet, oldSetPalette := appearanceOps, appearanceSetTheme, appearanceSetPalette
 	appearanceOps = app.FileOps{}
 	appearanceSetTheme = app.SetThemeChecked
-	t.Cleanup(func() { appearanceOps = oldOps; appearanceSetTheme = oldSet; app.Base = oldBase; app.ReloadSettings() })
+	appearanceSetPalette = app.SetThemeAppearanceChecked
+	t.Cleanup(func() {
+		appearanceOps = oldOps
+		appearanceSetTheme = oldSet
+		appearanceSetPalette = oldSetPalette
+		app.Base = oldBase
+		app.ReloadSettings()
+	})
 	if err := app.SetThemeChecked("ultrakill"); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +203,7 @@ func TestAppearanceC33MarkerAndThemeFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	before = fileState(t)
-	appearanceSetTheme = func(s string) error {
+	appearanceSetPalette = func(theme string, palette app.ThemePalette) error {
 		app.Update(func(st *app.Settings) { st.Port = 17777 })
 		return injected
 	}

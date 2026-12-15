@@ -24,6 +24,7 @@ import (
 // Commands — the fixed set, nothing else is accepted.
 const (
 	CmdStatus    = "status"
+	CmdAppIcon   = "app_icon"
 	CmdZapretOn  = "zapret_on"
 	CmdZapretOff = "zapret_off"
 	CmdVPNOn     = "vpn_on"
@@ -54,6 +55,7 @@ type Response struct {
 
 // Status is what the tray shows: plain words, live facts.
 type Status struct {
+	AppIcon    string `json:"app_icon,omitempty"`
 	Host       string `json:"host"` // "service" | "console"
 	ZapretName string `json:"zapret_name"`
 	ZapretOn   bool   `json:"zapret_on"`
@@ -206,6 +208,8 @@ func Execute(cmd string) (Status, error) {
 	switch cmd {
 	case CmdStatus:
 		return HostStatus(), nil
+	case CmdAppIcon:
+		return Status{AppIcon: app.S().AppIcon}, nil
 	case CmdZapretOn, CmdZapretOff:
 		on := cmd == CmdZapretOn
 		s := app.S()
@@ -275,7 +279,7 @@ var (
 // Handle is the pipe server's dispatch: request in, response out.
 func Handle(req Request) Response {
 	deadline := actionDeadline
-	if req.Cmd == CmdStatus {
+	if req.Cmd == CmdStatus || req.Cmd == CmdAppIcon {
 		deadline = statusDeadline
 	}
 	type result struct {

@@ -72,6 +72,13 @@ func boot() {
 			app.Logf("boot panic: %v", r)
 		}
 	}()
+	if !app.Dev && (app.ServiceMode || app.ConsoleMode) {
+		defer func() {
+			if err := osx.SyncAppIconShortcuts(); err != nil {
+				app.Logf("shortcut icon: %v", err)
+			}
+		}()
+	}
 	if app.S().DirectAll {
 		// «Всё напрямую» (П11) переживает перезапуск службы: компоненты
 		// остаются выключенными, пока пользователь не выключит режим.

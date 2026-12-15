@@ -727,3 +727,17 @@ body.zm-layout-transition .zm-main { animation:zm-layout-main-in .3s cubic-bezie
 @media (prefers-reduced-motion: reduce) {
   *,*::before,*::after { scroll-behavior:auto !important; animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; }
 }
+
+/* App icon selection is independent of themes and appearance presets. */
+:root[data-app-icon]:not([data-app-icon="classic"]) .zm-brand .zm-logo {
+  display: grid; background: none; border-radius: 0; box-shadow: none;
+}
+.zm-logo img { width: 100%; height: 100%; object-fit: contain; }
+.zm-app-icon-choices .btn { display: inline-flex; gap: 8px; align-items: center; }
+.zm-app-icon-preview { width: 24px; height: 24px; object-fit: contain; flex: none; }
+span.zm-app-icon-preview { display: grid; place-items: center; background: var(--accent); color: #fff; border-radius: 6px; font: 700 15px var(--serif); }
+:root[data-app-icon]:not([data-app-icon="classic"])[data-skin="ultrakill"].uk-has-logo .zm-brand {
+  flex-direction: row; align-items: center; gap: 10px;
+}
+:root[data-app-icon]:not([data-app-icon="classic"])[data-skin="ultrakill"].uk-has-logo .zm-brand::before { content: none; }
+:root[data-app-icon]:not([data-app-icon="classic"])[data-skin="ultrakill"].uk-has-logo .zm-brand .zm-logo { display: grid; background: none; }

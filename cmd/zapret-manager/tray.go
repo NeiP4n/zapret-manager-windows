@@ -1,6 +1,9 @@
 package main
 
-import "github.com/zapretmanager/zmwin/internal/ctl"
+import (
+	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/ctl"
+)
 
 // Tray backends (1.3.6, part D): the companion in the user session
 // reaches the host through the control pipe; the console host serves
@@ -11,6 +14,7 @@ import "github.com/zapretmanager/zmwin/internal/ctl"
 type trayBackend interface {
 	Status() (ctl.Status, bool) // bool = state known (channel reachable)
 	Do(cmd string) bool
+	Icon() (string, bool)
 }
 
 type pipeBackend struct{}
@@ -28,7 +32,17 @@ func (pipeBackend) Do(cmd string) bool {
 	return err == nil && resp.OK
 }
 
+func (pipeBackend) Icon() (string, bool) {
+	resp, err := ctl.Call(ctl.Request{Cmd: ctl.CmdAppIcon})
+	if err != nil || !resp.OK || resp.Status == nil || !app.ValidAppIcon(resp.Status.AppIcon) {
+		return "", false
+	}
+	return resp.Status.AppIcon, true
+}
+
 type directBackend struct{}
+
+func (directBackend) Icon() (string, bool) { return app.S().AppIcon, true }
 
 func (directBackend) Status() (ctl.Status, bool) { return ctl.HostStatus(), true }
 

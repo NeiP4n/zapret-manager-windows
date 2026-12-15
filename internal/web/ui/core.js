@@ -391,6 +391,7 @@ const ZM = {
     const themePoll = ++this.themePoll;
     try {
       this.dash = await this.api('status');
+      if (typeof ZMAppIcon !== 'undefined') ZMAppIcon.apply(this.dash.app_icon);
       this.uiMode = this.dash.ui_mode || 'advanced';
       this.nav();
       const jobs = (this.dash.jobs || []).map(j => `<span class="badge warn"><span class="spin"></span>${esc(j.label)}</span>`).join('');

@@ -55,6 +55,7 @@ type Settings struct {
 	NightUpdTime string `json:"night_upd_time"` // HH:MM
 
 	// UI
+	AppIcon           string       `json:"app_icon,omitempty"`
 	Theme             string       `json:"theme"`
 	ThemePalette      ThemePalette `json:"theme_palette,omitempty"`
 	Mirror            string       `json:"mirror"` // GitHub proxy prefix ("" = direct)
@@ -93,6 +94,7 @@ func defaultSettings() Settings {
 		Port:         DefaultPort,
 		NightUpdTime: "04:40",
 		UIMode:       "advanced",
+		AppIcon:      DefaultAppIcon,
 	}
 }
 
@@ -188,6 +190,7 @@ func loadLocked() {
 	} else if s.UIMode != "simple" && s.UIMode != "advanced" {
 		s.UIMode = "advanced"
 	}
+	s.AppIcon = NormalizeAppIcon(s.AppIcon)
 	cur = &s
 }
 

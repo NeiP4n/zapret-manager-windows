@@ -344,9 +344,17 @@ func createShortcuts(target string, withOpen bool) {
 	if withOpen {
 		args = "open"
 	}
+	iconLocation := target + ",0"
+	if !app.Dev {
+		if location, err := osx.ShortcutIconLocation(target, app.S().AppIcon); err == nil {
+			iconLocation = location
+		} else {
+			app.Logf("shortcut icon: %v", err)
+		}
+	}
 	ps := `$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))){ ` +
 		`$s=$w.CreateShortcut((Join-Path $d 'Zapret Manager.lnk')); $s.TargetPath=` + osx.PSQuote(target) + `; $s.Arguments=` + osx.PSQuote(args) + `; ` +
-		`$s.WorkingDirectory=` + osx.PSQuote(app.Base) + `; $s.IconLocation=` + osx.PSQuote(target+",0") + `; $s.Description='Zapret Manager — обход DPI'; $s.Save() }`
+		`$s.WorkingDirectory=` + osx.PSQuote(app.Base) + `; $s.IconLocation=` + osx.PSQuote(iconLocation) + `; $s.Description='Zapret Manager — обход DPI'; $s.Save() }`
 	_, _ = osx.PS(nil, 30*time.Second, ps)
 }
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zapret Manager</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23c96442'/%3E%3Cpath d='M9 10h14L9 22h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link id="appFavicon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23c96442'/%3E%3Cpath d='M9 10h14L9 22h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -13,7 +13,7 @@
 <div class="zm-shell">
   <aside class="zm-side" id="side">
     <div class="zm-brand">
-      <span class="zm-logo">Z</span>
+      <span class="zm-logo" id="appLogo" aria-hidden="true">Z</span>
       <div><b>Zapret Manager</b><small>для Windows</small></div>
     </div>
     <nav id="nav"></nav>
@@ -33,6 +33,7 @@
 </div>
 <div id="toasts"></div>
 <div id="modal" class="zm-modal" hidden></div>
+<script src="app_icon.js"></script>
 <script src="core.js"></script>
 <script src="onboarding.js"></script>
 <script src="route_presets.js"></script>

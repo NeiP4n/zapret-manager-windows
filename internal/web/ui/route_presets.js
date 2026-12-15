@@ -88,13 +88,35 @@ const ZMRoutePresets = (() => {
     return result;
   }
 
-  function mergeEntries(existing, domains) {
+  function mergeEntries(existing, domains, previous = existing) {
+    const previousState = new Map();
+    for (const entry of previous || []) {
+      const key = normalizeDomain(entry.text);
+      if (!key) continue;
+      const enabled = entry.on !== false;
+      previousState.set(key, previousState.has(key) ? previousState.get(key) && enabled : enabled);
+    }
     const result = (existing || []).map(entry => ({ text: entry.text, on: entry.on !== false }));
     const seen = new Set(result.map(entry => normalizeDomain(entry.text)));
     for (const domain of domains || []) {
       const key = normalizeDomain(domain);
-      if (key && !seen.has(key)) { result.push({ text: key, on: true }); seen.add(key); }
+      if (key && !seen.has(key)) {
+        result.push({ text: key, on: previousState.has(key) ? previousState.get(key) : true });
+        seen.add(key);
+      }
     }
+    return result;
+  }
+
+  function moveDomains(buckets, target, domains) {
+    const moving = new Set((domains || []).map(normalizeDomain).filter(Boolean));
+    const previous = Object.values(buckets || {}).flat();
+    const result = {};
+    for (const bucket of ['vpn', 'direct', 'zapret']) {
+      const entries = (buckets && buckets[bucket]) || [];
+      result[bucket] = bucket === target ? entries.slice() : entries.filter(entry => !moving.has(normalizeDomain(entry.text)));
+    }
+    result[target] = mergeEntries(result[target], domains, previous);
     return result;
   }
 
@@ -148,6 +170,6 @@ const ZMRoutePresets = (() => {
     return `<svg class="${className}" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.globe}</svg>`;
   }
 
-  return Object.freeze({ bundles, groups, collectDomains, mergeEntries, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
+  return Object.freeze({ bundles, groups, collectDomains, mergeEntries, moveDomains, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
 })();
 window.ZMRoutePresets = ZMRoutePresets;

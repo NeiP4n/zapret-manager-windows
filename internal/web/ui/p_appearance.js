@@ -56,6 +56,7 @@ ZM.page('appearance', {
     const options = Object.keys(APPEARANCE_PRESETS).map(name => `<button class="btn appearance-preset" data-act="preset" data-name="${esc(name)}"><span class="appearance-swatch" style="--swatch:${APPEARANCE_PRESETS[name].palette.accent};--surface:${APPEARANCE_PRESETS[name].palette.panel}"></span>${esc(name)}</button>`).join('');
     return `<section class="appearance-head"><div><h2>Оформление</h2><p class="hint">Изменения сразу видны и сохраняются автоматически.</p></div></section>
       ${card('Готовые стили', `<div class="appearance-presets">${options}</div>`)}
+      ${card('Значок приложения', ZMAppIcon.choices())}
       <div class="zm-cards c2">
         ${card('Основа', `<div class="appearance-setting"><b>Цветовая основа</b>${choiceCards('theme',[['dark','Тёмная'],['light','Светлая'],['auto','Как в Windows']],appearanceTheme)}</div>
           <div class="appearance-setting"><b>Фон страницы</b>${choiceCards('backdrop',[['flat','Однотонный'],['glow','Мягкое свечение'],['gradient','Градиент'],['media','Фото или видео']],appearanceDraft.backdrop)}</div>
@@ -103,6 +104,7 @@ ZM.page('appearance', {
     for (const [key,value] of [['theme',appearanceTheme],['backdrop',appearanceDraft.backdrop],['font',appearanceDraft.font],['sidebar_position',appearanceDraft.sidebar_position]]) document.querySelectorAll(`.appearance-choice[data-field="${key}"]`).forEach(x=>{x.classList.toggle('on',x.dataset.value===value);x.setAttribute('aria-pressed',String(x.dataset.value===value));});
   },
   act: {
+    appIconSelect(b) { return ZMAppIcon.choose(b.dataset.icon); },
     preview() { ZM.pages.appearance.preview(true); },
     choice(b) {
       const field = b.dataset.field, value = b.dataset.value;

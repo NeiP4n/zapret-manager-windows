@@ -154,6 +154,7 @@ func Handler() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(uiFS, "ui")
 	static := http.FileServer(http.FS(sub))
+	mux.HandleFunc("/app-icon/", serveAppIcon)
 
 	mux.HandleFunc("/byetube.pac", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
@@ -324,7 +325,8 @@ func serveIndex(w http.ResponseWriter) {
 		http.Error(w, "ui missing", http.StatusInternalServerError)
 		return
 	}
-	attr := indexThemeAttr(app.S().Theme)
+	s := app.S()
+	attr := indexThemeAttr(s.Theme) + ` data-app-icon="` + app.NormalizeAppIcon(s.AppIcon) + `"`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(strings.Replace(string(b), `<html lang="ru">`, `<html lang="ru"`+attr+`>`, 1)))
 }
