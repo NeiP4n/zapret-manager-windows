@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ import (
 // silently excluded nothing, and the tunnel's transport to such a
 // node stayed inside the strategies' capture. Resolution therefore
 // happens here, when the exclusions are built: results — failures
-// included — are cached for resolveCacheTTL and refreshed on every
+// included — are cached and refreshed on every
 // Restart, and a failed lookup is logged and skipped — never
 // written into the file as a name. Caching failures matters: the
 // exclusions are rebuilt far more often than Restart (panel polls,
@@ -37,12 +38,86 @@ const (
 
 // resolveHost is the lookup seam (tests substitute it).
 var resolveHost = func(ctx context.Context, host string) ([]string, error) {
-	return net.DefaultResolver.LookupHost(ctx, host)
+	return lookupRealEndpoint(ctx, host, engineProcRunning(), queryControllerDNS, net.DefaultResolver.LookupHost)
+}
+
+// Windows DNS can be intercepted by Mihomo's fake-IP TUN. Its controller
+// query endpoint resolves through Mihomo's upstream DNS without returning
+// the synthetic address handed to applications.
+func queryControllerDNS(ctx context.Context, host string) ([]string, error) {
+	var reply struct {
+		Status int `json:"Status"`
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	path := "/dns/query?name=" + url.QueryEscape(host) + "&type=A"
+	if err := doCtrl(ctx, resolveTimeout, "GET", path, nil, &reply); err != nil {
+		return nil, err
+	}
+	if reply.Status != 0 {
+		return nil, fmt.Errorf("DNS-код %d", reply.Status)
+	}
+	var ips []string
+	for _, answer := range reply.Answer {
+		if answer.Type == 1 || answer.Type == 28 {
+			ips = append(ips, answer.Data)
+		}
+	}
+	return ips, nil
+}
+
+var fakeIPPool = netip.MustParsePrefix("198.18.0.0/15")
+
+func realEndpointIPs(values []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, value := range values {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || ip.IsUnspecified() || fakeIPPool.Contains(ip.Unmap()) {
+			continue
+		}
+		s := ip.Unmap().String()
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func lookupRealEndpoint(ctx context.Context, host string, controllerRunning bool,
+	controller, system func(context.Context, string) ([]string, error)) ([]string, error) {
+	if controllerRunning {
+		if ips, err := controller(ctx, host); err == nil {
+			if real := realEndpointIPs(ips); len(real) > 0 {
+				return real, nil
+			}
+		}
+	}
+	ips, err := system(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if real := realEndpointIPs(ips); len(real) > 0 {
+		return real, nil
+	}
+	return nil, fmt.Errorf("DNS не вернул реальный адрес VPN-узла")
 }
 
 type resolveCacheEntry struct {
 	ips []string
 	at  time.Time
+}
+
+func (e resolveCacheEntry) fresh(now time.Time) bool {
+	ttl := resolveCacheTTL
+	if len(e.ips) == 0 {
+		ttl = 15 * time.Second
+	}
+	return now.Sub(e.at) < ttl
 }
 
 var (
@@ -54,28 +129,66 @@ var (
 // as plain IPs: IP spellings pass through, hostnames are resolved.
 // The same list feeds the winws exclusion file (exclude.go) and
 // the generated config's route-exclude-address (engine.go).
-func resolvedOwnEndpoints(c Config) ([]string, error) {
-	seen := map[string]bool{}
-	seenHosts := map[string]bool{}
-	var out []string
+func resolvedOwnEndpoints(c Config, parent ...context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(routingContext(parent...), 12*time.Second)
+	defer cancel()
+	hosts := map[string]bool{}
 	var errs []error
-	for _, s := range ownNodeEndpoints(c) {
-		host := strings.ToLower(strings.TrimSuffix(serverHost(s), "."))
-		if host == "" || seenHosts[host] {
+	for _, server := range ownNodeEndpoints(c) {
+		host := strings.ToLower(strings.TrimSuffix(serverHost(server), "."))
+		if !validServerAddress(server) {
+			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s: неверный адрес сервера", host))
 			continue
 		}
-		seenHosts[host] = true
-		ips := resolveEndpointIPs(s)
-		if len(ips) == 0 {
-			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s для исключений Zapret", host))
-			continue
+		if host != "" {
+			hosts[host] = true
 		}
-		for _, ip := range ips {
+	}
+	type result struct {
+		host string
+		ips  []string
+	}
+	jobs := make(chan string, len(hosts))
+	results := make(chan result, len(hosts))
+	for host := range hosts {
+		jobs <- host
+	}
+	close(jobs)
+	workers := len(hosts)
+	if workers > 8 {
+		workers = 8
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for host := range jobs {
+				if ctx.Err() != nil {
+					results <- result{host: host}
+					continue
+				}
+				results <- result{host, resolveEndpointIPsContext(ctx, host)}
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	seen := map[string]bool{}
+	var out []string
+	for r := range results {
+		if len(r.ips) == 0 {
+			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s для исключений Zapret", r.host))
+		}
+		for _, ip := range r.ips {
 			if !seen[ip] {
 				seen[ip] = true
 				out = append(out, ip)
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, err)
 	}
 	sort.Strings(out)
 	return out, errors.Join(errs...)
@@ -88,11 +201,14 @@ func ownResolutionStale(nodes []string, now time.Time) bool {
 	defer resolveMu.Unlock()
 	for _, node := range nodes {
 		host := serverHost(node)
+		if !validServerAddress(node) {
+			continue
+		}
 		if net.ParseIP(host) != nil {
 			continue
 		}
 		entry, ok := resolveCache[host]
-		if !ok || now.Sub(entry.at) >= resolveCacheTTL {
+		if !ok || !entry.fresh(now) {
 			return true
 		}
 	}
@@ -103,39 +219,38 @@ func ownResolutionStale(nodes []string, now time.Time) bool {
 // port is stripped; an unresolvable hostname yields nil (and a log
 // line), never the name itself.
 func resolveEndpointIPs(server string) []string {
+	return resolveEndpointIPsContext(context.Background(), server)
+}
+
+func resolveEndpointIPsContext(parent context.Context, server string) []string {
 	host := serverHost(server)
 	if host == "" {
 		return nil
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return []string{host}
+		return realEndpointIPs([]string{host})
 	}
 	resolveMu.Lock()
-	if e, ok := resolveCache[host]; ok && time.Since(e.at) < resolveCacheTTL {
+	if e, ok := resolveCache[host]; ok && e.fresh(time.Now()) {
 		ips := e.ips
 		resolveMu.Unlock()
 		return ips
 	}
 	resolveMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+	ctx, cancel := context.WithTimeout(parent, resolveTimeout)
 	defer cancel()
 	addrs, err := resolveHost(ctx, host)
 	if err != nil {
+		if parent.Err() != nil {
+			return nil
+		}
 		resolveMu.Lock()
 		resolveCache[host] = resolveCacheEntry{ips: nil, at: time.Now()}
 		resolveMu.Unlock()
 		app.Logf("routing: не удалось разрешить адрес узла %s: %v — узел не попадёт в исключения winws", host, err)
 		return nil
 	}
-	var ips []string
-	seen := map[string]bool{}
-	for _, a := range addrs {
-		if ip := net.ParseIP(a); ip != nil && !seen[a] {
-			seen[a] = true
-			ips = append(ips, a)
-		}
-	}
-	sort.Strings(ips)
+	ips := realEndpointIPs(addrs)
 	resolveMu.Lock()
 	resolveCache[host] = resolveCacheEntry{ips: ips, at: time.Now()}
 	resolveMu.Unlock()

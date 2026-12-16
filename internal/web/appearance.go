@@ -258,8 +258,14 @@ func validateThemePalette(p app.ThemePalette) error {
 	if p.Backdrop != "" && p.Backdrop != "flat" && p.Backdrop != "glow" && p.Backdrop != "gradient" && p.Backdrop != "media" {
 		return fmt.Errorf("неизвестный фон")
 	}
-	if p.Font != "" && p.Font != "system" && p.Font != "serif" && p.Font != "mono" {
+	if p.Font != "" && p.Font != "system" && p.Font != "serif" && p.Font != "mono" && p.Font != "custom" {
 		return fmt.Errorf("неизвестный шрифт")
+	}
+	if p.FontSize != 0 && (p.FontSize < 10 || p.FontSize > 24) || p.LineHeight != 0 && (p.LineHeight < 110 || p.LineHeight > 200) || p.LetterSpacing < -2 || p.LetterSpacing > 5 {
+		return fmt.Errorf("некорректные параметры шрифта")
+	}
+	if p.BlockLayout != "" && p.BlockLayout != "adaptive" && p.BlockLayout != "compact" && p.BlockLayout != "stretch" {
+		return fmt.Errorf("неизвестный режим блоков")
 	}
 	if p.SidebarPosition != "" && p.SidebarPosition != "left" && p.SidebarPosition != "right" && p.SidebarPosition != "top" && p.SidebarPosition != "bottom" {
 		return fmt.Errorf("неизвестное расположение меню")

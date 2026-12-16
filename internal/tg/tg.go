@@ -319,7 +319,7 @@ func linkWith(id string, c *Config, ip string) string {
 	return fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", ip, c.Port, sec)
 }
 
-func start(v Variant, c *Config) error {
+func start(v Variant, c *Config) (retErr error) {
 	if !c.Enabled {
 		osx.ProcStop(procName(v))
 		return nil

@@ -86,6 +86,9 @@ func TestBuildArgsVPNHostlistExclude(t *testing.T) {
 
 func TestBuild2ArgsScopeNoSections(t *testing.T) {
 	p7State(t)
+	// The optional YouTube profile has its own hostlist and would give the
+	// scope builder a section even when the tested body has none.
+	app.Update(func(s *app.Settings) { s.YoutubeWS = "off" })
 	defer func() {
 		_ = os.Remove(ScopeHostlistPath())
 		_ = os.Remove(ScopeIpsetPath())

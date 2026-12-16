@@ -20,3 +20,23 @@ func replaceTrayIcon(current string, old uintptr, wanted string, load func(strin
 	}
 	return wanted, h, true
 }
+
+// resizeTrayIcon commits the new physical size only after publication.
+// The old handle remains valid if loading or Shell_NotifyIcon fails.
+func resizeTrayIcon(current int, old uintptr, target int, load func(int) uintptr, publish func(uintptr) bool, destroy func(uintptr)) (int, uintptr, bool) {
+	if target <= 0 || target == current {
+		return current, old, false
+	}
+	h := load(target)
+	if h == 0 {
+		return current, old, false
+	}
+	if !publish(h) {
+		destroy(h)
+		return current, old, false
+	}
+	if old != 0 {
+		destroy(old)
+	}
+	return target, h, true
+}

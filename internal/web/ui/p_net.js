@@ -9,7 +9,7 @@ ZM.page('hosts', {
       const items = s.items.map(i => tog('h_' + i.id, esc(i.title), `${i.count} адресов сайта`, i.enabled, 'htog', { id: i.id })).join('');
       return `<div class="zm-simple-feature-page">
         ${s.geohide ? notice('info', 'Используется дополнительный системный список адресов.') : ''}
-        ${card(`${ZMRoutePresets.icon('shield')}Блокировки сайтов`, `<p class="hint">Включи набор, чтобы блокировать указанные в нём сайты на этом компьютере. Изменения применяются сразу.</p>${items || '<p class="empty">Готовых наборов пока нет.</p>'}`)}
+        ${card(`${ZMRoutePresets.icon('shield')}Блокировки сайтов`, `<p class="hint">Включи набор, чтобы блокировать указанные в нём сайты на этом компьютере. Изменения применяются сразу.</p><div class="site-filter-grid">${items || '<p class="empty">Готовых наборов пока нет.</p>'}</div>`)}
         <details class="zm-simple-more" data-simple-advanced ${this.simpleAdvancedOpen ? 'open' : ''}>
           <summary>Дополнительные сетевые настройки</summary>
           <div class="zm-simple-more-body">
@@ -26,7 +26,7 @@ ZM.page('hosts', {
     const items = s.items.map(i => tog('h_' + i.id, esc(i.title), `${i.count} записей`, i.enabled, 'htog', { id: i.id })).join('');
     return `${s.geohide ? notice('info', `hosts заменён списком ${s.geohide === 'malw' ? 'dns.malw.link' : 'GeoHide DNS (' + esc(s.geohide.toUpperCase()) + ')'} — блоки ниже могут не совпадать.`) : ''}
     <div class="zm-cards c2">
-      ${card('Готовые блоки', `<p class="hint">Адреса сервисов, у которых по DNS приходит блокировка или заглушка. Каждый домен пишется отдельной строкой (Windows читает не больше 9 имён в строке).</p>${items}`)}
+      ${card('Готовые блоки', `<p class="hint">Адреса сервисов, у которых по DNS приходит блокировка или заглушка. Каждый домен пишется отдельной строкой (Windows читает не больше 9 имён в строке).</p><div class="site-filter-grid">${items}</div>`)}
       <div style="display:flex;flex-direction:column;gap:14px">
       ${card('Файл hosts', `${row('Путь', `<span class="mono">${esc(s.path)}</span>`)}${row('Размер', `${bytes(s.size)}, строк: ${s.lines}`)}
         <div class="zm-actions">${btn('edit', 'Редактировать')}${btn('reset', 'Вернуть стандартный', 'dng')}</div>
@@ -48,10 +48,26 @@ ZM.page('hosts', {
   act: {
     htog(b) { ZM.call('hosts_toggle', { id: b.dataset.id }, { ok: b.checked ? 'Блок добавлен' : 'Блок убран' }); },
     async edit() {
-      const box = document.getElementById('hed');
-      if (box.innerHTML) { box.innerHTML = ''; return; }
-      const r = await ZM.api('hosts_file_get');
-      box.innerHTML = `<textarea class="mono" id="htext" style="min-height:320px">${esc(r.content)}</textarea><div class="zm-actions">${btn('save', 'Сохранить', 'pri')}</div>`;
+      const box=document.getElementById('hed');if(!box)return;
+      if(box.innerHTML&&box.editorState!=='error'){
+        const request=box.editorRequest;box.editorRequest=null;request?.controller?.abort();
+        delete box.editorState;box.innerHTML='';return;
+      }
+      const nav=ZM.navigationEpoch,render=ZM.renderEpoch;
+      const request=box.editorRequest={controller:typeof AbortController==='function'?new AbortController():null};
+      const current=()=>box.editorRequest===request&&document.getElementById('hed')===box&&ZM.cur==='hosts'&&ZM.navigationEpoch===nav&&ZM.renderEpoch===render;
+      box.editorState='loading';
+      box.innerHTML='<p class="hint" role="status"><span class="spin"></span> Загрузка файла…</p>';
+      try{
+        const r=await ZM.api('hosts_file_get',{}, {signal:request.controller?.signal});
+        if(!current())return;
+        box.editorState='open';
+        box.innerHTML=`<textarea class="mono" id="htext" style="min-height:320px">${esc(r.content)}</textarea><div class="zm-actions">${btn('save','Сохранить','pri')}</div>`;
+      }catch(e){
+        if(!current())return;
+        box.editorState='error';
+        box.innerHTML=`<p class="notice warn" role="alert">${esc(e.message)}</p><div class="zm-actions">${btn('edit','Повторить')}</div>`;
+      }finally{if(box.editorRequest===request)box.editorRequest=null;}
     },
     save() { ZM.call('hosts_file_set', { content: val('htext') }, { ok: 'hosts сохранён, кэш DNS сброшен' }); },
     async reset() { if (await ZM.confirm('Вернуть стандартный hosts?', 'Будут удалены все блоки, GeoHide и ваши записи.', 'Вернуть', true)) ZM.call('hosts_reset', {}, { ok: 'hosts восстановлен' }); },
@@ -129,6 +145,7 @@ ZM.page('doh', {
       const u = await ZM.prompt('Свой DoH-сервер', 'Адрес вида https://сервер/dns-query', 'https://');
       if (!u) return;
       const n = await ZM.prompt('Название сервера', 'Как показывать в списке — можно пустым', '');
+      if (n === null) return;
       const r = await ZM.api('doh_own_set', { action: 'add', url: u, name: n || '' }).catch(e => { ZM.toast(e.message, 'err'); return null; });
       if (r) ZM.call('doh_set', { provider: u }, { ok: 'Свой сервер добавлен и выбран' });
     },
@@ -165,15 +182,15 @@ ZM.page('awg', {
     const s = await ZM.api('awg_status');
     const fx = s.fix || { mode: 'off', max: 4, skip: [], dead: [], log: [] };
     const fixSkip = fx.skip || [];
-    const tun = (s.tunnels || []).map(t => `<tr>
-      <td><b>${esc(t.name)}</b>${t.warp ? ' ' + badge('off', 'WARP') : ''}${t.obfs ? ' <span class="muted" style="font-size:12px">маскировка</span>' : ''}
-        ${(t.warp || t.warp_peer) ? `<br><label class="chk" style="font-size:12px"><input type="checkbox" data-chg="fixtun" data-n="${esc(t.name)}" ${fixSkip.includes(t.name) ? '' : 'checked'}> автопочинка</label>` : ''}</td>
-      <td>${t.running ? badge('ok', t.handshake ? 'связь есть' : 'поднят') : badge('off', 'выключен')}</td>
-      <td class="mono" style="font-size:12px">${esc(t.endpoint)}<br><span class="muted">${esc(t.address)}</span></td>
-      <td class="nowrap">${t.running ? btn('tun', 'Стоп', 'sm', { n: t.name, a: 'stop' }) : btn('tun', 'Старт', 'sm pri', { n: t.name, a: 'start' })}
-        ${btn('edit', 'Изменить', 'sm', { n: t.name })}${btn('tun', t.full_route ? 'Только подсеть' : 'Весь трафик', 'sm', { n: t.name, a: t.full_route ? 'full_off' : 'full_on' })}${btn('del', '✕', 'sm dng', { n: t.name })}</td></tr>`).join('');
+    const tun = (s.tunnels || []).map(t => `<article class="awg-tunnel" data-awg-name="${esc(t.name)}" data-awg-running="${!!t.running}" data-awg-full="${!!t.full_route}">
+      <header class="awg-tunnel-heading"><b>${esc(t.name)}</b>${t.warp ? badge('off', 'WARP') : ''} ${t.obfs ? badge('off', 'маскировка') : ''}
+        <span data-awg-status>${t.running ? badge('ok', t.handshake ? 'связь есть' : 'поднят') : badge('off', 'выключен')}</span></header>
+      <div class="awg-address"><span>Сервер</span><code>${esc(t.endpoint || '—')}</code><span>Адрес</span><code>${esc(t.address || '—')}</code></div>
+      ${(t.warp || t.warp_peer) ? `<label class="chk"><input type="checkbox" data-chg="fixtun" data-n="${esc(t.name)}" ${fixSkip.includes(t.name) ? '' : 'checked'}> Автопочинка</label>` : ''}
+      <div class="zm-actions" data-awg-actions>${this.tunnelActions(t)}</div>
+      </article>`).join('');
     return `${!s.client ? notice('warn', 'Клиент AmneziaWG для Windows не установлен — туннели не поднимутся. Установите его кнопкой ниже.') : ''}
-    ${card('Туннели', tun ? `<div class="scroll"><table class="zm"><tr><th>Имя</th><th>Состояние</th><th>Сервер / адрес</th><th></th></tr>${tun}</table></div>
+    ${card('Туннели', tun ? `<div class="awg-tunnels">${tun}</div>
       <p class="hint">«Весь трафик» — AllowedIPs 0.0.0.0/0: весь интернет компьютера пойдёт в туннель. Чтобы через туннель шли только выбранные сайты, оставьте «Только подсеть» и выберите туннель как интерфейс в Forkozz.</p>` : '<p class="empty">Туннелей пока нет — добавьте свой .conf или создайте WARP</p>',
       `${btn('add', '+ Добавить', 'sm pri')}${s.client ? btn('client', 'Удалить клиент', 'sm dng', { a: 'remove' }) : btn('client', 'Установить клиент', 'sm pri', { a: 'install' })}`)}
     ${card('Автопочинка WARP', `
@@ -195,6 +212,31 @@ ZM.page('awg', {
       <div class="zm-actions">${btn('warp', s.warp ? 'Пересоздать WARP' : 'Создать WARP', 'pri')}</div>
       <p class="hint">Автоподбор по очереди поднимает туннель на каждой точке входа и ждёт рукопожатия.</p>`)}`;
   },
+  tunnelActions(t) {
+    return `${t.running ? btn('tun', 'Стоп', 'sm', { n: t.name, a: 'stop' }) : btn('tun', 'Старт', 'sm pri', { n: t.name, a: 'start' })}
+      ${btn('edit', 'Изменить', 'sm', { n: t.name })} ${btn('tun', t.full_route ? 'Только подсеть' : 'Весь трафик', 'sm', { n: t.name, a: t.full_route ? 'full_off' : 'full_on' })} ${btn('del', 'Удалить', 'sm dng', { n: t.name })}`;
+  },
+  live(d) {
+    const tunnels = new Map((d.awg || []).map(t => [t.name, t]));
+    document.querySelectorAll('.awg-tunnel[data-awg-name]').forEach(card => {
+      const t = tunnels.get(card.dataset.awgName);
+      if (!t) return;
+      const state = t.running ? (t.handshake ? 'связь есть' : 'поднят') : 'выключен';
+      const status = card.querySelector('[data-awg-status]');
+      if (status && status.dataset.state !== state) {
+        status.innerHTML = badge(t.running ? 'ok' : 'off', state);
+        status.dataset.state = state;
+      }
+      if (card.dataset.awgRunning !== String(!!t.running) || card.dataset.awgFull !== String(!!t.full_route)) {
+        const actions = card.querySelector('[data-awg-actions]');
+        if (actions && !actions.contains(document.activeElement)) {
+          actions.innerHTML = this.tunnelActions(t);
+          card.dataset.awgRunning = String(!!t.running);
+          card.dataset.awgFull = String(!!t.full_route);
+        }
+      }
+    });
+  },
   act: {
     client(b) { ZM.call('awg_client', { action: b.dataset.a }, { title: 'AmneziaWG', mode: 'auto' }); },
     tun(b) { ZM.call('awg_tunnel', { name: b.dataset.n, action: b.dataset.a }, { ok: 'Готово' }); },
@@ -202,7 +244,15 @@ ZM.page('awg', {
     fixreset() { ZM.call('awg_fix_reset', {}, { ok: 'Попытки сброшены — проверка запущена' }); },
     fixtun(b) { ZM.call('awg_fix_skip', { name: b.dataset.n, off: !b.checked }, { ok: b.checked ? 'Автопочинка туннеля включена' : 'Автопочинка туннеля выключена' }); },
     async del(b) { if (await ZM.confirm('Удалить туннель ' + b.dataset.n + '?', 'Конфигурация будет удалена.', 'Удалить', true)) ZM.call('awg_tunnel', { name: b.dataset.n, action: 'delete' }, { ok: 'Удалён' }); },
-    async edit(b) { const r = await ZM.api('awg_conf_get', { name: b.dataset.n }); this.dlg(b.dataset.n, r.content); },
+    async edit(b) {
+      const nav=ZM.navigationEpoch,render=ZM.renderEpoch,name=b.dataset.n;
+      const request=this.configRequest={};
+      const current=()=>this.configRequest===request&&ZM.cur==='awg'&&ZM.navigationEpoch===nav&&ZM.renderEpoch===render;
+      b.disabled=true;
+      try{const r=await ZM.api('awg_conf_get',{name});if(current())this.dlg(name,r.content);}
+      catch(e){if(current())ZM.toast(e.message,'err');}
+      finally{b.disabled=false;if(this.configRequest===request)this.configRequest=null;}
+    },
     add() { this.dlg('', ''); },
     warp() { ZM.call('warp_generate', { opts: { endpoint: val('wEp'), i1: val('wI1'), full: val('wFull'), new_keys: val('wNew') } }, { title: 'WARP', mode: 'auto' }); },
   },
@@ -229,12 +279,12 @@ ZM.page('tgproxy', {
   async render() {
     const s = await ZM.api('tg_status');
     return `<p class="zm-lead">Прокси для Telegram, которые ходят к серверам через WebSocket — работает, когда прямые подключения Telegram заблокированы. Ссылку можно открыть на этом компьютере или (с доступом из сети) на телефоне.</p>
-    <div class="zm-cards c2">${s.items.map(t => this.item(t, s.lan_ip)).join('')}</div>`;
+      <div class="zm-cards c2 tg-proxy-grid">${s.items.map(t => this.item(t, s.lan_ip)).join('')}</div>`;
   },
   item(t, lan) {
     const c = t.config;
     if (!c.installed) return card(esc(t.title), `<p class="hint">${t.id === 'go' ? 'Go-версия: SOCKS5 (по умолчанию порт 1080) или MTProto.' : 'Rust-версия: MTProto с маскировкой FakeTLS (порт 1443), с версии 2.6.0 — ещё и SOCKS5.'}</p>
-      <div class="zm-actions">${btn('install', 'Установить', 'pri', { id: t.id })}</div>`, badge('off', 'не установлен'));
+      <div class="zm-actions">${btn('install', 'Установить', 'pri', { id: t.id })}</div>`, badge('off', 'не установлен'), 'tg-proxy-card');
     const linkRow = (label, link) => link ? `${row(label, `<a href="${esc(link)}" class="mono" style="font-size:12px">${esc(link.replace(/secret=([0-9a-f]{6})[0-9a-f]+/i, 'secret=$1…'))}</a>`)}
       <div class="zm-actions">${btn('copy', 'Копировать', 'sm', { l: link })}<a class="btn sm" href="${esc(link)}">Открыть в Telegram</a></div>` : '';
     const socks = t.id === 'rs' ? `
@@ -273,7 +323,7 @@ ZM.page('tgproxy', {
       <div class="zm-actions">${btn('save', 'Сохранить', 'pri', { id: t.id })}
         ${t.running ? btn('act', 'Остановить', '', { id: t.id, a: 'stop' }) + btn('act', 'Перезапустить', '', { id: t.id, a: 'restart' }) : btn('act', 'Запустить', '', { id: t.id, a: 'start' })}
         ${btn('log', 'Журнал', '', { id: t.id })}${t.newer ? btn('install', 'Обновить', '', { id: t.id }) : ''}<span class="right"></span>${btn('remove', 'Удалить', 'dng', { id: t.id })}</div>`,
-      stBadge(true, t.running));
+      stBadge(true, t.running), 'tg-proxy-card');
   },
   act: {
     install(b) { ZM.call('tg_install', { id: b.dataset.id }, { title: 'TG WS Proxy', mode: 'auto' }); },
@@ -336,7 +386,7 @@ ZM.page('bytetube', {
       ${card('ByeTube ' + esc(c.version), `${row('Прокси', `<span class="mono">127.0.0.1:${c.port}</span>`)}${row('Доменов', s.domains)}${row('PAC', `<a class="mono" href="${esc(s.pac_url)}" target="_blank">${esc(s.pac_url)}</a>`)}${row('Процесс', procInfo(s.proc) || '—')}
         <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}${btn('log', 'Журнал')}${btn('install', 'Обновить')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
       ${card('Стратегия ByeDPI', `
-        ${field('Готовая стратегия', sel('bPreset', [...s.presets.map(p => [p.ID, p.Label + ' · ' + p.Name]), ['custom', 'Своя']], preset, 'preset'))}
+        ${field('Готовая стратегия', `<select id="bPreset" data-chg="preset">${s.presets.map(p=>`<option value="${esc(p.ID)}" data-opts="${esc(p.Opts)}" ${preset===p.ID?'selected':''}>${esc(p.Label+' · '+p.Name)}</option>`).join('')}<option value="custom" ${preset==='custom'?'selected':''}>Своя</option></select>`)}
         ${field('Параметры ciadpi', `<input type="text" id="bOpts" class="mono" style="width:100%" value="${esc(c.opts)}">`)}
         ${field('Порт', `<input type="number" id="bPort" value="${c.port}" style="width:120px">`)}
         <label class="chk"><input type="checkbox" id="bPac" ${c.pac ? 'checked' : ''}> Направлять YouTube через ByeDPI (системный PAC)</label>`)}
@@ -364,7 +414,11 @@ ZM.page('bytetube', {
     start() { ZM.call('bt_action', { action: 'start' }, { ok: 'Запущен' }); },
     stop() { ZM.call('bt_action', { action: 'stop' }, { ok: 'Остановлен' }); },
     log() { logViewer('byedpi'); },
-    preset(b) { const p = (this._presets || []).find(x => x.ID === b.value); if (b.value !== 'custom') ZM.api('bt_status').then(s => { const q = s.presets.find(x => x.ID === b.value); if (q) document.getElementById('bOpts').value = q.Opts; }); },
+    preset(b) {
+      if(b.value==='custom')return;
+      const option=b.selectedOptions[0],input=document.getElementById('bOpts');
+      if(input&&b.isConnected&&option?.dataset.opts!==undefined)input.value=option.dataset.opts;
+    },
     save() { ZM.call('bt_config', { config: this.cfg() }, { ok: 'Сохранено' }); },
     use(b) { ZM.call('bt_config', { config: this.cfg(b.dataset.o) }, { ok: 'Стратегия применена' }); },
     test() { ZM.call('bt_test', { extra: val('bExtra') }, { title: 'Подбор стратегии ByeDPI', mode: 'auto' }); },

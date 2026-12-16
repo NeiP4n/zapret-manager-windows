@@ -1,16 +1,22 @@
 'use strict';
 
-// One saved ID controls the logo and favicon. Classic preserves the
-// existing theme-dependent logo and original favicon.
+// The tray selection also controls the panel logo, startup mark and favicon.
 const ZMAppIcon = (() => {
   const variants = Object.freeze({ classic: 'Стандартный', blue: 'Синий', graphite: 'Графитовый' });
   const root = document.documentElement;
   const logo = document.getElementById('appLogo');
   const favicon = document.getElementById('appFavicon');
-  const classicHref = favicon && favicon.getAttribute('href');
-  let current = null, pending = false;
-  const valid = id => Object.prototype.hasOwnProperty.call(variants, id);
-  const url = id => '/app-icon/' + id + '.ico';
+  const startup = document.getElementById('startup-icon');
+  let current = null, pending = false, accent = '#e99b80';
+  const valid = id => Object.prototype.hasOwnProperty.call(variants, id) || /^custom-[0-9a-f]{16}$/.test(id);
+  const url = id => '/app-icon/' + id + '.png' + (id === 'classic' ? '?accent=' + encodeURIComponent(accent) : '');
+
+  function setPalette(palette, theme) {
+    const custom = palette && /^#[0-9a-f]{6}$/i.test(palette.accent || '') ? palette.accent : '';
+    const light = theme === 'light' || (theme === 'auto' && typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: light)').matches);
+    const next = custom || (light ? '#c96442' : '#e99b80');
+    if (accent !== next) { accent = next; if (current === 'classic') apply('classic', true); }
+  }
 
   function syncChoices() {
     document.querySelectorAll('[data-act="appIconSelect"]').forEach(button => {
@@ -21,22 +27,25 @@ const ZMAppIcon = (() => {
     });
   }
 
-  function apply(id) {
+  function apply(id, refresh = false) {
     id = valid(id) ? id : 'classic';
-    if (id !== current) {
+    const changed = id !== current;
+    if (id !== current || refresh) {
       current = id;
       root.dataset.appIcon = id;
       if (logo) {
-        logo.textContent = id === 'classic' ? 'Z' : '';
-        if (id !== 'classic') {
-          const image = document.createElement('img');
-          image.src = url(id); image.alt = '';
-          logo.appendChild(image);
-        }
+        logo.textContent = '';
+        const image = document.createElement('img');
+        image.src = url(id); image.alt = '';
+        logo.appendChild(image);
       }
-      if (favicon) favicon.setAttribute('href', id === 'classic' ? classicHref : url(id));
+      if (favicon) favicon.setAttribute('href', url(id));
+      if (startup) startup.src = url(id);
     }
     syncChoices();
+    if ((changed || refresh) && typeof document.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+      document.dispatchEvent(new CustomEvent('zm-app-icon-change', { detail:id }));
+    }
   }
 
   function choices() {
@@ -44,7 +53,7 @@ const ZMAppIcon = (() => {
       '<div class="zm-actions zm-app-icon-choices">' +
       Object.entries(variants).map(([id, label]) =>
         '<button type="button" class="btn' + (id === current ? ' on' : '') + '" data-act="appIconSelect" data-icon="' + id + '" aria-pressed="' + String(id === current) + '"' + (pending ? ' disabled' : '') + '>' +
-        (id === 'classic' ? '<span class="zm-app-icon-preview">Z</span>' : '<img class="zm-app-icon-preview" src="' + url(id) + '" alt="">') + label + '</button>'
+        '<img class="zm-app-icon-preview" src="' + url(id) + '" alt="">' + label + '</button>'
       ).join('') + '</div>';
   }
 
@@ -66,5 +75,9 @@ const ZMAppIcon = (() => {
   }
 
   apply(root.dataset.appIcon);
-  return { apply, choices, choose };
+  function previewURL() {
+    const id = current || 'classic';
+    return url(id) + (id === 'classic' ? '&' : '?') + 'size=256';
+  }
+  return { apply, setPalette, choices, choose, previewURL, current:()=>current };
 })();

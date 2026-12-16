@@ -1,5 +1,34 @@
 'use strict';
 
+function systemAntivirusCard() {
+  return card('Почему антивирус может предупреждать', `
+    <p class="hint">Предупреждение требует проверки. Срабатывание может быть ложным, но сам факт использования сетевых компонентов не доказывает безопасность файла.</p>
+    <div class="security-flow" aria-label="Как проверяется файл">
+      <span>Файл и подпись</span><b aria-hidden="true">→</b><span>Проверка репутации и поведения</span><b aria-hidden="true">→</b><span>Вердикт антивируса</span>
+    </div>
+    <h3>Что может вызвать предупреждение</h3>
+    <ul class="security-list">
+      <li><b>Драйверы и сетевой перехват.</b> Компоненты Zapret могут использовать WinDivert для обработки пакетов. Драйверы и перехват сети привлекают внимание защитного ПО.</li>
+      <li><b>Права и системные изменения.</b> Менеджер может запускать службы, менять сетевые настройки и правила брандмауэра. Антивирус учитывает такие действия при анализе поведения.</li>
+      <li><b>Подпись и репутация.</b> Новый или неподписанный файл может иметь мало данных о распространении. Разные продукты используют разные методы проверки и могут выдавать разные оценки.</li>
+      <li><b>Изменённый файл.</b> Подмена загрузки или вредоносный компонент тоже могут вызвать сигнал. Проверяйте источник каждого файла.</li>
+    </ul>
+    <details class="security-glossary"><summary>Что означают SHA-256 и PowerShell</summary>
+      <div class="security-flow"><span>Файл</span><b>→</b><span>SHA-256 · отпечаток</span><b>→</b><span>Сравнение</span></div>
+      <p>SHA-256 вычисляет короткий отпечаток содержимого. Изменение файла меняет отпечаток. Сравнивайте его с суммой из доверенного источника.</p>
+      <div class="security-flow"><span>PowerShell</span><b>→</b><span>Команда Get-FileHash</span><b>→</b><span>Сумма файла</span></div>
+      <p>PowerShell — оболочка Windows. Команда Get-FileHash читает файл и вычисляет сумму. Сама проверка суммы не запускает файл.</p></details>
+    <h3>Как проверить безопасно</h3>
+    <ol class="security-list">
+      <li>Запишите название обнаружения, путь файла и время события в журнале антивируса. Уточните, какой именно компонент обнаружен.</li>
+      <li>Сравните SHA-256 с контрольной суммой, опубликованной доверенным автором релиза. В PowerShell используйте <code>Get-FileHash -Algorithm SHA256</code> с путём к файлу.</li>
+      <li>В свойствах файла проверьте цифровую подпись, если она есть. Проверьте имя издателя и действительность подписи. Отсутствие подписи само по себе не подтверждает безопасность.</li>
+      <li>При сомнении не запускайте файл. Отправьте образец производителю антивируса, включая Kaspersky, через официальный канал проверки ложных срабатываний. Не передавайте конфиденциальные файлы в публичные сервисы.</li>
+    </ol>
+    <p class="hint">Обновите базы и повторите проверку. Не отключайте защиту целиком и не добавляйте широкие исключения. При несовпадении суммы удалите сомнительную загрузку и получите файл из доверенного источника.</p>
+  `);
+}
+
 ZM.page('system', {
   title: 'Система',
   async render() {
@@ -33,7 +62,8 @@ ZM.page('system', {
     ${await updCardHtml(s.host_mode)}
     ${card('Журналы', `<div class="grid-btns">${[['manager', 'Zapret Manager'], ['winws', 'winws'], ['winws2', 'winws2'], ['mihomo', 'Mihomo'], ['byedpi', 'ByeDPI'], ['tg-go', 'TG (Go)'], ['tg-rs', 'TG (Rust)']].map(([n, t]) => btn('log', t, '', { n })).join('')}</div>`)}
     ${card('Удаление', `<p>Удалит Zapret Manager и все компоненты, вернёт DNS адаптеров, hosts-блоки останутся, правила брандмауэра и системный прокси будут убраны.</p>
-      <div class="zm-actions">${btn('uninstall', 'Удалить Zapret Manager полностью', 'dng')}</div>`)}`;
+      <div class="zm-actions">${btn('uninstall', 'Удалить Zapret Manager полностью', 'dng')}</div>`)}
+    <details class="system-security-details"><summary>Почему антивирус может предупреждать и состояние защиты</summary><div id="security-info">Проверяем сведения Windows…</div>${systemAntivirusCard()}</details>`;
   },
   act: {
     async uiModeSelect(b) {
@@ -74,8 +104,10 @@ ZM.page('system', {
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     },
     async bkprev(b) {
-      const r = await ZM.api('backup_preview', { name: b.dataset.f }).catch(e => { ZM.toast(e.message, 'err'); return null; });
-      if (r) { r._file = b.dataset.f; backupPreviewModal(r); }
+      const nav=ZM.navigationEpoch,render=ZM.renderEpoch,name=b.dataset.f;
+      const current=()=>ZM.cur==='system'&&ZM.navigationEpoch===nav&&ZM.renderEpoch===render;
+      const r = await ZM.api('backup_preview', { name }).catch(e => { if(current())ZM.toast(e.message, 'err'); return null; });
+      if (r && current()) { r._file = name; backupPreviewModal(r); }
     },
     async bkdel(b) {
       if (!await ZM.confirm('Удалить копию?', 'Файл копии будет удалён безвозвратно.', 'Удалить', true)) return;
@@ -83,7 +115,17 @@ ZM.page('system', {
         document.getElementById('bkp').innerHTML = await backupsHtml();
     },
     updsave() { ZM.call('upd_set', { check_h: +val('updchk'), night: val('updngt'), time: val('updtime') }, { ok: 'Расписание сохранено' }); },
-    async selfchk(b) { b.disabled = true; try { ZM.self = await ZM.api('self_check', { force: true }); ZM.toast(ZM.self.newer ? 'Доступна версия ' + ZM.self.latest : 'У вас последняя версия', 'ok'); ZM.refresh(); ZM.pollDash(); } catch (e) { ZM.toast(e.message, 'err'); } b.disabled = false; },
+    async selfchk(b) {
+      const nav=ZM.navigationEpoch,render=ZM.renderEpoch;
+      b.disabled=true;
+      try{
+        ZM.self=await ZM.api('self_check',{force:true});
+        ZM.toast(ZM.self.newer?'Доступна версия '+ZM.self.latest:'У вас последняя версия','ok');
+        if(ZM.cur==='system'&&ZM.navigationEpoch===nav&&ZM.renderEpoch===render)await ZM.refresh();
+        ZM.pollDash();
+      }catch(e){ZM.toast(e.message,'err');}
+      finally{b.disabled=false;}
+    },
     async conn() {
       const o = document.getElementById('connRes'); o.innerHTML = '<span class="spin"></span>';
       const c = await ZM.api('connectivity').catch(() => null);

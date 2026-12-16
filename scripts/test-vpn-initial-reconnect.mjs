@@ -22,7 +22,7 @@ function fixture(mode) {
     },
   });
   context.window = context;
-  for (const name of ['core.js', 'route_presets.js', 'p_vpn.js']) {
+  for (const name of ['core.js', 'route_presets.js', 'p_simple.js', 'p_vpn.js']) {
     vm.runInContext(source(name), context);
   }
   const zm = vm.runInContext('ZM', context);

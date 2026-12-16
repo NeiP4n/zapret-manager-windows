@@ -12,7 +12,7 @@ import (
 
 func TestProtectedScopeOverlap(t *testing.T) {
 	bk := VPNBuckets{
-		VPN: "vpn.example.com\n203.0.113.0/25",
+		VPN:    "vpn.example.com\n203.0.113.0/25",
 		Direct: "direct.example.com\n192.0.2.0/25\n2001:db8:1::/48",
 		Zapret: "example.com\nvpn.example.com\ndirect.example.com\n203.0.113.0/24\n203.0.113.5\n192.0.2.0/24\n192.0.2.4\n2001:db8::/32\n2001:db8:1::1",
 	}
@@ -168,6 +168,49 @@ func TestProcessAndRedirHostPolicyRefusal(t *testing.T) {
 	}
 }
 
+func TestProtectedProcessDescription(t *testing.T) {
+	c := Config{TrafficMode: TrafficModeVPN}
+	c.VPN.Buckets.Direct = "example.com\napp.exe"
+	c.VPN.Buckets.VPN = "game.exe"
+	err := zapretPolicyConstraint(c)
+	if err == nil || !strings.Contains(err.Error(), "app.exe") || !strings.Contains(err.Error(), "game.exe") || !strings.Contains(err.Error(), "Напрямую") || !strings.Contains(err.Error(), "Через VPN") {
+		t.Fatalf("expected actionable process names and lists, got %v", err)
+	}
+}
+
+func TestManagedVPNProcessKeepsZapretPolicy(t *testing.T) {
+	c := Config{TrafficMode: TrafficModeVPN, DNSMode: "fake-ip"}
+	c.VPN.Enabled = true
+	c.VPN.Buckets = VPNBuckets{VPN: "game.exe", Zapret: "example.com"}
+	if err := zapretPolicyConstraint(c); err != nil {
+		t.Fatalf("managed VPN process rule should be accepted: %v", err)
+	}
+	domains, _ := zapretScopeContent(c)
+	if !slices.Contains(domains, "example.com") {
+		t.Fatalf("missing Zapret scope: %v", domains)
+	}
+	m, err := Generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m["find-process-mode"] != "always" {
+		t.Fatalf("process lookup disabled: %v", m["find-process-mode"])
+	}
+	rules := m["rules"].([]string)
+	if !slices.Contains(rules, "PROCESS-NAME,game.exe,REJECT") && !slices.Contains(rules, "PROCESS-NAME,game.exe,"+vpnGroup) {
+		t.Fatalf("missing protected process rule: %v", rules)
+	}
+	c.DNSMode = "redir-host"
+	if zapretPolicyConstraint(c) == nil {
+		t.Fatal("redir-host must remain guarded")
+	}
+	c.DNSMode = "fake-ip"
+	c.VPN.Buckets.Direct = "other.exe"
+	if zapretPolicyConstraint(c) == nil {
+		t.Fatal("direct process cannot be protected by address-only winws")
+	}
+}
+
 func TestUnavailableVPNSelectorsRejectOutsideZapretScope(t *testing.T) {
 	p1312Base(t)
 	old := Load()
@@ -180,18 +223,28 @@ func TestUnavailableVPNSelectorsRejectOutsideZapretScope(t *testing.T) {
 			c.VPN.Enabled = enabled
 			c.TrafficMode = TrafficModeVPN
 			c.VPN.Buckets = VPNBuckets{
-				VPN: "protected.example.com\nvpn-only.example.net\n203.0.113.0/25",
+				VPN:    "protected.example.com\nvpn-only.example.net\n203.0.113.0/25",
 				Direct: "direct.example.com\nprotected.example.com",
 				Zapret: "zap.example.com\nprotected.example.com\n203.0.113.7",
 			}
 			var nodes []ParsedNode
-			if haveNode { nodes = []ParsedNode{goodNode("DIRECT")} }
-			if err := saveCache(id, nodes); err != nil { t.Fatal(err) }
-			if err := save(c); err != nil { t.Fatal(err) }
+			if haveNode {
+				nodes = []ParsedNode{goodNode("DIRECT")}
+			}
+			if err := saveCache(id, nodes); err != nil {
+				t.Fatal(err)
+			}
+			if err := save(c); err != nil {
+				t.Fatal(err)
+			}
 			m, err := Generate(c)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			target, route := "REJECT", "BLOCK"
-			if enabled && haveNode { target, route = "VPN", "VPN" }
+			if enabled && haveNode {
+				target, route = "VPN", "VPN"
+			}
 			rules := m["rules"].([]string)
 			if rules[len(rules)-1] != "MATCH,"+target {
 				t.Fatalf("enabled=%v nodes=%v default: %v", enabled, haveNode, rules)

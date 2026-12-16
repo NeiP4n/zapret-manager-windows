@@ -290,6 +290,7 @@ var (
 	foreignApplied      ForeignSnapshot
 	foreignAppliedAt    time.Time
 	foreignAppliedNodes []string
+	foreignAppliedIPs   []string
 	// A cached DNS failure must not make the minute refresh restart mihomo
 	// over and over. Retry when the endpoint cache expires or the desired
 	// endpoint policy changes; explicit forced applies still run immediately.
@@ -344,6 +345,22 @@ func refreshForeignPolicyForced(throttle, force bool) error {
 	if !force && !ownResolutionStale(nodes, now) && !foreignPolicyNeedsApply(snap, nodes, now, zapret.RoutingPolicyHealthy()) {
 		return nil
 	}
+	// Refreshing DNS without changing endpoints must not stop live engines.
+	if !force && (running || !requiresVPNPolicy(c)) && zapret.RoutingPolicyHealthy() &&
+		foreignMaterialEqual(snap, foreignApplied) &&
+		strings.Join(nodes, "\n") == strings.Join(foreignAppliedNodes, "\n") {
+		ips, err := resolvedOwnEndpoints(c)
+		if err != nil {
+			foreignResolutionFailed = true
+			foreignFailedSnapshot = snap
+			foreignFailedNodes = append(foreignFailedNodes[:0], nodes...)
+			return err
+		}
+		if err == nil && sameEndpointIPs(ips, foreignAppliedIPs) {
+			foreignAppliedAt = time.Now()
+			return nil
+		}
+	}
 	err := restartWithSnapshot(snap, running, force)
 	if err != nil && strings.Contains(err.Error(), "не удалось разрешить адрес VPN-узла") {
 		foreignResolutionFailed = true
@@ -382,4 +399,8 @@ func SetForeignOff(off bool) error {
 	mu.Unlock()
 	c.ForeignVPNOff = off
 	return apply(context.Background(), c, nil)
+}
+
+func sameEndpointIPs(a, b []string) bool {
+	return strings.Join(a, "\n") == strings.Join(b, "\n")
 }

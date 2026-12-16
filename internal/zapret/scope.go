@@ -41,7 +41,7 @@ func ScopeIpsetPath() string { return app.P("state", "zapret-scope-ipset.txt") }
 // buckets. Scoped builds also need it for partial domain overlaps.
 func VPNHostlistExcludePath() string { return app.P("state", "zapret-vpn-hostlist-exclude.txt") }
 
-type policyFailure struct { err error }
+type policyFailure struct{ err error }
 
 var routingPolicyFailure atomic.Pointer[policyFailure]
 var routingPolicyStartMu sync.Mutex
@@ -85,7 +85,7 @@ func QuiesceRoutingPolicy(reason error) error {
 // Empty domain exclusions are intentionally absent; empty positive
 // scope files are meaningful and must still exist in a scoped mode.
 type RoutingPolicyFiles struct {
-	Scoped bool
+	Scoped                                     bool
 	ScopeHost, ScopeIP, HostExclude, IPExclude string
 }
 
@@ -105,7 +105,7 @@ func SealRoutingPolicy(p RoutingPolicyFiles) error {
 func verifyPolicyFiles(p *RoutingPolicyFiles) error {
 	for _, f := range []struct {
 		path, content string
-		required bool
+		required      bool
 	}{
 		{ScopeHostlistPath(), p.ScopeHost, p.Scoped},
 		{ScopeIpsetPath(), p.ScopeIP, p.Scoped},
@@ -121,6 +121,13 @@ func verifyPolicyFiles(p *RoutingPolicyFiles) error {
 		}
 	}
 	return nil
+}
+
+// RoutingPolicyMatches verifies the sealed policy and its files before a
+// background refresh decides whether a running process must be stopped.
+func RoutingPolicyMatches(want RoutingPolicyFiles) bool {
+	p := appliedPolicy.Load()
+	return p != nil && *p == want && routingPolicyFailure.Load() == nil && verifyPolicyFiles(p) == nil
 }
 
 // RoutingPolicyHealthy is a read-only probe for the refresh scheduler.
@@ -163,6 +170,9 @@ var errDirectTrafficMode = errors.New("режим «Напрямую»: Zapret �
 func checkLaunchPolicy() error {
 	if err := checkPublishedPolicy(); err != nil {
 		return err
+	}
+	if strategyRecoveryPending() {
+		return errors.New("исходная стратегия после теста ещё не восстановлена")
 	}
 	mode, err := persistedTrafficMode()
 	if err != nil {
@@ -403,13 +413,17 @@ func scopeSections(fields []string, hostlistPath, ipsetPath string) []string {
 				strings.HasPrefix(f, "--hostlist-domains="),
 				strings.HasPrefix(f, "--hostlist-auto="):
 				hasHL = true
-				if at < 0 { at = len(profile) }
+				if at < 0 {
+					at = len(profile)
+				}
 			case strings.HasPrefix(f, "--hostlist-auto-"):
 				// No auto-learning in a fixed scope.
 			case strings.HasPrefix(f, "--ipset="),
 				strings.HasPrefix(f, "--ipset-ip="):
 				hasIP = true
-				if at < 0 { at = len(profile) }
+				if at < 0 {
+					at = len(profile)
+				}
 			default:
 				profile = append(profile, f)
 			}

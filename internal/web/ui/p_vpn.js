@@ -1,4 +1,11 @@
 'use strict';
+const ZMFlagCodes = new Set(["ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw", "ax", "az", "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi", "bj", "bl", "bm", "bn", "bo", "bq", "br", "bs", "bt", "bv", "bw", "by", "bz", "ca", "cc", "cd", "cf", "cg", "ch", "ci", "ck", "cl", "cm", "cn", "co", "cp", "cr", "cu", "cv", "cw", "cx", "cy", "cz", "de", "dg", "dj", "dk", "dm", "do", "dz", "ec", "ee", "eg", "eh", "er", "es", "et", "eu", "fi", "fj", "fk", "fm", "fo", "fr", "ga", "gb", "gd", "ge", "gf", "gg", "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt", "gu", "gw", "gy", "hk", "hm", "hn", "hr", "ht", "hu", "ic", "id", "ie", "il", "im", "in", "io", "iq", "ir", "is", "it", "je", "jm", "jo", "jp", "ke", "kg", "kh", "ki", "km", "kn", "kp", "kr", "kw", "ky", "kz", "la", "lb", "lc", "li", "lk", "lr", "ls", "lt", "lu", "lv", "ly", "ma", "mc", "md", "me", "mf", "mg", "mh", "mk", "ml", "mm", "mn", "mo", "mp", "mq", "mr", "ms", "mt", "mu", "mv", "mw", "mx", "my", "mz", "na", "nc", "ne", "nf", "ng", "ni", "nl", "no", "np", "nr", "nu", "nz", "om", "pa", "pc", "pe", "pf", "pg", "ph", "pk", "pl", "pm", "pn", "pr", "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw", "sa", "sb", "sc", "sd", "se", "sg", "sh", "si", "sj", "sk", "sl", "sm", "sn", "so", "sr", "ss", "st", "sv", "sx", "sy", "sz", "tc", "td", "tf", "tg", "th", "tj", "tk", "tl", "tm", "tn", "to", "tr", "tt", "tv", "tw", "tz", "ua", "ug", "um", "un", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi", "vn", "vu", "wf", "ws", "xk", "xx", "ye", "yt", "za", "zm", "zw"]);
+function vpnCountryFlag(country) {
+  const code=String(country?.code || '').toLowerCase();
+  if (ZMFlagCodes.has(code)) return '<img class="country-flag" src="flags/'+code+'.svg" alt="" width="24" height="18">';
+  return esc(country?.flag || '🌐');
+}
+
 // VPN page (1.3.0): subscriptions of any format, servers by country —
 // country blocks since 1.3.1 — one-click choice, plain-words routing
 // buckets. Everything technical hides under «Технические детали»; the
@@ -14,9 +21,10 @@ function vpnSubInfo(s) {
 }
 
 function vpnStatusLine(st) {
-  if (!st.enabled) return 'VPN выключен — включите переключатель выше.';
-  if (st.mixomo_on) return 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN его выключит.';
+  if (st.traffic_mode === 'direct') return 'Режим напрямую — VPN не используется.';
   if (st.direct_all) return 'Включён режим «Всё напрямую» — VPN не запустится, пока он не снят.';
+  if (st.mixomo_on) return 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN его выключит.';
+  if (!st.enabled) return 'VPN выключен — включите переключатель выше.';
   const good = (st.nodes || []).filter(n => !n.bad).length;
   if (!good) return 'Нет ни одного рабочего сервера — добавьте подписку ниже.';
   if (!st.running) return 'Движок не запущен — серверы применятся при запуске.';
@@ -28,28 +36,33 @@ function vpnStatusLine(st) {
   return s;
 }
 
+function vpnSummaryNotices(st) {
+  if (!st) return '';
+  let h = '';
+  if (st.mixomo_on && !st.enabled && !st.direct_all && st.traffic_mode!=='direct') h += notice('warn', 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN выключит Mixomo (его настройки и файл конфигурации останутся на месте).');
+  if (st.direct_all) h += notice('warn', 'Включён режим «Всё напрямую»: VPN не запустится, пока режим не снят на странице Zapret.');
+  if (st.running && !st.direct_all && st.traffic_mode!=='direct' && st.foreign?.foreign_tun && st.mode === 'generated') h += notice('warn', 'На компьютере работает другой VPN со своим туннелем, и наш туннель включён одновременно. Два туннеля могут мешать друг другу — если сеть ведёт себя странно, выключите один из них.');
+  return h;
+}
 function vpnTopHTML(st) {
   if (!st.installed) return card('VPN', `
     <p>VPN работает на движке <b>mihomo</b> — он не установлен. Установите его, и здесь появятся подписки и серверы.</p>
     <div class="zm-actions">${btn('rtInstall', 'Установить Mihomo', 'pri')}</div>`);
-  let h = '';
-  if (st.mixomo_on && !st.enabled) h += notice('warn', 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN выключит Mixomo (его настройки и файл конфигурации останутся на месте).');
-  if (st.direct_all) h += notice('warn', 'Включён режим «Всё напрямую»: VPN не запустится, пока режим не снят на странице Zapret.');
-  if (st.foreign && st.foreign.foreign_tun && st.mode === 'generated') h += notice('warn', 'На компьютере работает другой VPN со своим туннелем, и наш туннель включён одновременно. Два туннеля могут мешать друг другу — если сеть ведёт себя странно, выключите один из них.');
+  const notices=vpnSummaryNotices(st);
+  let h = `<div data-vpn-status-notices ${notices?'':'hidden'}>${notices}</div>`;
   h += tog('vpnOn', 'VPN включён', 'При включении и изменениях движок перезапускается — это занимает несколько секунд', st.enabled, 'vpnOnOff');
-  h += `<p style="margin:8px 0 0">${vpnStatusLine(st)}</p>`;
-  const vb = !st.running ? stBadge(true, false) : (st.ready ? stBadge(true, true) : badge('warn', 'не отвечает'));
-  return card('VPN', h, st.enabled ? vb : badge('off', 'выключено'));
+  h += `<p data-vpn-status-copy style="margin:8px 0 0">${vpnStatusLine(st)}</p>`;
+  return card('VPN', h, `<span data-vpn-status-badge>${vpnSummaryBadge(st)}</span>`);
 }
 
 function vpnSubsHTML(st) {
   const rows = (st.subs || []).map(s => {
     const expired = s.expire && s.expire * 1000 < Date.now();
     return `<div class="tile" style="cursor:default">
-      <span class="tt"><label class="chk" style="margin:0"><input type="checkbox" data-chg="vpnSubTog" data-id="${esc(s.id)}" ${s.enabled ? 'checked' : ''}></label>
+      <span class="tt"><label class="chk" style="margin:0"><input type="checkbox" aria-label="Использовать подписку ${esc(s.name)}" data-chg="vpnSubTog" data-id="${esc(s.id)}" ${s.enabled ? 'checked' : ''}></label>
         <span class="sub-name" title="${esc(s.name)}">${esc(s.name)}</span>
         ${expired ? badge('bad', 'срок истёк') : ''}
-        <span class="right">${s.url ? btn('vpnUpd', 'Обновить', 'sm', { id: s.id }) : ''}${btn('vpnEdit', 'Изменить', 'sm', { id: s.id })}${btn('vpnDel', '✕', 'sm dng', { id: s.id })}</span></span>
+        <span class="right">${btn('vpnSubShow', 'Серверы', 'sm', { id: s.id })}${s.url ? btn('vpnUpd', 'Обновить', 'sm', { id: s.id }) : ''}${btn('vpnEdit', 'Изменить', 'sm', { id: s.id })}${btn('vpnDel', '✕', 'sm dng', { id: s.id })}</span></span>
       <span class="ts">${s.url ? esc(vpnMaskURL(s.url)) : 'текстовая подписка'} · серверов: ${s.nodes}${s.skipped ? ` · с проблемами: ${s.skipped} ⚠` : ''}</span>
       <span class="ts">обновлено: ${when(s.updated_at)}${vpnSubInfo(s) ? ' · ' + esc(vpnSubInfo(s)) : ''}</span>
       ${s.last_error ? `<span class="ts" style="color:var(--bad,#c0392b)">⚠ ${esc(s.last_error)}</span>` : ''}
@@ -70,15 +83,30 @@ function vpnPlural(n, forms) { return forms[n % 10 === 1 && n % 100 !== 11 ? 0 :
 // The selection vpnNodesHTML actually rendered (after auto-resolution),
 // so a click on the auto-opened tile collapses it instead of re-picking it.
 let vpnResolvedSel = null;
+const VPN_NODE_BATCH = 60;
+let vpnNodeLimit = VPN_NODE_BATCH, vpnSubscriptionFilter = '', vpnNodeQuery = '';
 
 function vpnNodesHTML(st, sel) {
-  const nodes = st.nodes || [];
+  const subs=st.subs||[];
+  if(vpnSubscriptionFilter && !subs.some(s=>s.id===vpnSubscriptionFilter)) vpnSubscriptionFilter='';
+  return `<div class="zm-vpn-filter"><label class="field"><span>Подписка</span>${selControlSubscription(subs)}</label><label class="field"><span>Поиск сервера</span><input type="search" id="vpnNodeSearch" data-live="vpn-node-search" value="${esc(vpnNodeQuery)}" placeholder="Название или страна"></label></div><p class="hint">Фильтр меняет только список серверов. Автовыбор использует все включённые подписки.</p>
+    <div class="zm-row vpn-node-actions" style="margin-bottom:12px"><button class="btn sm ${!st.active_label ? 'on' : ''}" data-act="vpnAuto">Автовыбор${st.best_delay ? ` · ${st.best_delay} мс` : ''}</button>
+    <span class="muted">${st.active_label ? 'Сейчас выбран сервер вручную' : 'Панель сама держит самый быстрый живой сервер'}</span>
+    <button class="btn sm vpn-ping-action" data-act="vpnPing" ${ZM.pages.vpn?.pingRunning?'disabled':''}>${ZM.pages.vpn?.pingRunning?'Проверяю…':'Проверить задержку'}</button></div><div id="vpnNodeResults">${vpnNodesResults(st,sel)}</div>`;
+}
+function selControlSubscription(subs) {
+  return sel('vpnSubscriptionFilter',[['','Все подписки'],...subs.map(s=>[s.id,s.name+(s.enabled?'':' · выключена')])],vpnSubscriptionFilter,'vpnSubscriptionFilter');
+}
+function vpnNodesResults(st, sel) {
+  const q=vpnNodeQuery.trim().toLocaleLowerCase();
+  const nodes=(st.nodes||[]).filter(n=>(!vpnSubscriptionFilter||n.sub_id===vpnSubscriptionFilter)&&(!q||[n.name,n.country?.name,n.sub].some(v=>String(v||'').toLocaleLowerCase().includes(q))));
   const good = nodes.filter(n => !n.bad), bad = nodes.filter(n => n.bad);
-  if (!nodes.length) return '<p class="empty">Серверов пока нет</p>';
-  const byCountry = {};
+  if (!nodes.length) return '<p class="empty">Нет серверов по выбранным условиям</p>';
+  const byCountry = Object.create(null);
   for (const n of good) {
-    const key = n.country.code || '';
-    (byCountry[key] = byCountry[key] || { c: n.country, list: [] }).list.push(n);
+    const country=n.country||{code:'',name:'Неизвестная страна',flag:''};
+    const key = country.code || '';
+    (byCountry[key] = byCountry[key] || { c: country, list: [] }).list.push(n);
   }
   const groups = Object.values(byCountry).sort((a, b) =>
     (a.c.code === '' ? 1 : 0) - (b.c.code === '' ? 1 : 0) || a.c.name.localeCompare(b.c.name, 'ru'));
@@ -88,13 +116,14 @@ function vpnNodesHTML(st, sel) {
     return da - db || a.name.localeCompare(b.name, 'ru');
   };
   for (const g of groups) g.list.sort(cmp);
+  if (sel !== undefined && sel !== null && sel !== 'bad' && !groups.some(g=>g.c.code===sel)) sel=undefined;
+  if(sel==='bad'&&!bad.length)sel=undefined;
   if (sel === undefined) {
     const act = groups.find(g => g.list.some(n => n.active));
     sel = act ? act.c.code : (groups.length ? groups[0].c.code : (bad.length ? 'bad' : null));
   }
   vpnResolvedSel = sel;
-  let h = `<div class="zm-row" style="margin-bottom:8px"><button class="btn sm ${!st.active_label ? 'on' : ''}" data-act="vpnAuto">Автовыбор${st.best_delay ? ` · ${st.best_delay} мс` : ''}</button>
-    <span class="muted">${st.active_label ? 'Сейчас выбран сервер вручную' : 'Панель сама держит самый быстрый живой сервер'}</span></div>`;
+  let h = '';
   h += '<div class="vpn-tiles">';
   for (const g of groups) {
     const alive = g.list.filter(n => n.pinged && n.delay > 0);
@@ -105,7 +134,7 @@ function vpnNodesHTML(st, sel) {
     else if (anyPinged) meta += ' · <span class="dead">не отвечает</span>';
     if (g.list.some(n => n.active)) meta += ' · <b>сейчас этот</b>';
     h += `<button class="vpn-tile ${sel === g.c.code ? 'on' : ''}" data-act="vpnCountry" data-cc="${esc(g.c.code)}">
-      <span class="vt-flag">${g.c.flag}</span><span class="vt-name">${esc(g.c.name)}</span><span class="vt-meta">${meta}</span></button>`;
+      <span class="vt-flag">${vpnCountryFlag(g.c)}</span><span class="vt-name">${esc(g.c.name)}</span><span class="vt-meta">${meta}</span></button>`;
   }
   if (bad.length) {
     h += `<button class="vpn-tile ${sel === 'bad' ? 'on' : ''}" data-act="vpnCountry" data-cc="bad">
@@ -114,15 +143,22 @@ function vpnNodesHTML(st, sel) {
   h += '</div>';
   const g = groups.find(x => x.c.code === sel);
   if (g) {
-    h += `<div class="grid-btns" style="margin-top:10px">${g.list.map(n => {
+    h += `<div class="grid-btns" style="margin-top:10px">${g.list.slice(0,vpnNodeLimit).map(n => {
       let d = '';
       if (n.pinged) d = n.delay > 0 ? ` <span class="muted">${n.delay} мс</span>` : ' <span style="color:var(--bad,#c0392b)">не отвечает</span>';
       return `<button class="btn sm ${n.active ? 'on' : ''}" data-act="vpnPick" data-cfg="${esc(n.cfg)}" title="${esc(n.sub)}">${esc(n.name)}${d}</button>`;
-    }).join('')}</div>`;
+    }).join('')}</div>` + vpnNodeMore(g.list.length);
   } else if (sel === 'bad' && bad.length) {
-    h += `<div style="margin-top:10px">${bad.map(n => `<div class="zm-row"><span>${esc(n.country.flag)} ${esc(n.name)} <span class="muted">(${esc(n.sub)})</span></span><span style="color:var(--bad,#c0392b)">${esc(n.bad)}</span></div>`).join('')}</div>`;
+    h += `<div style="margin-top:10px">${bad.slice(0,vpnNodeLimit).map(n => `<div class="zm-row"><span>${vpnCountryFlag(n.country)} ${esc(n.name)} <span class="muted">(${esc(n.sub)})</span></span><span style="color:var(--bad,#c0392b)">${esc(n.bad)}</span></div>`).join('')}</div>` + vpnNodeMore(bad.length);
   }
   return h;
+}
+function vpnNodeMore(total) {
+  return total>vpnNodeLimit?`<button class="btn sm zm-list-more" data-act="vpnNodeMore">Показать ещё ${Math.min(VPN_NODE_BATCH,total-vpnNodeLimit)} · осталось ${total-vpnNodeLimit}</button>`:'';
+}
+function vpnRefreshNodeResults(page) {
+  const e=document.getElementById('vpnNodeResults');
+  if(e&&page.st)e.innerHTML=vpnNodesResults(page.st,page.selCountry);
 }
 
 // Bucket editor (1.3.13): rows instead of raw textareas. Each entry
@@ -140,15 +176,35 @@ function vpnBkInit(st) {
 
 const vpnBkPlaceholders = { vpn: 'youtube.com или openai.com', direct: 'sberbank.ru или gosuslugi.ru', zapret: 'rutracker.org или spotify.exe' };
 
-function vpnBkEditor(b) {
-  const rows = vpnBkState[b].map((e, i) => `<div class="zm-row"${e.on ? '' : ' style="opacity:.55"'}>
-      <span class="mono" style="word-break:break-all">${esc(e.text)}</span>
+const VPN_RULE_BATCH = 32;
+const vpnRuleLimits = new Map();
+const vpnRuleOpen = new Map();
+function vpnRuleRow(b,e,i) {
+  return `<div class="zm-row"${e.on ? '' : ' style="opacity:.55"'}>
+      <span class="mono" style="word-break:break-all">${esc(routeDisplayName(e.text))}</span>
       <span class="right" style="display:inline-flex;gap:6px;align-items:center">
         <label class="switch" title="${e.on ? 'Включено' : 'Выключено'}"><input type="checkbox" data-chg="vpnBkTog" data-bucket="${b}" data-i="${i}" ${e.on ? 'checked' : ''}><i></i></label>
-        ${btn('vpnBkDel', '✕', 'sm dng', { bucket: b, i })}
-      </span></div>`).join('');
-  return `<div class="field"><span>${vpnBucketNames[b]}</span>
-    <div>${rows || '<p class="empty">Пока пусто</p>'}</div>
+        <button class="btn sm" data-act="routeAliasOpen" data-bucket="${b}" data-i="${i}" title="Изменить название">✎</button>${btn('vpnBkDel', '✕', 'sm dng', { bucket: b, i })}
+      </span></div>`;
+}
+function vpnRuleBody(b,g,limit) {
+  return g.entries.slice(0,limit).map(({entry,i})=>simpleRouteRow(b,entry,i,'vpn')).join('')+
+    (g.entries.length>limit?`<button class="btn sm zm-list-more" data-act="vpnRuleMore" data-bucket="${esc(b)}" data-group="${esc(g.id)}">Показать ещё ${Math.min(VPN_RULE_BATCH,g.entries.length-limit)} · осталось ${g.entries.length-limit}</button>`:'');
+}
+function vpnRuleGroups(b) {
+  const groups=orderedRouteCategories(b,routeCategoryGroups(vpnBkState[b]));
+  return groups.map((g,i)=>{
+    const key=b+':'+g.id, open=vpnRuleOpen.has(key)?vpnRuleOpen.get(key):i===0;
+    return `<details class="zm-disclosure zm-route-category" data-route-category="${esc(g.id)}" data-vpn-rule-group="${esc(g.id)}" data-category-order-id="${esc(g.id)}" data-category-order-scope="${esc(b)}" data-bucket="${esc(b)}" ${open?'open':''}>${routeCategoryHeader(g.title,g.entries.length,b,g.id,i,groups.length)}<div class="zm-route-category-body">${vpnRuleBody(b,g,vpnRuleLimits.get(key)||VPN_RULE_BATCH)}</div></details>`;
+  }).join('');
+}
+function vpnRememberRuleGroups() {
+  document.querySelectorAll('#vpnBuckets [data-vpn-rule-group]').forEach(d=>vpnRuleOpen.set(d.dataset.bucket+':'+d.dataset.vpnRuleGroup,d.open));
+}
+function vpnBkEditor(b) {
+  const rows=vpnRuleGroups(b);
+  return `<header><span class="zm-simple-lane-icon">${ZMRoutePresets.icon(simpleLaneMeta[b].icon)}</span><div><h3>${simpleLaneMeta[b].title}</h3></div><span class="zm-simple-count">${vpnBkState[b].length}</span></header><div class="field">
+    <div class="zm-simple-lane-entries">${rows || '<div class="zm-simple-empty">Пока пусто</div>'}</div>
     <div style="display:flex;gap:6px"><input type="text" id="bkAdd-${b}" placeholder="${vpnBkPlaceholders[b]}" style="flex:1">${btn('vpnBkAdd', 'Добавить', 'sm', { bucket: b })}</div>
     <div>${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: b })}</div></div>`;
 }
@@ -164,7 +220,7 @@ function vpnBkSave(mode) {
 
 function vpnBkRerender(st) {
   const e = document.getElementById('vpnBuckets');
-  if (e && vpnBkState) e.innerHTML = vpnBucketsHTML(st);
+  if (e && vpnBkState) { vpnRememberRuleGroups(); e.innerHTML = vpnBucketsHTML(st); }
 }
 
 function vpnBucketsHTML(st) {
@@ -172,12 +228,11 @@ function vpnBucketsHTML(st) {
   let h = '';
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
   h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Выключатель справа отключает строку, не удаляя её: выключенная не работает, пока не включите обратно. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
-    <div class="zm-cards c3" style="display:grid;gap:10px">
-      <div>${vpnBkEditor('vpn')}</div>
-      <div>${vpnBkEditor('direct')}</div>
-      <div>${vpnBkEditor('zapret')}</div>
+    <div class="zm-simple-lanes">
+      ${['zapret','vpn','direct'].map(b=>`<section class="zm-simple-lane" data-route-lane="${b}">${vpnBkEditor(b)}</section>`).join('')}
     </div>
     <div id="appPicker"></div>
+    ${routeAddActionsHTML()}
     <div class="zm-actions">${btn('vpnBucketsSave', 'Сохранить и применить', 'pri')}</div>`;
   const fn = (st.foreign && st.foreign.names) || [];
   if (fn.length) h += `<p class="hint">Другие VPN на этом компьютере — всегда напрямую (автоматически): ${fn.map(esc).join(', ')}. Их трафик не попадает в наш туннель.</p>`;
@@ -232,7 +287,7 @@ function vpnTechHTML(st) {
 function vpnModeHTML(st) {
   const modes = [
     ['vpn', 'Только VPN', 'Остальной трафик идёт через выбранный сервер VPN. В управляемой конфигурации fake-IP активные домены и IP списка «Через Zapret» идут напрямую; «Напрямую» исключает их из обработки.'],
-    ['direct', 'Напрямую', 'Всё, что не в списках ниже, идёт напрямую, без VPN. Zapret в этом режиме работает только по списку «Через Zapret» ниже.'],
+    ['direct', 'Напрямую', 'Весь трафик идёт напрямую. Списки VPN и Zapret сохраняются и временно не применяются.'],
     ['zapret', 'Только Zapret', 'Всё, что не в списках ниже, идёт напрямую с Zapret. В управляемой конфигурации fake-IP явные домены и IP «Через Zapret» имеют приоритет над VPN, а «Напрямую» исключает обработку.'],
   ];
   const cur = st.traffic_mode || '';
@@ -242,8 +297,8 @@ function vpnModeHTML(st) {
   }
   h += '</div>';
   if (!cur) h += '<p class="hint">Режим ещё не выбран: сейчас всё, что не в списках ниже, идёт напрямую, а Zapret — как включён на его странице.</p>';
-  else if (cur === 'vpn' && !st.enabled) h += notice('warn', 'Режим «Только VPN» выбран, но VPN сейчас выключен — трафик идёт напрямую.');
-  else if (cur === 'vpn' && !(st.nodes || []).some(n => !n.bad)) h += notice('warn', 'Режим «Только VPN» выбран, но рабочих серверов нет — трафик идёт напрямую, пока не обновите подписку.');
+  else if (cur === 'vpn' && !st.enabled) h += notice('warn', 'Режим «Только VPN» выбран, но VPN сейчас выключен — управляемые VPN-маршруты могут блокироваться (REJECT).');
+  else if (cur === 'vpn' && !(st.nodes || []).some(n => !n.bad)) h += notice('warn', 'Режим «Только VPN» выбран, но рабочих серверов нет — управляемые VPN-маршруты блокируются (REJECT).');
   else if (cur === 'zapret' && !st.zapret_on) h += notice('warn', 'Режим «Только Zapret» выбран, но Zapret сейчас не работает — проверьте страницу Zapret.');
   return h;
 }
@@ -258,32 +313,54 @@ function vpnSimpleModeHTML(st) {
   const invalidServer = (st.nodes || []).some(n => n.bad === 'неверный адрес сервера');
   return `<div class="zm-simple-mode-choices">${modes.map(([id, title, desc]) => `<button class="zm-simple-mode-choice ${current === id ? 'on' : ''}" data-act="vpnMode" data-mode="${id}"><b>${title}</b><span>${desc}</span></button>`).join('')}</div>
     ${invalidServer ? notice('warn', 'В подписке найден сервер с неправильным адресом. Он пропущен; обновите подписку или исправьте её в дополнительных настройках.') : ''}
-    ${current === 'vpn' && (!st.enabled || !(st.nodes || []).some(n => !n.bad)) ? notice('warn', 'VPN сейчас выключен или в подписках нет рабочего сервера. Пока трафик может идти напрямую.') : ''}`;
+    ${current === 'vpn' && (!st.enabled || !(st.nodes || []).some(n => !n.bad)) ? notice('warn', 'VPN сейчас выключен или в подписках нет рабочего сервера. Управляемые VPN-маршруты могут блокироваться (REJECT).') : ''}`;
 }
 
 function vpnSimpleStatusLine(st) {
-  if (!st.enabled) return 'VPN выключен. Включите переключатель выше.';
-  if (st.mixomo_on) return 'Сейчас используется другое VPN-подключение.';
+  if (st.traffic_mode === 'direct') return 'Режим напрямую — VPN не используется.';
   if (st.direct_all) return 'Включён режим «Всё напрямую», поэтому VPN не работает.';
+  if (st.mixomo_on) return 'Сейчас используется другое VPN-подключение.';
+  if (!st.enabled) return 'VPN выключен. Включите переключатель выше.';
   if (st.selection_lost) return 'Выбранный раньше сервер недоступен. Панель переключилась на автовыбор.';
   if (!(st.nodes || []).some(n => !n.bad)) return 'Нет рабочего сервера. Откройте список ниже и обновите подписку.';
   if (!st.running || !st.ready) return 'VPN подключается. Подождите несколько секунд.';
   return st.active_label ? `Подключён сервер: ${esc(st.active_label)}.` : 'VPN подключён. Сервер выбирается автоматически.';
 }
 
+function vpnSummaryBadge(st) {
+  const state = routeFlowStates(st).vpn;
+  return badge(state.kind,state.label);
+}
+function vpnRefreshSummary(st) {
+  const set = (selector,html) => {
+    const el = document.querySelector(selector);
+    if (el && el.innerHTML !== html) el.innerHTML = html;
+    return el;
+  };
+  const notices=vpnSummaryNotices(st);
+  const noticesEl=set('[data-vpn-status-notices]',notices);
+  if(noticesEl)noticesEl.hidden=!notices;
+  set('[data-vpn-status-badge]',vpnSummaryBadge(st));
+  set('[data-vpn-status-copy]',st ? (ZM.uiMode==='simple' ? vpnSimpleStatusLine(st) : vpnStatusLine(st)) : 'Состояние недоступно');
+  set('[data-vpn-server-name]',st ? esc(st.active_label || (st.enabled ? 'Автовыбор сервера' : 'VPN выключен')) : 'Состояние недоступно');
+  set('[data-vpn-server-hint]',st ? (st.best_delay ? `Лучший отклик: ${st.best_delay} мс.` : 'Список серверов и выбор страны находятся ниже.') : 'Дождитесь обновления состояния.');
+  const toggle = document.getElementById('vpnOn');
+  if (st && toggle && !toggle.disabled && document.activeElement!==toggle) toggle.checked=!!st.enabled;
+}
 ZM.page('vpn', {
   title: 'VPN',
   noAutoRefresh: true,
   dot: d => d && d.routing && d.routing.config && d.routing.config.vpn && d.routing.config.vpn.enabled
-    ? (d.routing.running ? 'ok' : 'bad') : '',
+    ? (d.routing.ready ? 'ok' : d.routing.running ? 'warn' : 'bad') : '',
   async render() {
     // A failed full render leaves no controls for a partial update to repair.
-    const request = this.renderRequest = {};
+    this.cancelStatusReads();
+    const request = this.renderRequest = {controller:typeof AbortController==='function' ? new AbortController() : null};
     this.renderRetry = false;
     this.statusRetry = false;
     let st;
     try {
-      st = await ZM.api('vpn_status');
+      st = await ZM.api('vpn_status',{}, {signal:request.controller?.signal});
     } catch (e) {
       if (ZM.cur !== 'vpn' || this.renderRequest !== request) return;
       this.renderRetry = true;
@@ -291,8 +368,8 @@ ZM.page('vpn', {
     }
     if (ZM.cur !== 'vpn' || this.renderRequest !== request) return;
     this.st = st;
-    vpnBkState = null; vpnPickerBucket = null; // fresh editor state per visit
-    this.selCountry = undefined;
+    vpnBkState = null; vpnPickerBucket = null; vpnRuleLimits.clear(); vpnRuleOpen.clear(); // fresh editor state per visit
+    this.selCountry = undefined; vpnNodeLimit = VPN_NODE_BATCH;
     if (ZM.uiMode === 'simple') return this.renderSimple(st);
     let h = `<div id="vpnTop">${vpnTopHTML(st)}</div>`;
     h += card('Добавить подписку', `
@@ -300,10 +377,8 @@ ZM.page('vpn', {
       <textarea class="mono" id="vpnNew" style="min-height:64px" placeholder="https://… или текст подписки"></textarea>
       <div class="zm-actions">${btn('vpnAdd', 'Добавить', 'pri')}</div>`);
     h += card('Мои подписки', `<div id="vpnSubs">${vpnSubsHTML(st)}</div>`);
-    h += card('Серверы', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`,
-      btn('vpnPing', 'Проверить задержку', 'sm'));
-    h += card('Режим трафика', `<div id="vpnMode">${vpnModeHTML(st)}</div>`);
-    h += card('Куда что идёт', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`);
+    h += card('Серверы', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`);
+    h += card('Куда что идёт', `<div id="vpnRouteFlow">${routeFlowOverview(st)}</div><div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`);
     h += explainCard();
     h += card('Технические детали', vpnTechHTML(st));
     h += serversCard();
@@ -316,48 +391,103 @@ ZM.page('vpn', {
       <div class="zm-simple-more-body">
         ${card('Добавить подписку', `<p class="hint">Вставьте ссылку, которую выдал ваш VPN-провайдер.</p><textarea class="mono" id="vpnNew" style="min-height:64px" placeholder="Ссылка от VPN-провайдера"></textarea><div class="zm-actions">${btn('vpnAdd', 'Добавить подписку', 'pri')}</div>`)}
         ${card('Мои подписки', `<div id="vpnSubs">${vpnSubsHTML(st)}</div>`)}
-        ${card('Выбор сервера', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`, btn('vpnPing', 'Проверить серверы', 'sm'))}
-        ${card('Маршруты сайтов и программ', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`)}
+        ${card('Выбор сервера', `<div id="vpnNodes">${vpnNodesHTML(st, this.selCountry)}</div>`)}
         ${card('Сведения о подключении', vpnTechHTML(st))}${serversCard()}
       </div>
     </details>`;
     return `<div class="zm-simple-feature-page">
+      <div class="vpn-summary-stack">
       ${card(`${ZMRoutePresets.icon('vpn')}Подключение VPN`, `${tog('vpnOn', 'Использовать VPN', 'Включает подключение через выбранный сервер.', st.enabled, 'vpnOnOff')}
-        <p class="zm-simple-status-copy">${vpnSimpleStatusLine(st)}</p>`, st.enabled ? (st.running && st.ready ? badge('ok', 'подключён') : badge('warn', 'подключается')) : badge('off', 'выключен'))}
-      ${card(`${ZMRoutePresets.icon('direct')}Куда направлять трафик`, `<p class="hint">Выбери маршрут для всего, чему не назначено отдельное правило на главной схеме.</p><div id="vpnMode">${vpnSimpleModeHTML(st)}</div>`)}
-      ${card(`${ZMRoutePresets.icon('vpn')}Текущий сервер`, `<p class="zm-simple-server-name">${esc(st.active_label || (st.enabled ? 'Автовыбор сервера' : 'VPN выключен'))}</p>
-        <p class="hint">${st.best_delay ? `Лучший отклик: ${st.best_delay} мс.` : 'Список серверов и выбор страны находятся ниже.'}</p>
+        <p class="zm-simple-status-copy" data-vpn-status-copy>${vpnSimpleStatusLine(st)}</p>`, `<span data-vpn-status-badge>${vpnSummaryBadge(st)}</span>`)}
+      ${card(`${ZMRoutePresets.icon('vpn')}Текущий сервер`, `<p class="zm-simple-server-name" data-vpn-server-name>${esc(st.active_label || (st.enabled ? 'Автовыбор сервера' : 'VPN выключен'))}</p>
+        <p class="hint" data-vpn-server-hint>${st.best_delay ? `Лучший отклик: ${st.best_delay} мс.` : 'Список серверов и выбор страны находятся ниже.'}</p>
         <button class="btn" data-act="simpleVpnOpenDetails">${ZMRoutePresets.icon('vpn')} Выбрать сервер</button>`)}
+      </div>
+      <section class="vpn-flow-card">${card('Схема маршрутов', `<div id="vpnRouteFlow">${routeFlowOverview(st)}</div>`)}</section>
+      ${card('Маршруты сайтов и программ', `<div id="vpnBuckets">${vpnBucketsHTML(st)}</div>`)}
       ${more}
     </div>`;
   },
+  placeEntry(from,index,to,at,after=false) {
+    if(!vpnBkState?.[from]?.[index]||!Object.hasOwn(simpleLaneMeta,to))return;
+    if(to==='zapret'&&/\.exe$/i.test(vpnBkState[from][index].text)){
+      ZM.toast('Для приложения выберите VPN или прямой маршрут','err');return;
+    }
+    if(from===to && (at===null||at===index))return;
+    const next=JSON.parse(JSON.stringify(vpnBkState)),anchor=Number.isInteger(at)?next[to][at]:null;
+    const [entry]=next[from].splice(index,1);
+    const pos=anchor?next[to].indexOf(anchor)+(after?1:0):next[to].length;
+    next[to].splice(pos,0,entry);vpnBkState=next;vpnBkDirty=true;vpnBkRerender(this.st);
+  },
+  focusEntry(bucket,text) {
+    const index=vpnBkState?.[bucket]?.findIndex(e=>routeKey(e.text)===routeKey(text));
+    if(index==null||index<0)return false;
+    const group=routeCategoryGroups(vpnBkState[bucket]).find(g=>g.entries.some(e=>e.i===index));
+    const details=group && Array.from(document.querySelectorAll('#vpnBuckets [data-vpn-rule-group]')).find(d=>d.dataset.bucket===bucket&&d.dataset.vpnRuleGroup===group.id);
+    if(!details)return false;
+    const key=bucket+':'+group.id, body=details.querySelector('.zm-route-category-body');
+    const limit=Math.max(vpnRuleLimits.get(key)||VPN_RULE_BATCH,group.entries.findIndex(e=>e.i===index)+1);
+    vpnRuleLimits.set(key,limit);vpnRuleOpen.set(key,true);details.open=true;
+    return focusRouteHandle(body,index,()=>vpnRuleBody(bucket,group,limit));
+  },
   mounted(el) {
+    const buckets=el.querySelector('#vpnBuckets');
+    if(buckets&&!buckets.dataset.dragBound){bindRouteDrag(buckets,this);buckets.dataset.dragBound='1';}
     const more = el.querySelector('[data-simple-advanced]');
     if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
   },
+  cancelStatusReads() {
+    for (const key of ['flowRequest','updateRequest','renderRequest']) {
+      const request=this[key]; this[key]=null; request?.controller?.abort();
+    }
+  },
+  unmounted() { this.cancelStatusReads(); },
   live() {
-    // Retry a failed partial update on the next successful dashboard poll.
-    // Do not re-render the editor or poll VPN status continuously.
     if (this.renderRetry) return ZM.render();
     if (this.statusRetry && ZM.uiMode !== 'simple') return this.update();
+    const box = document.getElementById('vpnRouteFlow');
+    if (!box || this.flowRequest || this.updateRequest) return;
+    const nav=ZM.navigationEpoch, render=ZM.renderEpoch;
+    const request=this.flowRequest={controller:typeof AbortController==='function' ? new AbortController() : null};
+    const current=()=>this.flowRequest===request && ZM.cur==='vpn' && ZM.navigationEpoch===nav && ZM.renderEpoch===render && document.getElementById('vpnRouteFlow')===box;
+    return ZM.api('vpn_status',{}, {signal:request.controller?.signal}).then(st=>{
+      if(!current())return;
+      this.st=st;
+      vpnRefreshSummary(st);
+      box.innerHTML=routeFlowOverview(st);
+    }).catch(()=>{
+      if(!current())return;
+      vpnRefreshSummary(null);
+      box.innerHTML=routeFlowOverview(null);
+    }).finally(()=>{if(this.flowRequest===request)this.flowRequest=null;});
   },
   async update() {
     if (this.renderRetry || ZM.uiMode === 'simple') { await ZM.render(); return; }
     if (!this.st) return;
     this.statusRetry = false;
-    const st = await ZM.api('vpn_status').catch(() => null);
+    const oldFlow=this.flowRequest;this.flowRequest=null;oldFlow?.controller?.abort();
+    this.updateRequest?.controller?.abort();
+    const nav=ZM.navigationEpoch,render=ZM.renderEpoch,request=this.updateRequest={controller:typeof AbortController==='function' ? new AbortController() : null};
+    const st = await ZM.api('vpn_status',{}, {signal:request.controller?.signal}).catch(() => null);
+    if(this.updateRequest!==request)return;
+    this.updateRequest=null;
+    if(ZM.cur!=='vpn'||ZM.navigationEpoch!==nav||ZM.renderEpoch!==render)return;
     if (!st) { this.statusRetry = true; return; }
     this.st = st;
     const set = (id, html) => { const e = document.getElementById(id); if (e) e.innerHTML = html; };
     set('vpnTop', vpnTopHTML(st));
     set('vpnMode', vpnModeHTML(st));
+    set('vpnRouteFlow', routeFlowOverview(st));
     set('vpnSubs', vpnSubsHTML(st));
-    set('vpnNodes', vpnNodesHTML(st, this.selCountry));
+    const nodesBox=document.getElementById('vpnNodes');
+    if(nodesBox?.contains(document.activeElement)) vpnRefreshNodeResults(this);
+    else set('vpnNodes', vpnNodesHTML(st, this.selCountry));
     const bw = document.getElementById('vpnBuckets');
-    if (bw && !vpnBkDirty && !vpnPickerBucket && !bw.contains(document.activeElement)) { vpnBkState = null; bw.innerHTML = vpnBucketsHTML(st); }
+    if (bw && !vpnBkDirty && !vpnPickerBucket && !bw.contains(document.activeElement)) { vpnRememberRuleGroups(); vpnBkState = null; bw.innerHTML = vpnBucketsHTML(st); }
   },
   act: Object.assign({}, rtActs, {
-    simpleVpnOpenDetails() { this.simpleAdvancedOpen = true; const d = document.querySelector('#page [data-simple-advanced]'); if (d) { d.open = true; d.scrollIntoView({ behavior: 'smooth', block: 'center' }); } },
+    ...Object.fromEntries(['simplePresetOpen','simpleCustomFromPreset','simpleCustomOpen','simpleCustomApply','simplePresetApply','simplePresetGroup','simplePresetItemToggle','simplePresetDomain','simplePresetRouteChange','simplePresetMore','simplePresetDomainMore','simplePresetInfo'].map(name=>[name,(...args)=>ZM.pages.simple.act[name].apply(ZM.pages.simple,args)])),
+    simpleVpnOpenDetails() { this.simpleAdvancedOpen = true; const d = document.querySelector('#page [data-simple-advanced]'); if (d) { d.open = true; d.scrollIntoView({ behavior: typeof matchMedia==='function' && matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth', block: 'center' }); } },
     vpnOnOff(b) {
       const on = b.checked;
       const opts = ZM.uiMode === 'simple' ? {
@@ -397,12 +527,30 @@ ZM.page('vpn', {
     },
     vpnSubTog(b) { ZM.api('vpn_sub_toggle', { id: b.dataset.id, on: b.checked }).then(() => this.update()).catch(e => ZM.toast(e.message, 'err')); },
     vpnAutoChg(b) { ZM.api('vpn_auto', { value: b.value }).then(() => ZM.toast('Автообновление: ' + (b.value ? 'включено' : 'выключено'), 'ok')).catch(e => ZM.toast(e.message, 'err')); },
+    vpnSubShow(b) {
+      const select=document.getElementById('vpnSubscriptionFilter');
+      if(!select)return;
+      select.value=b.dataset.id;select.dispatchEvent(new Event('change',{bubbles:true}));
+      const box=document.getElementById('vpnNodes');
+      box?.scrollIntoView({block:'start',behavior:typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
+    },
+    vpnSubscriptionFilter(b) {
+      vpnSubscriptionFilter=b.value;
+      vpnNodeLimit=VPN_NODE_BATCH;this.selCountry=undefined;
+      vpnRefreshNodeResults(this);
+    },
+    vpnNodeSearch(b) {
+      vpnNodeQuery=b.value;
+      vpnNodeLimit=VPN_NODE_BATCH;this.selCountry=undefined;
+      vpnRefreshNodeResults(this);
+    },
     vpnCountry(b) {
-      const cc = b.dataset.cc;
-      const cur = this.selCountry === undefined ? vpnResolvedSel : this.selCountry;
-      this.selCountry = cur === cc ? null : cc;
-      const e = document.getElementById('vpnNodes');
-      if (e && this.st) e.innerHTML = vpnNodesHTML(this.st, this.selCountry);
+      const cc=b.dataset.cc,cur=this.selCountry===undefined?vpnResolvedSel:this.selCountry;
+      this.selCountry=cur===cc?null:cc;vpnNodeLimit=VPN_NODE_BATCH;
+      vpnRefreshNodeResults(this);
+    },
+    vpnNodeMore() {
+      vpnNodeLimit+=VPN_NODE_BATCH;vpnRefreshNodeResults(this);
     },
     async vpnEdit(b) {
       const s = (this.st.subs || []).find(x => x.id === b.dataset.id);
@@ -424,11 +572,34 @@ ZM.page('vpn', {
       });
     },
     async vpnPing(b) {
-      const old = b.innerHTML;
-      b.innerHTML = '<span class="spin"></span> Проверяю…';
-      try { await ZM.api('vpn_ping'); } catch (e) { ZM.toast(e.message, 'err'); }
-      b.innerHTML = old; // the button lives outside the re-rendered containers
-      await this.update();
+      if (this.pingRunning) return;
+      this.pingRunning = true;
+      const old = b.innerHTML, nav = ZM.navigationEpoch;
+      b.disabled = true; b.innerHTML = '<span class="spin"></span> Проверяю…';
+      try {
+        const {job} = await ZM.api('vpn_ping_start');
+        for (;;) {
+          const [jobState, st] = await Promise.all([
+            ZM.api('job_status', {job}),
+            ZM.api('vpn_status').catch(() => null)
+          ]);
+          if (ZM.cur === 'vpn' && ZM.navigationEpoch === nav && st) {
+            this.st = st;
+            vpnRefreshNodeResults(this);
+          }
+          if (!jobState.running) {
+            if (jobState.failed) throw Error(jobState.error || 'Проверка не завершена');
+            break;
+          }
+          if (ZM.cur !== 'vpn' || ZM.navigationEpoch !== nav) break;
+          await new Promise(resolve => setTimeout(resolve, 750));
+        }
+      } catch (e) { ZM.toast(e.message, 'err'); }
+      finally {
+        this.pingRunning = false;
+        const current = document.querySelector('.vpn-ping-action');
+        if (current) { current.disabled = false; current.textContent = 'Проверить задержку'; }
+      }
     },
     async vpnPick(b) {
       try { await ZM.api('vpn_select', { cfg: b.dataset.cfg }); ZM.toast('Выбран сервер: ' + b.textContent.trim(), 'ok'); }
@@ -440,7 +611,20 @@ ZM.page('vpn', {
       catch (e) { ZM.toast(e.message, 'err'); }
       await this.update();
     },
+    vpnRuleMore(el) {
+      const b=el.dataset.bucket,id=el.dataset.group,key=b+':'+id;
+      const group=routeCategoryGroups(vpnBkState[b]).find(g=>g.id===id);
+      if(!group)return;
+      const limit=(vpnRuleLimits.get(key)||VPN_RULE_BATCH)+VPN_RULE_BATCH;
+      vpnRuleLimits.set(key,limit);el.parentElement.innerHTML=vpnRuleBody(b,group,limit);
+    },
     vpnBucketsSave() { vpnBkSave('auto'); },
+    vpnRouteToggle(b) {
+      const entry=vpnBkState?.[b.dataset.bucket]?.[+b.dataset.i];
+      if(entry){entry.on=!entry.on;vpnBkDirty=true;vpnBkRerender(this.st);}
+    },
+    vpnRouteDelete(b) { this.act.vpnBkDel.call(this,b); },
+    vpnRouteChange(b) { this.placeEntry(b.dataset.bucket,+b.dataset.i,b.value,null); },
     vpnBkTog(b) {
       const e = vpnBkState && vpnBkState[b.dataset.bucket][+b.dataset.i];
       if (e) { e.on = b.checked; vpnBkDirty = true; vpnBkRerender(this.st); }
@@ -481,12 +665,12 @@ ZM.page('vpn', {
     },
     vpnAppToggle(b) {
       if (!vpnBkState) return;
-      const list = vpnBkState[b.dataset.bucket];
+      const bucket = b.dataset.bucket, list = vpnBkState[bucket];
       const exe = b.dataset.exe;
       const i = list.findIndex(e => e.text.toLowerCase() === exe.toLowerCase());
       if (i >= 0) list.splice(i, 1);
-      else list.push({ text: exe, on: true });
-      vpnBkSave('quiet');
+      else vpnBkState = ZMRoutePresets.moveDomains(vpnBkState, bucket, [exe]);
+      vpnBkDirty = true;
       vpnBkRerender(this.st);
       const e = document.getElementById('appPicker');
       if (e) e.innerHTML = appPickerHTML();

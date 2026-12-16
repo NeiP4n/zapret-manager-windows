@@ -15,6 +15,7 @@ import (
 	"github.com/zapretmanager/zmwin/internal/doh"
 	"github.com/zapretmanager/zmwin/internal/evade"
 	"github.com/zapretmanager/zmwin/internal/hosts"
+	"github.com/zapretmanager/zmwin/internal/monitor"
 	"github.com/zapretmanager/zmwin/internal/osx"
 	"github.com/zapretmanager/zmwin/internal/routing"
 	"github.com/zapretmanager/zmwin/internal/sysinfo"
@@ -25,8 +26,8 @@ import (
 type M = map[string]any
 
 // job starts a background job and returns its handle for the UI to tail.
-func job(name, label string, fn func(j *app.Job) error) (any, error) {
-	if err := app.StartJob(name, label, fn); err != nil {
+func job(ctx context.Context, name, label string, fn func(j *app.Job) error) (any, error) {
+	if err := app.StartJobContext(ctx, name, label, fn); err != nil {
 		return nil, fmt.Errorf("«%s» уже выполняется — дождитесь окончания", label)
 	}
 	return M{"job": name}, nil
@@ -35,11 +36,53 @@ func job(name, label string, fn func(j *app.Job) error) (any, error) {
 var once sync.Once
 
 func registerAll() {
-	once.Do(func() { register(); registerSkin(); registerStylePresets(); registerAppIcon() })
+	once.Do(func() {
+		register()
+		registerSkin()
+		registerStylePresets()
+		registerAppIcon()
+		registerCustomIcon()
+		registerSystemExtras()
+	})
 }
 
 func register() {
 	// ---------- common ----------
+	reg("monitor_snapshot", func(ctx context.Context, a Args) (any, error) {
+		return monitor.Read(), nil
+	})
+	reg("ping_overlay_probe", func(ctx context.Context, a Args) (any, error) {
+		target := strings.TrimSpace(a.S("target"))
+		cfg := app.PingOverlay{Target: target, Size: 18}
+		if err := cfg.Validate(); err != nil {
+			return nil, err
+		}
+		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		ms, err := osx.PingHost(probe, target)
+		if err != nil {
+			return M{"ping_ms": nil}, nil
+		}
+		return M{"ping_ms": ms}, nil
+	})
+	reg("ping_overlay_get", func(ctx context.Context, a Args) (any, error) {
+		return app.S().PingOverlay.Normalized(), nil
+	})
+	reg("ping_overlay_preview", func(ctx context.Context, a Args) (any, error) {
+		return nil, app.PreviewPingPosition(app.PingPosition{X: a.I("x"), Y: a.I("y")})
+	})
+	reg("ping_overlay_set", func(ctx context.Context, a Args) (any, error) {
+		p := app.PingOverlay{Screen: a.S("screen"), Opacity: a.I("opacity"), Enabled: a.B("enabled"), Mode: a.S("mode"), Transparent: a.B("transparent"), VPNPanel: a.B("vpn_panel"), Target: strings.TrimSpace(a.S("target")), Font: a.S("font"), Size: a.I("size"), X: a.I("x"), Y: a.I("y")}
+		if err := p.Validate(); err != nil {
+			return nil, err
+		}
+		p = p.Normalized()
+		if _, err := app.UpdateChecked(func(s *app.Settings) { s.PingOverlay = p }); err != nil {
+			return nil, err
+		}
+		app.ClearPingPositionPreview()
+		return p, nil
+	})
 	reg("status", func(ctx context.Context, a Args) (any, error) { return Dashboard(), nil })
 	reg("ui_mode_set", func(ctx context.Context, a Args) (any, error) {
 		mode := a.S("mode")
@@ -114,6 +157,19 @@ func register() {
 		}
 		return M{"appearance": snap}, nil
 	})
+	reg("ui_startup_background_get", func(ctx context.Context, a Args) (any, error) {
+		return M{"extension": currentStartupImageExtension()}, nil
+	})
+	reg("ui_startup_background_set", func(ctx context.Context, a Args) (any, error) {
+		if err := setStartupImage(a.S("data"), appearanceExpected(a)); err != nil {
+			return nil, err
+		}
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap, "extension": currentStartupImageExtension()}, nil
+	})
 	reg("ui_background_set", func(ctx context.Context, a Args) (any, error) {
 		expected := appearanceExpected(a)
 		if err := setAppearanceMediaExpected(a.S("data"), expected); err != nil {
@@ -134,9 +190,9 @@ func register() {
 		if source == "" {
 			return nil, fmt.Errorf("вставьте прямую ссылку на файл GIF, фото или видео")
 		}
-		return job("appearance_media_url", "Загрузка фонового файла", func(j *app.Job) error {
+		return job(ctx, "appearance_media_url", "Загрузка фонового файла", func(j *app.Job) error {
 			j.Say("==> Скачиваем файл по ссылке")
-			data, err := downloadAppearanceMedia(source)
+			data, err := downloadAppearanceMedia(source, a.B("allow_local"))
 			if err != nil {
 				return err
 			}
@@ -213,15 +269,15 @@ func register() {
 	reg("zapret_action", func(ctx context.Context, a Args) (any, error) {
 		switch a.S("action") {
 		case "install", "update":
-			return job("install_zapret", "Установка Zapret", zapret.Install)
+			return job(ctx, "install_zapret", "Установка Zapret", zapret.Install)
 		case "defender_allow":
-			return job("defender_allow_zapret", "Исключение Защитника и установка Zapret", zapret.DefenderAllowAndInstall)
+			return job(ctx, "defender_allow_zapret", "Исключение Защитника и установка Zapret", zapret.DefenderAllowAndInstall)
 		case "full":
 			_ = app.AutoBackup("перед полной переустановкой Zapret") // П11: автобэкап перед рискованным действием
-			return job("install_zapret", "Полная переустановка Zapret", FullReinstall)
+			return job(ctx, "install_zapret", "Полная переустановка Zapret", FullReinstall)
 		case "remove":
 			_ = app.AutoBackup("перед удалением Zapret")
-			return job("remove_zapret", "Удаление Zapret", zapret.Remove)
+			return job(ctx, "remove_zapret", "Удаление Zapret", zapret.Remove)
 		case "start":
 			return nil, zapret.SetEnabled(true)
 		case "stop":
@@ -240,7 +296,7 @@ func register() {
 		switch a.S("kind") {
 		case "v":
 			if a.B("refresh") {
-				return job("v_download", "Загрузка стратегий v", func(j *app.Job) error { return zapret.DownloadV(j.Ctx(), j) })
+				return job(ctx, "v_download", "Загрузка стратегий v", func(j *app.Job) error { return zapret.DownloadV(j.Ctx(), j) })
 			}
 			var out []M
 			for _, i := range zapret.VIds() {
@@ -249,7 +305,7 @@ func register() {
 			return M{"items": out}, nil
 		case "dv":
 			if a.B("refresh") {
-				return job("dv_download", "Загрузка стратегий Discord", func(j *app.Job) error { return zapret.DownloadDv(j.Ctx(), j) })
+				return job(ctx, "dv_download", "Загрузка стратегий Discord", func(j *app.Job) error { return zapret.DownloadDv(j.Ctx(), j) })
 			}
 			return M{"items": zapret.DvList()}, nil
 		case "flowseal":
@@ -257,7 +313,7 @@ func register() {
 				return M{"items": zapret.FlowsealList()}, nil
 			}
 			if a.B("refresh") || len(zapret.FlowsealList()) == 0 {
-				return job("flowseal_download", "Загрузка стратегий Flowseal", zapret.DownloadFlowseal)
+				return job(ctx, "flowseal_download", "Загрузка стратегий Flowseal", zapret.DownloadFlowseal)
 			}
 			return M{"items": zapret.FlowsealList()}, nil
 		case "flowseal2":
@@ -265,7 +321,7 @@ func register() {
 				return M{"items": zapret.Flowseal2List()}, nil
 			}
 			if a.B("refresh") || len(zapret.Flowseal2List()) == 0 {
-				return job("flowseal2_download", "Загрузка стратегий Flowseal 2.0", zapret.DownloadFlowseal2)
+				return job(ctx, "flowseal2_download", "Загрузка стратегий Flowseal 2.0", zapret.DownloadFlowseal2)
 			}
 			return M{"items": zapret.Flowseal2List()}, nil
 		case "youtube":
@@ -273,7 +329,7 @@ func register() {
 				return M{"items": zapret.YoutubeList()}, nil
 			}
 			if a.B("refresh") || len(zapret.YoutubeList()) == 0 {
-				return job("youtube_download", "Загрузка стратегий YouTube", func(j *app.Job) error { return zapret.DownloadYoutube(j.Ctx(), j) })
+				return job(ctx, "youtube_download", "Загрузка стратегий YouTube", func(j *app.Job) error { return zapret.DownloadYoutube(j.Ctx(), j) })
 			}
 			return M{"items": zapret.YoutubeList()}, nil
 		case "gvideo":
@@ -281,7 +337,7 @@ func register() {
 				return M{"items": zapret.GVideoList()}, nil
 			}
 			if a.B("refresh") || len(zapret.GVideoList()) == 0 {
-				return job("gvideo_download", "Загрузка стратегий googlevideo", func(j *app.Job) error { return zapret.DownloadGVideo(j.Ctx(), j) })
+				return job(ctx, "gvideo_download", "Загрузка стратегий googlevideo", func(j *app.Job) error { return zapret.DownloadGVideo(j.Ctx(), j) })
 			}
 			return M{"items": zapret.GVideoList()}, nil
 		}
@@ -414,7 +470,7 @@ func register() {
 		if _, err := zapret.ParseTestExtra(mode, extra); err != nil {
 			return nil, err
 		}
-		return job("strategy_test", "Тест стратегий", func(j *app.Job) error {
+		return job(ctx, "strategy_test", "Тест стратегий", func(j *app.Job) error {
 			_, err := zapret.RunTestAll(j, mode, doms, extra)
 			return err
 		})
@@ -451,14 +507,16 @@ func register() {
 		default:
 			mode = "v_flowseal"
 		}
-		app.Update(func(s *app.Settings) { s.AutobestTime, s.AutobestMode = t, mode })
+		if _, err := app.UpdateChecked(func(s *app.Settings) { s.AutobestTime, s.AutobestMode = t, mode }); err != nil {
+			return nil, err
+		}
 		return TestStatus(), nil
 	})
 	reg("autobest_run", func(ctx context.Context, a Args) (any, error) {
 		if app.S().DirectAll {
 			return nil, app.ErrDirectAll
 		}
-		return job("strategy_test", "Автоподбор стратегии", zapret.AutoBest)
+		return job(ctx, "strategy_test", "Автоподбор стратегии", zapret.AutoBest)
 	})
 	reg("autobest_clear", func(ctx context.Context, a Args) (any, error) { zapret.AutoLastClear(); return nil, nil })
 
@@ -467,12 +525,12 @@ func register() {
 	reg("z2_action", func(ctx context.Context, a Args) (any, error) {
 		switch a.S("action") {
 		case "install", "update":
-			return job("install_zapret2", "Установка Zapret2", zapret.Install2)
+			return job(ctx, "install_zapret2", "Установка Zapret2", zapret.Install2)
 		case "defender_allow":
-			return job("defender_allow_zapret2", "Исключение Защитника и установка Zapret2", zapret.DefenderAllowAndInstall2)
+			return job(ctx, "defender_allow_zapret2", "Исключение Защитника и установка Zapret2", zapret.DefenderAllowAndInstall2)
 		case "remove":
 			_ = app.AutoBackup("перед удалением Zapret2")
-			return job("remove_zapret2", "Удаление Zapret2", zapret.Remove2)
+			return job(ctx, "remove_zapret2", "Удаление Zapret2", zapret.Remove2)
 		case "start":
 			return nil, zapret.SetEnabled2(true)
 		case "stop":
@@ -514,7 +572,7 @@ func register() {
 		return zapret.Blobs2Get(), zapret.Blobs2Set(on)
 	})
 	reg("z2_blob_check", func(ctx context.Context, a Args) (any, error) {
-		return job("z2_blobs", "Проверка блобов Zapret2", zapret.CheckBlobs2)
+		return job(ctx, "z2_blobs", "Проверка блобов Zapret2", zapret.CheckBlobs2)
 	})
 
 	// ---------- hosts ----------
@@ -626,7 +684,7 @@ func register() {
 	})
 	reg("direct_set", func(ctx context.Context, a Args) (any, error) {
 		on := a.B("on")
-		return job("direct_all", "Режим «Всё напрямую»", func(j *app.Job) error { return DirectSet(j, on) })
+		return job(ctx, "direct_all", "Режим «Всё напрямую»", func(j *app.Job) error { return DirectSet(j, on) })
 	})
 	reg("backup_list", func(ctx context.Context, a Args) (any, error) { return M{"items": app.ListBackups()}, nil })
 	reg("backup_create", func(ctx context.Context, a Args) (any, error) {
@@ -665,7 +723,7 @@ func register() {
 		if err != nil {
 			return nil, err
 		}
-		return job("backup_restore", "Восстановление настроек", func(j *app.Job) error {
+		return job(ctx, "backup_restore", "Восстановление настроек", func(j *app.Job) error {
 			appearanceWorkerBarrier("backup_restore")
 			return markAppearanceJobConflict(j, RestoreBackupExpected(j, bk, expected))
 		})
@@ -693,7 +751,9 @@ func register() {
 		}
 		t = fmt.Sprintf("%02d:%02d", hh, mm)
 		night := a.B("night")
-		app.Update(func(s *app.Settings) { s.UpdCheckH, s.NightUpd, s.NightUpdTime = h, night, t })
+		if _, err := app.UpdateChecked(func(s *app.Settings) { s.UpdCheckH, s.NightUpd, s.NightUpdTime = h, night, t }); err != nil {
+			return nil, err
+		}
 		return M{"check_h": h, "night": night, "time": t}, nil
 	})
 	reg("upd_log", func(ctx context.Context, a Args) (any, error) { return M{"lines": UpdLog(60)}, nil })
@@ -701,10 +761,10 @@ func register() {
 	reg("whatsnew_ack", func(ctx context.Context, a Args) (any, error) { WhatsNewAck(); return nil, nil })
 	reg("self_check", func(ctx context.Context, a Args) (any, error) { return SelfCheck(a.B("force")), nil })
 	reg("self_update", func(ctx context.Context, a Args) (any, error) {
-		return job("self_update", "Обновление Zapret Manager", SelfUpdate)
+		return job(ctx, "self_update", "Обновление Zapret Manager", SelfUpdate)
 	})
 	reg("uninstall_all", func(ctx context.Context, a Args) (any, error) {
-		return job("uninstall_all", "Удаление Zapret Manager", UninstallAll)
+		return job(ctx, "uninstall_all", "Удаление Zapret Manager", UninstallAll)
 	})
 
 	// ---------- TG WS Proxy ----------
@@ -713,11 +773,11 @@ func register() {
 	})
 	reg("tg_install", func(ctx context.Context, a Args) (any, error) {
 		id := a.S("id")
-		return job("tg_install_"+id, "Установка TG WS Proxy", func(j *app.Job) error { return tg.Install(j, id) })
+		return job(ctx, "tg_install_"+id, "Установка TG WS Proxy", func(j *app.Job) error { return tg.Install(j, id) })
 	})
 	reg("tg_remove", func(ctx context.Context, a Args) (any, error) {
 		id := a.S("id")
-		return job("tg_remove_"+id, "Удаление TG WS Proxy", func(j *app.Job) error { return tg.Remove(j, id) })
+		return job(ctx, "tg_remove_"+id, "Удаление TG WS Proxy", func(j *app.Job) error { return tg.Remove(j, id) })
 	})
 	reg("tg_action", func(ctx context.Context, a Args) (any, error) { return nil, tg.Action(a.S("id"), a.S("action")) })
 	reg("tg_config", func(ctx context.Context, a Args) (any, error) {
@@ -736,9 +796,9 @@ func register() {
 	reg("awg_status", func(ctx context.Context, a Args) (any, error) { return awg.Status(), nil })
 	reg("awg_client", func(ctx context.Context, a Args) (any, error) {
 		if a.S("action") == "remove" {
-			return job("awg_client", "Удаление AmneziaWG", awg.RemoveClient)
+			return job(ctx, "awg_client", "Удаление AmneziaWG", awg.RemoveClient)
 		}
-		return job("awg_client", "Установка AmneziaWG", awg.InstallClient)
+		return job(ctx, "awg_client", "Установка AmneziaWG", awg.InstallClient)
 	})
 	reg("awg_conf_get", func(ctx context.Context, a Args) (any, error) {
 		c, err := awg.GetConf(a.S("name"))
@@ -764,7 +824,7 @@ func register() {
 	reg("warp_generate", func(ctx context.Context, a Args) (any, error) {
 		var o awg.WarpOpts
 		_ = a.Into("opts", &o)
-		return job("warp", "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
+		return job(ctx, "warp", "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
 	})
 	reg("awg_fix_set", func(ctx context.Context, a Args) (any, error) {
 		if err := awg.FixSetMode(a.S("mode")); err != nil {
@@ -788,9 +848,9 @@ func register() {
 	reg("bt_action", func(ctx context.Context, a Args) (any, error) {
 		switch a.S("action") {
 		case "install", "update":
-			return job("bytetube_install", "Установка ByeTube", byetube.Install)
+			return job(ctx, "bytetube_install", "Установка ByeTube", byetube.Install)
 		case "remove":
-			return job("bytetube_remove", "Удаление ByeTube", byetube.Remove)
+			return job(ctx, "bytetube_remove", "Удаление ByeTube", byetube.Remove)
 		case "start":
 			return nil, byetube.SetEnabled(true)
 		case "stop":
@@ -810,7 +870,7 @@ func register() {
 			return nil, app.ErrDirectAll
 		}
 		extra := zapret.Lines(a.S("extra"))
-		return job("bytetube_test", "Тест стратегий ByeDPI", func(j *app.Job) error { return byetube.RunTest(j, extra) })
+		return job(ctx, "bytetube_test", "Тест стратегий ByeDPI", func(j *app.Job) error { return byetube.RunTest(j, extra) })
 	})
 	reg("bt_results", func(ctx context.Context, a Args) (any, error) { return M{"rows": byetube.Results()}, nil })
 	reg("bt_auto", func(ctx context.Context, a Args) (any, error) { return nil, byetube.SetAuto(a.B("on")) })
@@ -820,13 +880,13 @@ func register() {
 	reg("rt_action", func(ctx context.Context, a Args) (any, error) {
 		switch a.S("action") {
 		case "install", "update":
-			return job("routing", "Установка Mihomo", routing.Install)
+			return job(ctx, "routing", "Установка Mihomo", routing.Install)
 		case "ui":
-			return job("routing", "Установка веб-интерфейса", routing.InstallUI)
+			return job(ctx, "routing", "Установка веб-интерфейса", routing.InstallUI)
 		case "remove":
-			return job("routing", "Удаление Mihomo", routing.Remove)
+			return job(ctx, "routing", "Удаление Mihomo", routing.Remove)
 		case "lists":
-			return job("routing", "Обновление списков", func(j *app.Job) error {
+			return job(ctx, "routing", "Обновление списков", func(j *app.Job) error {
 				if err := routing.UpdateLists(j.Ctx(), j.Say, true); err != nil {
 					j.Say("!! %v", err)
 				}
@@ -846,7 +906,7 @@ func register() {
 		if err := a.Into("section", &s); err != nil {
 			return nil, err
 		}
-		return job("routing", "Применение секции", func(j *app.Job) error {
+		return job(ctx, "routing", "Применение секции", func(j *app.Job) error {
 			_, err := routing.SaveSection(j.Ctx(), s)
 			if err == nil {
 				j.Say("==> Секция «%s» сохранена и применена", s.Name)
@@ -871,12 +931,12 @@ func register() {
 		if err := a.Into("catalogs", &cats); err != nil {
 			return nil, err
 		}
-		return job("routing", "Каталоги списков", func(j *app.Job) error {
+		return job(ctx, "routing", "Каталоги списков", func(j *app.Job) error {
 			return routing.SetCatalogs(j.Ctx(), cats, j.Say)
 		})
 	})
 	reg("rt_lists_rebuild", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Пересборка списков", func(j *app.Job) error {
+		return job(ctx, "routing", "Пересборка списков", func(j *app.Job) error {
 			return routing.RebuildLists(j.Ctx(), j.Say)
 		})
 	})
@@ -893,7 +953,7 @@ func register() {
 		if err := a.Into("steer", &s); err != nil {
 			return nil, err
 		}
-		return job("routing", "Steer", func(j *app.Job) error {
+		return job(ctx, "routing", "Steer", func(j *app.Job) error {
 			if err := routing.SaveSteer(j.Ctx(), s, j.Say); err != nil {
 				return err
 			}
@@ -902,7 +962,7 @@ func register() {
 		})
 	})
 	reg("rt_warp_recreate", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Новые ключи WARP", func(j *app.Job) error { return routing.RecreateWarp(j.Ctx(), j.Say) })
+		return job(ctx, "routing", "Новые ключи WARP", func(j *app.Job) error { return routing.RecreateWarp(j.Ctx(), j.Say) })
 	})
 	reg("rt_mixomo_get", func(ctx context.Context, a Args) (any, error) { return M{"content": routing.MixomoGet()}, nil })
 	reg("rt_mixomo_set", func(ctx context.Context, a Args) (any, error) { return nil, routing.MixomoSet(a.S("content")) })
@@ -911,7 +971,7 @@ func register() {
 		if err := a.Into("mixomo", &m); err != nil {
 			return nil, err
 		}
-		return job("routing", "Mixomo: конфигурация по подписке", func(j *app.Job) error {
+		return job(ctx, "routing", "Mixomo: конфигурация по подписке", func(j *app.Job) error {
 			if err := routing.MixomoGenerate(j.Ctx(), m, j.Say); err != nil {
 				return err
 			}
@@ -930,9 +990,11 @@ func register() {
 		g, err := routing.Groups()
 		return M{"groups": g}, err
 	})
-	reg("rt_select", func(ctx context.Context, a Args) (any, error) { return nil, routing.Select(a.S("group"), a.S("node")) })
+	reg("rt_select", func(ctx context.Context, a Args) (any, error) {
+		return nil, routing.SelectContext(ctx, a.S("group"), a.S("node"))
+	})
 	reg("rt_delay", func(ctx context.Context, a Args) (any, error) {
-		d, err := routing.TestDelay(a.S("group"))
+		d, err := routing.TestDelayContext(ctx, a.S("group"))
 		return M{"delays": d}, err
 	})
 	reg("rt_explain", func(ctx context.Context, a Args) (any, error) {
@@ -946,18 +1008,18 @@ func register() {
 		return M{"content": src}, err
 	})
 	reg("vpn_add", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Добавление подписки VPN", func(j *app.Job) error {
+		return job(ctx, "routing", "Добавление подписки VPN", func(j *app.Job) error {
 			_, err := routing.VPNAdd(j.Ctx(), a.S("content"), j.Say)
 			return err
 		})
 	})
 	reg("vpn_update", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Обновление подписки VPN", func(j *app.Job) error {
+		return job(ctx, "routing", "Обновление подписки VPN", func(j *app.Job) error {
 			return routing.VPNUpdate(j.Ctx(), a.S("id"), j.Say)
 		})
 	})
 	reg("vpn_edit", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Изменение подписки VPN", func(j *app.Job) error {
+		return job(ctx, "routing", "Изменение подписки VPN", func(j *app.Job) error {
 			return routing.VPNEdit(j.Ctx(), a.S("id"), a.S("name"), a.S("url"), a.S("content"), j.Say)
 		})
 	})
@@ -968,27 +1030,31 @@ func register() {
 		return nil, routing.VPNSubToggle(ctx, a.S("id"), a.B("on"))
 	})
 	reg("vpn_enable", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Переключение VPN", func(j *app.Job) error {
+		return job(ctx, "routing", "Переключение VPN", func(j *app.Job) error {
 			return routing.VPNEnable(j.Ctx(), a.B("on"), j.Say)
 		})
 	})
 	reg("vpn_select", func(ctx context.Context, a Args) (any, error) {
-		return nil, routing.VPNSelect(a.S("cfg"))
+		return nil, routing.VPNSelectContext(ctx, a.S("cfg"))
+	})
+	reg("architecture_source", func(ctx context.Context, a Args) (any, error) {
+		return architectureSource(a.S("id"))
+	})
+	reg("vpn_ping_start", func(ctx context.Context, a Args) (any, error) {
+		return job(ctx, "vpn_ping_live", "Проверка серверов VPN", func(j *app.Job) error {
+			return routing.VPNPingLiveContext(j.Ctx())
+		})
 	})
 	reg("vpn_ping", func(ctx context.Context, a Args) (any, error) {
-		d, err := routing.VPNPing()
+		d, err := routing.VPNPingContext(ctx)
 		return M{"delays": d}, err
 	})
 	reg("vpn_buckets", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Маршрутизация VPN", func(j *app.Job) error {
-			var b routing.VPNBuckets
-			if err := a.Into("buckets", &b); err != nil {
-				return err
-			}
-			// off (1.3.13): the switched-off entries. Optional — a
-			// caller that sends none means «everything on».
-			var off routing.VPNBuckets
-			_ = a.Into("off", &off)
+		b, off, err := decodeVPNBuckets(a)
+		if err != nil {
+			return nil, err
+		}
+		return job(ctx, "routing", "Маршрутизация VPN", func(j *app.Job) error {
 			return routing.VPNSetBuckets(j.Ctx(), b, off)
 		})
 	})
@@ -999,7 +1065,7 @@ func register() {
 	// route. The routing half persists the mode and restarts mihomo;
 	// the Zapret half lives here because web owns both packages.
 	reg("vpn_traffic_mode", func(ctx context.Context, a Args) (any, error) {
-		return job("routing", "Режим трафика", func(j *app.Job) error {
+		return job(ctx, "routing", "Режим трафика", func(j *app.Job) error {
 			mode := a.S("mode")
 			if err := routing.CheckTrafficMode(mode); err != nil {
 				return err
@@ -1024,6 +1090,37 @@ func register() {
 	reg("vpn_foreign_off", func(ctx context.Context, a Args) (any, error) {
 		return nil, routing.SetForeignOff(a.B("off"))
 	})
+}
+
+// Decode both lists before starting a job: malformed data must never
+// be interpreted as an empty off-list (which would enable rules).
+func decodeVPNBuckets(a Args) (b, off routing.VPNBuckets, err error) {
+	for _, field := range []struct {
+		key string
+		dst *routing.VPNBuckets
+	}{{"buckets", &b}, {"off", &off}} {
+		value, present := a[field.key]
+		if !present && field.key == "off" {
+			continue // legacy callers omit off to mean all rules enabled
+		}
+		obj, ok := value.(map[string]any)
+		if !ok {
+			return b, off, fmt.Errorf("неверный список маршрутов %s: ожидается объект", field.key)
+		}
+		for key, v := range obj {
+			// encoding/json matches struct field names case-insensitively.
+			switch strings.ToLower(key) {
+			case "vpn", "direct", "zapret":
+				if _, ok := v.(string); !ok {
+					return b, off, fmt.Errorf("неверный список маршрутов %s.%s: ожидается строка", field.key, key)
+				}
+			}
+		}
+		if err := a.Into(field.key, field.dst); err != nil {
+			return b, off, fmt.Errorf("неверный список маршрутов %s: %w", field.key, err)
+		}
+	}
+	return b, off, nil
 }
 
 // zapretForTrafficMode changes the default path without disabling an
@@ -1112,10 +1209,24 @@ func Dashboard() DashInfo {
 	ok := inetOK
 	inetMu.Unlock()
 	d := DashInfo{Sys: sysinfo.Get(), Zapret: zapret.GetStatus(), Zapret2: zapret.GetStatus2(), DoH: doh.Status(false),
-		TG: tg.Status(), AWG: awg.Tunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
-		Jobs: app.RunningJobs(), Theme: app.S().Theme, ThemePalette: app.S().ThemePalette, AppearanceRevision: appearanceRevision(), Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
+		TG: tg.Status(), AWG: awg.StatusTunnels(), Bt: byetube.Status(), Routing: routing.Status(), Internet: ok,
+		Jobs: app.RunningJobs(), Quic: sysinfo.GetStatus().QuicBlocked, Direct: app.S().DirectAll,
 		Host: HostKind()}
+	// A palette and its revision are a single versioned snapshot. Never
+	// attach a new revision to colors read before a concurrent commit.
+	app.AppearanceMu.Lock()
+	appearance, appearanceErr := currentAppearanceLocked()
+	app.AppearanceMu.Unlock()
+	if appearanceErr == nil {
+		d.Theme, d.ThemePalette = appearance.Theme, appearance.Palette
+		d.AppearanceRevision = fmt.Sprint(appearance.Revision)
+	}
 	s := app.S()
+	if appearanceErr != nil {
+		// The panel may still display the current settings, but an empty
+		// revision prevents a draft from being saved as if it were current.
+		d.Theme, d.ThemePalette = s.Theme, s.ThemePalette
+	}
 	d.UIMode, d.OnboardingPending = s.UIMode, s.OnboardingPending
 	d.AppIcon = s.AppIcon
 	for _, it := range hosts.Status().Items {

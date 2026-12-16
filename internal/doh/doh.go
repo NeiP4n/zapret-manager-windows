@@ -844,7 +844,7 @@ func teardownLocked(c *Config) {
 }
 
 // Apply brings the system to the saved configuration (called on change and at service start).
-func Apply() error {
+func Apply() (retErr error) {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
@@ -918,11 +918,21 @@ func Watch() {
 	reapplyAdapters()
 }
 
+var reapplySystem = applySystem
+
 func reapplyAdapters() {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
-	_ = applySystem(&c, []string{"127.0.0.1", "::1"})
+	// Watch may have observed an older configuration before Disable acquired
+	// the lock. Never point adapters back to a stopped proxy.
+	if app.S().DirectAll || !c.Enabled || c.Mode != "proxy" {
+		return
+	}
+	if (c.Failover || c.Direct) && loadState().Mode == "direct" {
+		return
+	}
+	_ = reapplySystem(&c, []string{"127.0.0.1", "::1"})
 	save(c)
 }
 

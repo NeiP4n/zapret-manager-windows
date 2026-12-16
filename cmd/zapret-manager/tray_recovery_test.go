@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
 	"slices"
 	"testing"
 )
@@ -97,11 +98,53 @@ func TestTrayIconResourceOrderAndBounds(t *testing.T) {
 			p[4] = w
 		}
 	}
-	images := trayIconResources(data)
+	images := trayIconResources(data, 32)
 	if len(images) != 3 || images[0][4] != 32 || images[1][4] != 16 || images[2][0] != 0x89 {
 		t.Fatalf("incorrect resource preference: %v", images)
 	}
-	if got := trayIconResources(data[:10]); len(got) != 0 {
+	if got := trayIconResources(data[:10], 32); len(got) != 0 {
 		t.Fatalf("truncated directory accepted: %v", got)
+	}
+}
+
+func TestTrayIconExactDPISizes(t *testing.T) {
+	data, err := os.ReadFile("tray.ico")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{16, 20, 24, 28, 32, 36, 40, 44, 48} {
+		images := trayIconResources(data, size)
+		if len(images) == 0 || len(images[0]) < 40 || binary.LittleEndian.Uint32(images[0][4:8]) != uint32(size) {
+			t.Fatalf("no exact DIB for %d", size)
+		}
+	}
+	images := trayIconResources(data, 18)
+	if len(images) == 0 || binary.LittleEndian.Uint32(images[0][4:8]) != 20 {
+		t.Fatal("tie must prefer downscaling")
+	}
+}
+
+func TestResizeTrayIconPreservesHandle(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       int
+		loaded     uintptr
+		publish    bool
+		wantSize   int
+		wantHandle uintptr
+		destroy    []uintptr
+	}{
+		{"same", 16, 2, true, 16, 1, nil},
+		{"load error", 24, 0, true, 16, 1, nil},
+		{"publish error", 24, 2, false, 16, 1, []uintptr{2}},
+		{"success", 24, 2, true, 24, 2, []uintptr{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var destroyed []uintptr
+			size, handle, changed := resizeTrayIcon(16, 1, tc.size, func(n int) uintptr { return tc.loaded }, func(uintptr) bool { return tc.publish }, func(h uintptr) { destroyed = append(destroyed, h) })
+			if size != tc.wantSize || handle != tc.wantHandle || changed != (tc.wantSize != 16) || !slices.Equal(destroyed, tc.destroy) {
+				t.Fatalf("size=%d handle=%d changed=%v destroyed=%v", size, handle, changed, destroyed)
+			}
+		})
 	}
 }

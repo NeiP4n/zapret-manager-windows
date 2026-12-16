@@ -4,11 +4,34 @@ ZM.page('dash', {
   title: 'Дашборд',
   async render() {
     const d = ZM.dash || await ZM.api('status');
+    this.vpnStatus = await ZM.api('vpn_status').catch(() => null);
     ZM.eventsCache = (await ZM.api('events', { n: 12 }).catch(() => ({ items: [] }))).items || [];
     whatsNewCheck();
     return this.html(d);
   },
-  live(d) { if (!document.querySelector('.zm-modal:not([hidden])')) document.getElementById('page').innerHTML = this.html(d); },
+  live(d) {
+    if (!document.querySelector('.zm-modal:not([hidden])')) {
+      const page=document.getElementById('page'), shutdown=page.querySelector('#shutdownBox');
+      const pending=shutdown?.querySelector('[data-act=shutdownYes]');
+      const focused=document.activeElement, restore=pending && shutdown.contains(focused);
+      page.innerHTML=this.html(d);
+      const replacement=page.querySelector('#shutdownBox');
+      if(pending&&replacement){
+        replacement.replaceWith(shutdown);
+        if(restore)focused.focus({preventScroll:true});
+      }
+    }
+    if (this.vpnPolling) return;
+    const navigation = ZM.navigationEpoch;
+    this.vpnPolling = true;
+    ZM.api('vpn_status').then(st => {
+      if (ZM.cur !== 'dash' || ZM.navigationEpoch !== navigation) return;
+      const changed = JSON.stringify(this.vpnStatus) !== JSON.stringify(st);
+      this.vpnStatus = st;
+      const box = document.getElementById('dashboardTrafficMode');
+      if (changed && box && !box.contains(document.activeElement)) box.innerHTML = vpnModeHTML(st);
+    }).catch(() => {}).finally(() => { this.vpnPolling = false; });
+  },
   html(d) {
     const s = d.sys, z = d.zapret;
     const mem = s.mem_total ? Math.round(s.mem_used * 100 / s.mem_total) : 0;
@@ -53,6 +76,7 @@ ZM.page('dash', {
     ].join('');
 
     return `${selfBanner()}${warn}${styleMeter(d)}
+    ${card('Куда направлять трафик', `<p class="hint">Маршрут для трафика без отдельного правила.</p><div id="dashboardTrafficMode">${this.vpnStatus ? vpnModeHTML(this.vpnStatus) : '<p class="hint">Состояние VPN недоступно</p>'}</div>`, null, 'dashboard-traffic')}
     ${card('Всё напрямую', `
       ${tog('dall', 'Весь трафик — напрямую', 'Останавливает Zapret, Zapret2, маршрутизацию, прокси и туннели и возвращает обычный DNS. Настройки не сбрасываются: выключение режима вернёт всё как было (туннели AmneziaWG запустите вручную)', d.direct, 'direct')}
       ${d.direct ? notice('warn', 'Режим включён: обход блокировок полностью выключен, интернет работает как без Zapret Manager.') : ''}`)}
@@ -67,12 +91,13 @@ ZM.page('dash', {
         <div class="zm-row" style="display:block"><span class="lbl">Процессор ${s.cpu}%</span><div class="bar ${lvl(s.cpu)}"><i style="width:${s.cpu}%"></i></div></div>
         <div class="zm-row" style="display:block"><span class="lbl">Память ${bytes(s.mem_used)} из ${bytes(s.mem_total)}</span><div class="bar ${lvl(mem)}"><i style="width:${mem}%"></i></div></div>`)}
     </div>
-    ${card('Компоненты', `<div class="tiles">${tiles}</div>`)}
-    ${card('События', eventsHtml())}
+    ${card('Компоненты', `<div class="tiles">${tiles}</div>`, null, 'dashboard-components')}
+    ${card('События', eventsHtml(), null, 'dashboard-events-card')}
     ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}
     ${(d.host === 'service' || d.host === 'console') ? card('Выключение', `<div id="shutdownBox">${shutdownBoxHTML()}</div>`) : ''}`;
   },
   act: {
+    vpnMode(b) { return ZM.pages.vpn.act.vpnMode(b); },
     direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»', mode: 'quiet', busy: b }); },
     shutdownAsk() {
       const c = document.getElementById('shutdownBox');
@@ -119,7 +144,7 @@ function shutdownBoxHTML() {
 function eventsHtml() {
   const ev = ZM.eventsCache || [];
   if (!ev.length) return '<p class="hint">Пока пусто. Здесь будут последние действия панели: установки, обновления, запуски и остановки компонентов.</p>';
-  return ev.map(e => `<div class="zm-row"><span class="lbl">${when(e.ts)}</span><span>${esc(e.text)}</span></div>`).join('');
+  return `<div class="dashboard-events">${ev.map(e => `<div class="dashboard-event"><span class="dashboard-event-time">${when(e.ts)}</span><span class="dashboard-event-text">${esc(e.text)}</span></div>`).join('')}</div>`;
 }
 
 // «Что нового» (П11): once after a self-update, show the release notes.

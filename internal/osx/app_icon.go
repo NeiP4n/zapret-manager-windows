@@ -21,6 +21,11 @@ func ShortcutIconLocation(target, id string) (string, error) {
 		return "", fmt.Errorf("неизвестный значок приложения")
 	}
 	path := ShortcutIconPath(target, id)
+	if id != app.DefaultAppIcon {
+		if _, ok := app.AppIconBytes(id); !ok {
+			return "", fmt.Errorf("файл значка недоступен")
+		}
+	}
 	if data, ok := app.AppIconBytes(id); ok {
 		if err := app.WriteAppearanceFile(path, data); err != nil {
 			return "", fmt.Errorf("не удалось сохранить значок ярлыка: %w", err)

@@ -30,8 +30,8 @@ var appearanceBlockedPrefixes = func() []netip.Prefix {
 	return out
 }()
 
-func downloadAppearanceMedia(raw string) ([]byte, error) {
-	if len(raw) > 2048 {
+func downloadAppearanceMedia(raw string, allowLocal ...bool) ([]byte, error) {
+	if len(raw) > 8192 {
 		return nil, fmt.Errorf("ссылка слишком длинная")
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -40,7 +40,10 @@ func downloadAppearanceMedia(raw string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	if err := validateAppearanceMediaHost(ctx, u.Hostname()); err != nil {
+	local := len(allowLocal) > 0 && allowLocal[0]
+	origin := appearanceOrigin(u)
+	synthetic := u.Scheme == "https" && net.ParseIP(u.Hostname()) == nil
+	if err := validateAppearanceHostPolicy(ctx, u.Hostname(), local, synthetic); err != nil {
 		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 7 * time.Second, KeepAlive: 10 * time.Second}
@@ -61,7 +64,8 @@ func downloadAppearanceMedia(raw string) ([]byte, error) {
 			var lastErr error
 			for _, candidate := range ips {
 				ip, ok := netip.AddrFromSlice(candidate.IP)
-				if !ok || !appearanceMediaIPPublic(ip) {
+				sameOrigin := strings.EqualFold(net.JoinHostPort(host, port), origin)
+				if !ok || !appearanceMediaIPAllowed(ip, local && sameOrigin, synthetic && net.ParseIP(host) == nil) {
 					continue
 				}
 				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -88,7 +92,9 @@ func downloadAppearanceMedia(raw string) ([]byte, error) {
 		if req.URL.User != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
 			return fmt.Errorf("небезопасное перенаправление ссылки")
 		}
-		return validateAppearanceMediaHost(req.Context(), req.URL.Hostname())
+		same := appearanceOrigin(req.URL) == origin
+		return validateAppearanceHostPolicy(req.Context(), req.URL.Hostname(), local && same,
+			synthetic && req.URL.Scheme == "https" && net.ParseIP(req.URL.Hostname()) == nil)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -123,7 +129,40 @@ func downloadAppearanceMedia(raw string) ([]byte, error) {
 	return b, nil
 }
 
+// Only the explicitly selected origin may reach private addresses. HTTPS
+// hostnames may use the benchmarking range returned by some local DNS proxies;
+// TLS certificate verification remains enabled for those connections.
+func appearanceOrigin(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return strings.ToLower(net.JoinHostPort(u.Hostname(), port))
+}
+
+func appearanceMediaIPAllowed(ip netip.Addr, local, synthetic bool) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if local && (ip.IsPrivate() || ip.IsLoopback()) && !ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if (local || synthetic) && netip.MustParsePrefix("198.18.0.0/15").Contains(ip) {
+		return true
+	}
+	return appearanceMediaIPPublic(ip)
+}
+
 func validateAppearanceMediaHost(ctx context.Context, host string) error {
+	return validateAppearanceHostPolicy(ctx, host, false, false)
+}
+
+func validateAppearanceHostPolicy(ctx context.Context, host string, local, synthetic bool) error {
 	if strings.TrimSpace(host) == "" {
 		return fmt.Errorf("в ссылке не указан сервер файла")
 	}
@@ -133,7 +172,7 @@ func validateAppearanceMediaHost(ctx context.Context, host string) error {
 	}
 	for _, item := range ips {
 		ip, ok := netip.AddrFromSlice(item.IP)
-		if ok && appearanceMediaIPPublic(ip) {
+		if ok && appearanceMediaIPAllowed(ip, local, synthetic) {
 			return nil
 		}
 	}

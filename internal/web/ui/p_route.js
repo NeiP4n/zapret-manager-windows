@@ -42,18 +42,28 @@ const rtActs = {
   },
   rtLog() { logViewer('mihomo'); },
   async explain() {
-    const t = val('exT'); if (!t && !val('exP')) return;
-    const r = await ZM.api('rt_explain', { target: t, program: val('exP') }).catch(e => ({ route: 'ошибка', reason: e.message }));
-    const what = r.program ? `${esc(r.program)}${t ? ' → ' + esc(r.target || t) : ''}` : esc(r.target || t);
-    document.getElementById('exR').innerHTML = `<b>${what}</b> → ${badge(r.route === 'напрямую' ? 'off' : 'ok', r.route)} <span class="muted">${esc(r.reason)}</span>`;
+    const t = val('exT'), program = val('exP'), box = document.getElementById('exR');
+    if ((!t && !program) || !box) return;
+    const request = {};
+    box.routeRequest = request;
+    box.textContent = 'Определяем маршрут…';
+    const r = await ZM.api('rt_explain', { target: t, program }).catch(e => ({ route: 'ошибка', reason: e.message }));
+    if (!box.isConnected || box.routeRequest !== request || document.getElementById('exR') !== box) return;
+    box.innerHTML = routeExplanationHTML(r, t, program, ZM.dash);
   },
   async groups() {
     const box = document.getElementById('groups');
+    if(!box)return;
+    const expanded=new Set([...box.querySelectorAll('details[open]')].map(d=>d.dataset.group));
+    const hadGroups=!!box.querySelector('details');
     box.innerHTML = '<span class="spin"></span>';
     try {
       const r = await ZM.api('rt_groups');
-      box.innerHTML = (r.groups || []).map(g => `<div style="margin:10px 0"><b>${esc(g.name)}</b> <span class="muted">${esc(g.type)} → ${esc(g.now || '—')}</span> ${btn('delay', 'Проверить задержку', 'sm', { g: g.name })}
-        <div class="grid-btns" style="margin-top:6px">${(g.nodes || []).map(n => `<button class="btn sm ${g.now === n.name ? 'on' : ''}" data-act="pick" data-g="${esc(g.name)}" data-n="${esc(n.name)}" ${g.type !== 'Selector' ? 'disabled' : ''}>${esc(n.name)}${n.delay ? ` <span class="muted">${n.delay} мс</span>` : ''}</button>`).join('')}</div></div>`).join('') || '<p class="empty">Групп нет</p>';
+      if(!box.isConnected)return;
+      box.innerHTML = `<div class="engine-groups">${(r.groups || []).map((g,i) => `<details class="engine-group" data-group="${esc(g.name)}" ${(hadGroups?expanded.has(g.name):i===0)?'open':''}>
+        <summary><b>${esc(g.name)}</b><small>${esc(g.type)} → ${esc(g.now || '—')} · ${(g.nodes||[]).length}</small></summary>
+        <div class="engine-group-body">${btn('delay', 'Проверить задержку', 'sm', { g: g.name })}
+        <div class="grid-btns engine-group-nodes">${(g.nodes || []).map(n => `<button class="btn sm ${g.now === n.name ? 'on' : ''}" data-act="pick" data-g="${esc(g.name)}" data-n="${esc(n.name)}" ${g.type !== 'Selector' ? 'disabled' : ''}>${esc(n.name)}${n.delay ? ` <span class="muted">${n.delay} мс</span>` : ''}</button>`).join('')}</div></div></details>`).join('') || '<p class="empty">Групп нет</p>'}</div>`;
     } catch (e) { box.innerHTML = `<p class="hint">${esc(e.message)}</p>`; }
   },
   async delay(b) { b.innerHTML = '<span class="spin"></span>'; await ZM.api('rt_delay', { group: b.dataset.g }).catch(e => ZM.toast(e.message, 'err')); rtActs.groups(); },
@@ -80,13 +90,22 @@ async function catalogsCard() {
     <div class="zm-actions">${btn('catadd', '+ Каталог')}${btn('catsave', 'Сохранить каталоги', 'pri')}${btn('rebuild', 'Пересобрать списки')}</div>`);
 }
 
+function routeExplanationHTML(r,t,program,dash) {
+  const source=[r.program||program,r.target||t].filter(Boolean).join(' → ');
+  const blocked=r.route==='BLOCK', failed=r.route==='ошибка';
+  const state=blocked?{kind:'bad',label:'REJECT по правилам'}:failed?{kind:'bad',label:'Не удалось определить'}:
+    r.route==='VPN'?{kind:dash?.routing?.running?'warn':'off',label:dash?.routing?.running?'Движок запущен; доступ не проверен':'Движок не подтверждён'}:
+    r.route==='Zapret'?{kind:dash?.zapret?.running||dash?.zapret2?.running?'ok':'off',label:dash?.zapret?.running||dash?.zapret2?.running?'Движок запущен':'Движок не запущен'}:{kind:'off',label:'По текущим правилам'};
+  return `<div class="zm-route-flow">${routeFlowRow(source,r.route||'Неизвестно',state,blocked?'Заблокировано':failed?'Не определено':'Интернет')}<p class="hint">${esc(r.reason)}</p><p class="hint">Расчёт маршрута, не тест подключения.</p></div>`;
+}
+
 function explainCard() {
   return card('Куда пойдёт сайт', `<p class="hint">Введите сайт или IP — панель покажет, пойдёт он через VPN/WARP или напрямую. Программа — необязательно: проверяет правила по имени программы (telegram.exe).</p>
-    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px"><input type="text" id="exP" placeholder="программа (необязательно)" style="flex:1;min-width:160px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-row"></div>`);
+    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px"><input type="text" id="exP" placeholder="программа (необязательно)" style="flex:1;min-width:160px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-route-result" role="status" aria-live="polite"></div>`);
 }
 
 function serversCard() {
-  return card('Серверы и группы', `<div id="groups"><p class="hint">Список групп mihomo с задержками. В группах «выбор» можно закрепить сервер.</p></div>`, btn('groups', 'Показать', 'sm'));
+  return card('Серверы и группы', `<div id="groups" data-auto-groups><p class="hint">Список групп mihomo с задержками. В группах «выбор» можно закрепить сервер.</p></div>`);
 }
 
 function svcChecks(services, chosen, prefix) {

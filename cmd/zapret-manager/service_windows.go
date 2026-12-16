@@ -50,10 +50,16 @@ func (handler) Execute(_ []string, req <-chan svc.ChangeRequest, st chan<- svc.S
 				st <- svc.Status{State: svc.StopPending, WaitHint: 20000}
 				cancel()
 				select {
-				case <-done:
+				case err := <-done:
+					if err != nil {
+						app.Logf("service: ошибка завершения: %v", err)
+						return false, 1
+					}
+					return false, 0
 				case <-time.After(18 * time.Second):
+					app.Logf("service: штатное завершение не подтверждено за 18 секунд")
+					return false, 1
 				}
-				return false, 0
 			}
 		case err := <-done:
 			if err != nil {

@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
-	"github.com/zapretmanager/zmwin/internal/zapret"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 type StatusInfo struct {
@@ -22,6 +23,7 @@ type StatusInfo struct {
 	UIURL     string        `json:"ui_url,omitempty"`
 	Mode      string        `json:"mode"`
 	Running   bool          `json:"running"`
+	Ready     bool          `json:"ready"`
 	Proc      osx.ProcState `json:"proc"`
 	Config    Config        `json:"config"`
 	Services  []Service     `json:"services"`
@@ -41,12 +43,14 @@ type StatusInfo struct {
 func EngineRunning() bool { return osx.ProcStatus(procName).Running }
 
 func Status() StatusInfo {
-	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
 	c := Load()
 	st := StatusInfo{Installed: Installed(), UI: UIInstalled(), Mode: c.mode(), Proc: osx.ProcStatus(procName),
 		Config: c, Services: allServices(), Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt,
 		Foreign: LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff}
 	st.Running = st.Proc.Running
+	if st.Running {
+		st.Ready = statusControllerReady(st.Proc)
+	}
 	st.Config.Secret = ""
 	if st.UI {
 		st.UIURL = fmt.Sprintf("http://127.0.0.1:%d/ui/#/setup?hostname=127.0.0.1&port=%d&secret=%s", c.CtrlPort, c.CtrlPort, c.Secret)
@@ -55,21 +59,56 @@ func Status() StatusInfo {
 }
 
 // apply saves config, refreshes missing lists and restarts the engine.
-func apply(ctx context.Context, c Config, say func(string, ...any)) error {
+func apply(ctx context.Context, c Config, say func(string, ...any), bucketsOnly ...bool) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	routingApplyMu.Lock()
 	defer routingApplyMu.Unlock()
-	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	mu.Lock()
+	previous := Load()
+	mu.Unlock()
+	if reflect.DeepEqual(previous, c) && EngineRunning() && zapret.RoutingPolicyHealthy() {
+		return nil
+	}
+	// Bucket edits do not change service catalogs. The policy publisher checks
+	// the resulting files and closes the packet gate before publishing changes.
+	// Avoid stopping healthy engines before that comparison can be made.
+	fastBuckets := len(bucketsOnly) > 0 && bucketsOnly[0]
+	if !fastBuckets {
+		if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+			return err
+		}
+	}
+	mu.Lock()
+	if err := ctx.Err(); err != nil {
+		mu.Unlock()
+		return err
+	}
 	err := save(c)
 	mu.Unlock()
 	if err != nil {
 		zapret.SetRoutingPolicyError(err)
 		return err
 	}
+	// The desired configuration is now saved. If cancellation prevents
+	// publication, keep the old packet policy from being treated as applied.
+	defer func() {
+		if retErr != nil && ctx.Err() != nil && zapret.RoutingPolicyHealthy() {
+			zapret.SetRoutingPolicyError(retErr)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fastBuckets {
+		return restartWithSnapshot(RefreshForeign(), true, false, ctx)
+	}
 	if !Installed() {
-		return restartLocked()
+		return restartLocked(ctx)
 	}
 	if say == nil {
 		say = func(string, ...any) {}
@@ -77,7 +116,10 @@ func apply(ctx context.Context, c Config, say func(string, ...any)) error {
 	if err := UpdateLists(ctx, say, false); err != nil {
 		say("!! %v", err)
 	}
-	return restartLocked()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return restartLocked(ctx)
 }
 
 // ---------------- Forkozz sections ----------------
@@ -828,7 +870,7 @@ func Tick(ctx context.Context, now time.Time) {
 		due = false
 	}
 	if due && c.mode() == "generated" {
-		if UpdateLists(ctx, nil, true) == nil {
+		if changed, err := updateLists(ctx, nil, true); err == nil && changed {
 			_ = Restart()
 		}
 	}

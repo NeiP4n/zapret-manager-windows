@@ -140,6 +140,11 @@ func TestGVideoAfterDoh(t *testing.T) {
 
 func TestGVideoSetOptAndSurvivesSetV(t *testing.T) {
 	p1aState(t)
+	// The restart validates the exclusion list just as a real launch does.
+	// Supply the local fixture instead of depending on a previous download.
+	if err := app.WriteText(ListPath(ExcludeList), ""); err != nil {
+		t.Fatal(err)
+	}
 	seedGVideo(t)
 	_ = SaveBody([]string{"--filter-tcp=443"})
 	ctx := context.Background()

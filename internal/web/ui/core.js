@@ -2,13 +2,13 @@
 // Zapret Manager for Windows — panel core: API, navigation, jobs, dialogs, small UI helpers.
 
 const APPEARANCE_MUTATIONS = new Set([
-  'ui_theme_set', 'ui_appearance_set', 'ui_background_set', 'ui_background_url_set', 'style_preset_save', 'style_preset_apply', 'style_preset_delete',
+  'ui_theme_set', 'ui_appearance_set', 'ui_background_set', 'ui_background_url_set', 'ui_startup_background_set', 'style_preset_save', 'style_preset_apply', 'style_preset_delete',
   'skin_upload', 'skin_remove', 'skin_steam_import', 'skin_steam_cdn', 'backup_restore'
 ]);
 
 const SIMPLE_PAGE_LABELS = {
   simple: 'Главная', dash: 'Главная', zapret: 'Защита сайтов', vpn: 'VPN и маршруты', hosts: 'Фильтрация сайтов',
-  appearance: 'Оформление', system: 'Система', zapret2: 'Дополнительная защита', byetube: 'Доступ к видеосервисам',
+  appearance: 'Оформление', system: 'Система', zapret2: 'Дополнительная защита', bytetube: 'Доступ к видеосервисам',
   steer: 'Маршруты через VPN', forkozz: 'Маршруты через VPN · альтернативный', mixomo: 'Другой VPN-движок',
   awg: 'Amnezia / WARP', doh: 'Защита DNS-запросов', tgproxy: 'Прокси Telegram',
 };
@@ -16,7 +16,7 @@ const SIMPLE_PAGE_LABELS = {
 const SIMPLE_PAGE_INTROS = {
   zapret: 'Включайте защиту, если сайт блокирует провайдер. Если он не открылся, попробуйте другой способ обхода.',
   zapret2: 'Дополнительный способ обхода. Включайте его, если обычная защита не помогла.',
-  byetube: 'Дополнительный способ доступа к видеосайтам через локальный прокси.',
+  bytetube: 'Дополнительный способ доступа к видеосайтам через локальный прокси.',
   vpn: 'Включите VPN, выберите сервер и укажите, куда направлять остальной трафик. Сайты и программы настраиваются на главной схеме.',
   steer: 'Выберите, какие сайты направлять через VPN-серверы. Маршрут определяет, куда пойдёт их интернет-трафик.',
   forkozz: 'Альтернативный список маршрутов через VPN. Используйте его, если основной список вам не подходит.',
@@ -29,14 +29,32 @@ const SIMPLE_PAGE_INTROS = {
   system: 'Настройки программы и компьютера.',
 };
 
+// Bound both headers and body consumption. A write is never replayed on timeout:
+// the server might already have applied it even if the response was lost.
+const API_READS = new Set(['status','job_status','log_tail','jobs_running','proc_log','self_check','vpn_apps','architecture_source','rt_explain','sysinfo','system_status']);
+function apiRequestDeadline(ms, parent) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' &&
+      (!parent || typeof AbortSignal.any === 'function')) {
+    const timeout = AbortSignal.timeout(ms);
+    return {signal:parent ? AbortSignal.any([parent,timeout]) : timeout, dispose(){}};
+  }
+  if (typeof AbortController !== 'function') return {signal:parent,dispose(){}};
+  const controller = new AbortController();
+  const cancel = () => controller.abort(parent?.reason);
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener('abort',cancel,{once:true});
+  const timer = setTimeout(()=>controller.abort(),ms);
+  return {signal:controller.signal,dispose(){clearTimeout(timer);parent?.removeEventListener('abort',cancel);}};
+}
 const ZM = {
   pages: {}, order: [], cur: null, timer: null, theme: ZMTheme.initial, palette: {}, serverTheme: ZMTheme.server, themeRevision: 0, themePoll: 0, themePollApplied: 0, themeSet: false, appearanceRevision: null, dash: null, uiMode: 'advanced',
   jobDialogTail: Promise.resolve(),
-  activeJobCount: 0, polling: false,
+  activeJobCount: 0, polling: false, navigationEpoch: 0, renderEpoch: 0,
 
   page(id, def) { this.pages[id] = def; this.order.push(id); },
 
-  async api(cmd, args) {
+  async api(cmd, args, options = {}) {
+    const navigation = this.navigationEpoch, render = this.renderEpoch;
     args = args || {};
     if (APPEARANCE_MUTATIONS.has(cmd)) {
       if (this.appearanceRevision === null) {
@@ -45,12 +63,24 @@ const ZM = {
       }
       args = { ...args, expectedRevision: String(args.expectedRevision ?? args.expected_revision ?? this.appearanceRevision) };
     }
-    let r;
+    const read = API_READS.has(cmd) || /_(status|get|list|snapshot|probe|info)$/.test(cmd);
+    const deadline = apiRequestDeadline(read ? 10000 : 60000, options.signal);
+    let j;
     try {
-      r = await fetch('/api/' + cmd, { method: 'POST', headers: { 'X-ZM': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}) });
-    } catch (e) { throw new Error('Служба Zapret Manager не отвечает'); }
-    const j = await r.json().catch(() => ({ error: 'Неверный ответ сервера' }));
-    if (j && j.auth) { document.getElementById('page').innerHTML = '<div class="zm-card"><h3>Нет доступа</h3><p>Откройте панель ярлыком «Zapret Manager».</p></div>'; throw new Error(j.error); }
+      const r = await fetch('/api/' + cmd, { method: 'POST', signal: deadline.signal, headers: { 'X-ZM': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}) });
+      try { j = await r.json(); }
+      catch (e) { if (deadline.signal?.aborted) throw e; j = {error:'Неверный ответ сервера'}; }
+      // Ignore even a late response from a transport that did not stop on abort.
+      if (deadline.signal?.aborted) throw deadline.signal.reason;
+    } catch (e) {
+      if (options.signal?.aborted) throw new Error('Запрос отменён');
+      if (deadline.signal?.aborted) throw new Error(read ? 'Служба Zapret Manager не отвечает: истекло время ожидания' : 'Истекло время ожидания. Результат операции неизвестен — проверьте состояние перед повтором.');
+      throw new Error('Служба Zapret Manager не отвечает');
+    } finally { deadline.dispose(); }
+    if (j && j.auth) {
+      if (navigation === this.navigationEpoch && render === this.renderEpoch) document.getElementById('page').innerHTML = '<div class="zm-card"><h3>Нет доступа</h3><p>Откройте панель ярлыком «Zapret Manager».</p></div>';
+      throw new Error(j.error);
+    }
     if (j && j.conflict) {
       this.adoptAppearance(j.conflict);
       const e = new Error(j.error || 'Conflict: настройки изменены в другой вкладке');
@@ -81,6 +111,7 @@ const ZM = {
   // to hold disabled for the duration of the call.
   async call(cmd, args, opts) {
     opts = opts || {};
+    const origin = this.cur, navigation = this.navigationEpoch;
     const busyEl = opts.busy || null;
     let busyTog = null;
     if (busyEl) {
@@ -97,7 +128,11 @@ const ZM = {
         try { terminal = await this.queuedJobDialog(r.job, opts.title || 'Выполняется операция', mode); }
         finally { this.activeJobCount = Math.max(0, this.activeJobCount - 1); }
         await this.pollDash();
-        if (terminal && terminal.failed) {
+        if (terminal == null) {
+          this.toast('Ожидание задачи прервано. Проверьте результат в журнале операций.','err');
+          return null;
+        }
+        if (terminal.failed) {
           if (opts.onFailure) {
             try { if (await opts.onFailure(terminal)) return { job: r.job, recovered: true }; }
             catch (e) { this.toast(e.message || String(e), 'err'); }
@@ -107,7 +142,7 @@ const ZM = {
         }
       }
       else if (opts.ok) this.toast(opts.ok, 'ok');
-      if (opts.reload !== false) this.refresh();
+      if (opts.reload !== false && this.cur === origin && this.navigationEpoch === navigation) this.refresh();
       return r;
     } catch (e) { this.toast(e.message, 'err'); return null; }
     finally {
@@ -132,27 +167,52 @@ const ZM = {
 
   modal(html) {
     const m = document.getElementById('modal');
-    m.innerHTML = '<div class="zm-dialog">' + html + '</div>';
+    if (typeof ZMSelect !== 'undefined') ZMSelect.close();
+    if (m.hidden) this.modalReturnFocus = document.activeElement;
+    // Cancel a pending confirmation/prompt if a new dialog replaces it.
+    if (this.modalCancel) { const cancel=this.modalCancel; this.modalCancel=null; cancel(); }
+    m.innerHTML = '<div class="zm-dialog" role="dialog" aria-modal="true" tabindex="-1">' + html + '</div>';
     m.hidden = false;
-    return m.firstChild;
+    const d=m.firstChild, heading=d.querySelector('h2,h3');
+    if(heading){if(!heading.id)heading.id='zm-modal-title';d.setAttribute('aria-labelledby',heading.id);}
+    else d.setAttribute('aria-label','Диалог');
+    m.onclick=e=>{if(e.target===m){const cancel=d.querySelector('[data-x="no"]:not(:disabled)');if(cancel)cancel.click();}};
+    const shell=document.querySelector('.zm-shell');
+    if(shell)shell.inert=true;
+    // Enhance selects before focus is assigned.
+    if(typeof ZMSelect!=='undefined') ZMSelect.scan(d);
+    const safe=d.querySelector('[data-x="no"]:not(:disabled)');
+    (safe||dialogTabStops(d)[0]||d).focus({preventScroll:true});
+    return d;
   },
-  closeModal() { const m = document.getElementById('modal'); m.hidden = true; m.innerHTML = ''; },
+  closeModal() {
+    if (typeof ZMSelect !== 'undefined') ZMSelect.close();
+    const m=document.getElementById('modal');
+    m.hidden=true;m.innerHTML='';
+    const shell=document.querySelector('.zm-shell');if(shell)shell.inert=false;
+    const cancel=this.modalCancel;this.modalCancel=null;if(cancel)cancel();
+    const target=this.modalReturnFocus;this.modalReturnFocus=null;
+    if(target?.isConnected)target.focus({preventScroll:true});
+  },
 
   confirm(title, text, okLabel, danger) {
     return new Promise(res => {
       const d = this.modal(`<h3>${esc(title)}</h3><p class="muted">${text || ''}</p>
         <div class="zm-actions"><button class="btn" data-x="no">Отмена</button><button class="btn ${danger ? 'dng' : 'pri'}" data-x="yes">${esc(okLabel || 'Продолжить')}</button></div>`);
-      d.addEventListener('click', e => { const x = e.target.dataset.x; if (x) { this.closeModal(); res(x === 'yes'); } });
+      this.modalCancel=()=>res(false);
+      d.addEventListener('click', e => { const x = e.target.dataset.x; if (x) { this.modalCancel=null; this.closeModal(); res(x === 'yes'); } });
     });
   },
 
   prompt(title, text, value, multiline) {
     return new Promise(res => {
-      const d = this.modal(`<h3>${esc(title)}</h3><p class="muted">${text || ''}</p>
-        ${multiline ? `<textarea class="mono" id="pv">${esc(value || '')}</textarea>` : `<input type="text" id="pv" style="width:100%" value="${esc(value || '')}">`}
+      const d = this.modal(`<h3>${esc(title)}</h3><p class="muted" id="pv-desc">${text || ''}</p>
+        ${multiline ? `<textarea class="mono" id="pv" aria-labelledby="zm-modal-title" aria-describedby="pv-desc">${esc(value || '')}</textarea>` : `<input type="text" id="pv" aria-labelledby="zm-modal-title" aria-describedby="pv-desc" style="width:100%" value="${esc(value || '')}">`}
         <div class="zm-actions"><button class="btn" data-x="no">Отмена</button><button class="btn pri" data-x="yes">OK</button></div>`);
       const inp = d.querySelector('#pv'); inp.focus();
-      d.addEventListener('click', e => { const x = e.target.dataset.x; if (x) { const v = inp.value; this.closeModal(); res(x === 'yes' ? v : null); } });
+      if(!multiline)inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();d.querySelector('[data-x=yes]').click();}});
+      this.modalCancel=()=>res(null);
+      d.addEventListener('click', e => { const x = e.target.dataset.x; if (x) { const v = inp.value; this.modalCancel=null; this.closeModal(); res(x === 'yes' ? v : null); } });
     });
   },
 
@@ -166,7 +226,7 @@ const ZM = {
     this.lastAppearanceConflict = key;
     this.adoptAppearance(c);
     this.pollDash();
-    this.refresh();
+    // Never replace an unrelated form or a local appearance draft on conflict.
     this.toast('Conflict: оформление изменено в другой вкладке. Данные обновлены.', 'err');
   },
 
@@ -190,10 +250,14 @@ const ZM = {
         const poll = async () => {
           let st = null;
           try { st = await this.api('job_status', { job }); } catch (e) { /* service hiccup — keep polling */ }
-          if (st && !st.running) {
+          if (st && (st.exists === true || st.exists === undefined) && !st.running) {
             this.processAppearanceJobConflict(job, st);
             if ((st.failed || st.action) && mode === 'quiet') { this.jobDialog(job, title, 'modal').then(() => res(st)); }
             else res(st);
+            return;
+          }
+          if (st && st.exists === false) {
+            res({ ...st, failed: true, error: 'Задача больше недоступна. Проверьте журнал операций.' });
             return;
           }
           setTimeout(poll, 700);
@@ -211,7 +275,19 @@ const ZM = {
       const cancelBtn = d.querySelector('[data-x=cancel]');
       const closeBtn = d.querySelector('[data-x=close]');
       let cur = job, from = 0, done = false, action = '', terminal = null;
+      let settled = false, pollTimer = null, autoCloseTimer = null;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer !== null) clearTimeout(pollTimer);
+        if (autoCloseTimer !== null) clearTimeout(autoCloseTimer);
+        if (this.modalCancel === cancelDialog) this.modalCancel = null;
+        res(value);
+      };
+      const cancelDialog = () => finish(done ? terminal : null);
+      this.modalCancel = cancelDialog;
       const follow = (jobName, jobTitle) => {
+        if (settled) return;
         cur = jobName; from = 0; done = false; action = ''; terminal = null;
         if (jobTitle) titleEl.textContent = jobTitle;
         spinEl.style.display = '';
@@ -223,7 +299,7 @@ const ZM = {
       d.addEventListener('click', async e => {
         const x = e.target.dataset.x;
         if (x === 'cancel' && !done) { await this.api('jobs_cancel', { job: cur }).catch(() => {}); }
-        if (x === 'close' && done) { this.closeModal(); res(terminal); }
+        if (x === 'close' && done) { this.modalCancel=null; this.closeModal(); finish(terminal); }
         if (x === 'defallow' && done && action) {
           const z2 = action === 'defender:zapret2';
           defBtn.disabled = true;
@@ -243,13 +319,24 @@ const ZM = {
         }
       });
       const tick = async () => {
+        if (settled) return;
         let r;
         try { r = await this.api('log_tail', { job: cur, from }); } catch (e) { log.insertAdjacentHTML('beforeend', `<span class="e">${esc(e.message)}</span>\n`); }
+        if (settled) return;
         if (r) {
           for (const l of r.lines || []) log.insertAdjacentHTML('beforeend', fmtLog(l) + '\n');
           from += (r.lines || []).length;
           log.scrollTop = log.scrollHeight;
-          if (!r.state.running) {
+          if (r.state && r.state.exists === false) {
+            terminal = { ...r.state, failed: true, error: 'Задача больше недоступна. Проверьте журнал операций.' };
+            done = true;
+            spinEl.style.display = 'none';
+            cancelBtn.disabled = true;
+            closeBtn.disabled = false; closeBtn.focus();
+            log.insertAdjacentHTML('beforeend', `<span class="e">${esc(terminal.error)}</span>`);
+            return;
+          }
+          if (r.state && !r.state.running) {
             terminal = r.state;
             this.processAppearanceJobConflict(cur, terminal);
             done = true;
@@ -263,15 +350,15 @@ const ZM = {
             if (mode === 'auto' && !r.state.failed && !action) {
               // Success needs no ceremony: a short beat so «Готово» registers,
               // then the window goes away by itself.
-              setTimeout(() => {
+              autoCloseTimer = setTimeout(() => {
                 const m = document.getElementById('modal');
-                if (m && m.contains(d)) { this.closeModal(); res(terminal); }
+                if (m && m.contains(d)) { this.modalCancel=null; this.closeModal(); finish(terminal); }
               }, 900);
             }
             return;
           }
         }
-        setTimeout(tick, 600);
+        pollTimer = setTimeout(tick, 600);
       };
       tick();
     });
@@ -285,14 +372,18 @@ const ZM = {
   },
 
   nav() {
+    const systemLink=document.getElementById('systemLink');
+    if(systemLink){systemLink.classList.toggle('on',this.cur==='system');if(this.cur==='system')systemLink.setAttribute('aria-current','page');else systemLink.removeAttribute('aria-current');}
+    const archLink=document.getElementById('architectureLink');
+    if(archLink){archLink.classList.toggle('on',this.cur==='architecture');if(this.cur==='architecture')archLink.setAttribute('aria-current','page');else archLink.removeAttribute('aria-current');}
     if (this.uiMode === 'simple') {
-      const primary = [['Главная', 'simple'], ['Защита сайтов', 'zapret'], ['VPN и маршруты', 'vpn'], ['Сеть', 'hosts']];
-      const primaryIDs = new Set(primary.map(([, id]) => id).concat('system', 'dash', 'appearance'));
+      const primary = [['Главная', 'simple'], ['Защита сайтов', 'zapret'], ['VPN и маршруты', 'vpn'], ['Сеть', 'hosts'], ['Пинг приложений', 'monitor']];
+      const primaryIDs = new Set(primary.map(([, id]) => id).concat('system', 'dash', 'appearance', 'architecture'));
       const nav = document.getElementById('nav');
       const focused = nav.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
       const linkHTML = ([label, id]) => {
         const p = this.pages[id], st = p.dot ? p.dot(this.dash) : '';
-        return `<a href="#${id}" class="${this.cur === id ? 'on' : ''}">${esc(label)}${st ? `<span class="dot ${st}"></span>` : ''}</a>`;
+        return `<a href="#${id}" class="${this.cur === id ? 'on' : ''}" ${this.cur===id?'aria-current="page"':''}>${esc(label)}${st ? `<span class="dot ${st}" title="${st==='ok'?'Процесс или контроллер работает':st==='warn'?'Требует проверки':'Компонент не запущен'}" aria-label="${st==='ok'?'Работает':st==='warn'?'Требует проверки':'Не запущен'}"></span>` : ''}</a>`;
       };
       const mainLinks = primary.filter(([, id]) => this.pages[id]).map(linkHTML).join('');
       const extra = this.order.filter(id => !primaryIDs.has(id) && this.pages[id]).map(id => [SIMPLE_PAGE_LABELS[id] || this.pages[id].title, id]);
@@ -301,18 +392,18 @@ const ZM = {
       const currentSidebar = document.documentElement.getAttribute('data-sidebar') || (this.dash && this.dash.theme_palette && this.dash.theme_palette.sidebar_position) || this.palette.sidebar_position;
       const horizontal = ['top','bottom'].includes(currentSidebar);
       const extraHTML = !extra.length ? '' : horizontal ? extra.map(linkHTML).join('') : `<details class="zm-nav-more"${extraOpen}><summary>Дополнительно</summary>${extra.map(linkHTML).join('')}</details>`;
-      const systemHTML = this.pages.system ? linkHTML(['Система', 'system']) : '';
+      const systemHTML = '';
       const markup = mainLinks + extraHTML + systemHTML;
       if (nav.innerHTML !== markup) nav.innerHTML = markup;
       if (focused) { const link = Array.from(nav.querySelectorAll('a')).find(a => a.getAttribute('href') === focused); if (link) link.focus({ preventScroll: true }); }
       const appearanceLink = document.getElementById('appearanceLink');
-      if (appearanceLink) appearanceLink.classList.toggle('on', this.cur === 'appearance');
+      if (appearanceLink) { appearanceLink.classList.toggle('on', this.cur === 'appearance'); if(this.cur==='appearance')appearanceLink.setAttribute('aria-current','page');else appearanceLink.removeAttribute('aria-current'); }
       return;
     }
     const groups = [
       ['', ['dash']], ['Обход блокировок', ['zapret', 'zapret2', 'bytetube']],
       ['VPN и маршрутизация', ['vpn', 'steer', 'forkozz', 'mixomo', 'awg']],
-      ['Сеть', ['hosts', 'doh', 'tgproxy']], ['', ['system']],
+      ['Сеть', ['hosts', 'doh', 'tgproxy', 'monitor']],
     ];
     let h = '';
     for (const [g, ids] of groups) {
@@ -321,7 +412,7 @@ const ZM = {
         const p = this.pages[id];
         if (!p) continue;
         const st = p.dot ? p.dot(this.dash) : '';
-        h += `<a href="#${id}" class="${this.cur === id ? 'on' : ''}">${esc(p.title)}${st ? `<span class="dot ${st}"></span>` : ''}</a>`;
+        h += `<a href="#${id}" class="${this.cur === id ? 'on' : ''}" ${this.cur===id?'aria-current="page"':''}>${esc(p.title)}${st ? `<span class="dot ${st}" title="${st==='ok'?'Процесс или контроллер работает':st==='warn'?'Требует проверки':'Компонент не запущен'}" aria-label="${st==='ok'?'Работает':st==='warn'?'Требует проверки':'Не запущен'}"></span>` : ''}</a>`;
       }
     }
     const nav = document.getElementById('nav');
@@ -332,14 +423,17 @@ const ZM = {
       if (link) link.focus({ preventScroll: true });
     }
     const appearanceLink = document.getElementById('appearanceLink');
-    if (appearanceLink) appearanceLink.classList.toggle('on', this.cur === 'appearance');
+    if (appearanceLink) { appearanceLink.classList.toggle('on', this.cur === 'appearance'); if(this.cur==='appearance')appearanceLink.setAttribute('aria-current','page');else appearanceLink.removeAttribute('aria-current'); }
   },
 
   async go(id) {
     if (this.uiMode === 'simple' && id === 'dash') id = 'simple';
     else if (this.uiMode !== 'simple' && id === 'simple') id = 'dash';
     if (!this.pages[id]) id = 'dash';
+    const navigation = ++this.navigationEpoch;
+    if (this.cur && this.pages[this.cur]?.unmounted) this.pages[this.cur].unmounted();
     this.cur = id;
+    const guideButton=document.getElementById('guide-open'); if(guideButton)guideButton.hidden=id==='architecture';
     const side = document.getElementById('side');
     const burger = document.getElementById('burger');
     if (side.classList.contains('open') && side.contains(document.activeElement)) burger.focus();
@@ -351,26 +445,32 @@ const ZM = {
     el.classList.remove('zm-page-enter');
     el.innerHTML = '<div class="empty"><span class="spin"></span></div>';
     el.dataset.page = id;
-    await this.render();
-    if (this.cur === id) {
+    const rendered = await this.render();
+    if (rendered && this.cur === id && this.navigationEpoch === navigation) {
       el.classList.add('zm-page-enter');
-      setTimeout(() => el.classList.remove('zm-page-enter'), 260);
+      setTimeout(() => { if (this.navigationEpoch === navigation) el.classList.remove('zm-page-enter'); }, 260);
     }
   },
 
   async render() {
     const id = this.cur, el = document.getElementById('page');
+    const navigation = this.navigationEpoch, render = ++this.renderEpoch;
+    const current = () => this.cur === id && this.navigationEpoch === navigation && this.renderEpoch === render;
     document.body.classList.toggle('zm-simple-mode', this.uiMode === 'simple');
     try {
       const html = await this.pages[id].render(el);
-      if (this.cur !== id) return;
+      if (!current()) return false;
       if (typeof html === 'string') {
         const intro = this.uiMode === 'simple' && SIMPLE_PAGE_INTROS[id] ? `<aside class="zm-simple-page-intro">${esc(SIMPLE_PAGE_INTROS[id])}</aside>` : '';
         el.innerHTML = intro + html;
       }
       if (this.pages[id].mounted) this.pages[id].mounted(el);
+      if (el.querySelector('[data-auto-groups]')) rtActs.groups();
+      return true;
     } catch (e) {
+      if (!current()) return false;
       el.innerHTML = `<div class="zm-card"><h3>Ошибка</h3><p>${esc(e.message)}</p></div>`;
+      return true;
     }
   },
 
@@ -378,9 +478,41 @@ const ZM = {
   async refresh() {
     const p = this.pages[this.cur];
     if (p && p.noAutoRefresh) { if (p.update) await p.update(); return; }
-    const y = window.scrollY;
-    await this.render();
-    window.scrollTo(0, y);
+    const y = window.scrollY, navigation = this.navigationEpoch;
+    const rendered = await this.render();
+    if (rendered && navigation === this.navigationEpoch) window.scrollTo(0, y);
+  },
+
+  // Keep the selected section in view when a tab replaces a tall panel.
+  // Restoring the old document offset can land above the tabs or below the new content.
+  async selectSectionTab(button, update) {
+    const bar = button.closest('.tabs');
+    if (!bar) { update(); await this.refresh(); return; }
+    const bars = Array.from(document.querySelectorAll('#page .tabs'));
+    const index = bars.indexOf(bar), tab = button.dataset.tab;
+    const navigation = this.navigationEpoch, page = this.cur;
+    update();
+    const rendered = await this.render();
+    if (!rendered || navigation !== this.navigationEpoch || page !== this.cur) return;
+    const next = document.querySelectorAll('#page .tabs')[index];
+    const selected = Array.from(next?.querySelectorAll('[data-tab]') || []).find(b => b.dataset.tab === tab);
+    if (!next || !selected) return;
+    this.revealSectionTab(selected);
+  },
+
+  revealSectionTab(selected, back=false) {
+    const bar=selected.closest('.tabs');if(!bar)return;
+    // A native scroll also works when the panel is inside a scroll container.
+    // An immediate jump cannot be cancelled by a subsequent render or focus change.
+    if(back)bar.scrollIntoView({block:'start',behavior:'instant'});
+    else {
+      const top=window.scrollY+bar.getBoundingClientRect().top;
+      window.scrollTo({top:Math.max(window.scrollY,top-16),behavior:'instant'});
+    }
+    selected.focus({preventScroll:true});
+    bar.classList.remove('zm-section-highlight');
+    void bar.offsetWidth;
+    bar.classList.add('zm-section-highlight');
   },
 
   async pollDash() {
@@ -431,6 +563,8 @@ const ZM = {
     if (this.appearanceRevision !== null && /^\d+$/.test(this.appearanceRevision) &&
         BigInt(v) < BigInt(this.appearanceRevision)) return;
     this.appearanceRevision = v;
+    // Keep an authoritative snapshot independent of the local preview.
+    this.appearanceSnapshot = { revision: v, theme: snapshot.theme, palette: snapshot.palette || {} };
     if (ZMTheme.valid(snapshot.theme)) {
       this.serverTheme = snapshot.theme;
       if (!this.themeSet && !this.appearanceDraftDirty && this.theme !== snapshot.theme) {
@@ -442,6 +576,8 @@ const ZM = {
       this.palette = snapshot.palette;
       this.applyPalette(this.palette);
     }
+    const page = this.pages[this.cur];
+    if (!this.themeSet && !this.appearanceDraftDirty && page?.appearanceSnapshotChanged) page.appearanceSnapshotChanged(this.appearanceSnapshot);
   },
 
   syncThemeControls() {
@@ -456,6 +592,7 @@ const ZM = {
 
   applyTheme(t) {
     this.theme = ZMTheme.valid(t) ? t : 'dark';
+    if (typeof ZMAppIcon !== 'undefined') ZMAppIcon.setPalette(this.palette, this.theme);
     ZMTheme.paint(this.theme);
     ZMTheme.save(this.theme);
     this.syncThemeControls();
@@ -465,6 +602,7 @@ const ZM = {
 
   applyPalette(palette) {
     palette = palette && typeof palette === 'object' ? palette : {};
+    if (typeof ZMAppIcon !== 'undefined') ZMAppIcon.setPalette(palette, this.theme);
     const root = document.documentElement;
     const vars = { background: '--bg', panel: '--panel', sidebar: '--side', text: '--text', muted: '--muted', accent: '--accent', border: '--line' };
     Object.values(vars).forEach(v => root.style.removeProperty(v));
@@ -485,10 +623,14 @@ const ZM = {
     root.style.setProperty('--font', fonts[palette.font] || fonts.system);
     root.style.setProperty('--accent-bg', 'color-mix(in srgb, var(--accent) 16%, transparent)');
     root.style.setProperty('--accent-2', 'color-mix(in srgb, var(--accent) 82%, var(--text))');
-    const accent = (palette.accent || '').replace('#', '');
-    const rgb = accent.length === 6 ? [0, 2, 4].map(i => parseInt(accent.slice(i, i + 2), 16)) : null;
-    const lightness = rgb ? (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 : 0.5;
-    root.style.setProperty('--on-accent', lightness > 0.62 ? '#211e1b' : '#fffaf4');
+    const accent = /^#[0-9a-f]{6}$/i.test(palette.accent || '') ? palette.accent :
+      (typeof getComputedStyle === 'function' ? getComputedStyle(root).getPropertyValue('--accent').trim() : '');
+    if (/^#[0-9a-f]{6}$/i.test(accent)) {
+      const rgb = [1,3,5].map(i => parseInt(accent.slice(i,i+2),16)/255)
+        .map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
+      const luminance = .2126*rgb[0] + .7152*rgb[1] + .0722*rgb[2];
+      root.style.setProperty('--on-accent', (luminance+.05)/.05 >= 1.05/(luminance+.05) ? '#000000' : '#ffffff');
+    } else root.style.removeProperty('--on-accent');
     root.style.setProperty('--focus', 'var(--accent)');
     root.style.setProperty('--control-line', 'var(--line)');
     root.style.setProperty('--control-hover', 'color-mix(in srgb, var(--text) 32%, transparent)');
@@ -554,15 +696,39 @@ const ZM = {
   },
 
   start() {
+    if (typeof ZMSelect !== 'undefined') ZMSelect.start();
     const side = document.getElementById('side');
     const burger = document.getElementById('burger');
     this.syncThemeControls();
+    document.addEventListener('click', e => {
+      if (side.classList.contains('open') && !side.contains(e.target) && !burger.contains(e.target)) {
+        side.classList.remove('open');
+        burger.setAttribute('aria-expanded','false');
+      }
+    });
     burger.onclick = () => {
       const open = side.classList.toggle('open');
       burger.setAttribute('aria-expanded', String(open));
       if (open) (side.querySelector('#nav a.on') || side.querySelector('#nav a')).focus();
     };
     document.addEventListener('keydown', e => {
+      const modal=document.getElementById('modal');
+      if(!modal.hidden){
+        const d=modal.firstChild;
+        if(e.key==='Escape'){
+          const cancel=d.querySelector('[data-x="no"]:not(:disabled),[data-x="close"]:not(:disabled)');
+          if(cancel && cancel.getClientRects().length){e.preventDefault();cancel.click();}
+          return;
+        }
+        if(e.key==='Tab'){
+          const stops=dialogTabStops(d), first=stops[0],last=stops[stops.length-1];
+          if(!first){e.preventDefault();d.focus();}
+          else if(e.shiftKey && (document.activeElement===first||!stops.includes(document.activeElement))){e.preventDefault();last.focus();}
+          else if(!e.shiftKey && (document.activeElement===last||!stops.includes(document.activeElement))){e.preventDefault();first.focus();}
+          return;
+        }
+      }
+      if(document.getElementById('page-guide')?.open)return;
       if (e.key === 'Escape' && side.classList.contains('open') && document.getElementById('modal').hidden) {
         side.classList.remove('open');
         burger.setAttribute('aria-expanded', 'false');
@@ -577,6 +743,10 @@ const ZM = {
       }
     });
     document.addEventListener('click', e => {
+      const cancel=e.target.closest('[data-x="no"]');
+      if(cancel && cancel.isConnected && document.getElementById('modal').contains(cancel)){this.closeModal();return;}
+      const move = e.target.closest('[data-category-move]');
+      if (move) { e.preventDefault(); moveRouteCategory(move); return; }
       const summary = e.target.closest('.zm-nav-more > summary');
       if (summary) { e.preventDefault(); const box = summary.parentElement; box.open = !box.open; return; }
       const b = e.target.closest('[data-act]');
@@ -591,18 +761,117 @@ const ZM = {
       const b = e.target.closest('[data-chg]');
       if (b) { const p = this.pages[this.cur]; const fn = p && p.act && p.act[b.dataset.chg]; if (fn) fn.call(p, b, e); }
     });
+    document.addEventListener('keydown', e => {
+      const tab=e.target.closest('.tabs button[data-tab]');
+      if(!tab || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+      const tabs=Array.from(tab.closest('.tabs').querySelectorAll('button[data-tab]:not(:disabled)'));
+      const i=tabs.indexOf(tab);if(i<0||!tabs.length)return;
+      e.preventDefault();
+      const next=e.key==='Home'?0:e.key==='End'?tabs.length-1:
+        (i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
+      tabs[next].focus({preventScroll:true});tabs[next].click();
+    });
     document.addEventListener('input', e => {
+      if (e.target.matches('[data-live="vpn-node-search"]')) {
+        const p=this.pages[this.cur];
+        if(this.cur==='vpn'&&p?.act?.vpnNodeSearch)p.act.vpnNodeSearch.call(p,e.target);
+        return;
+      }
       if (!e.target.matches('[data-live="appearance"]')) return;
       const p = this.pages[this.cur]; if (p && p.act && p.act.preview) p.act.preview.call(p, e.target, e);
     });
     window.addEventListener('hashchange', () => this.go(location.hash.slice(1)));
-    this.pollDash().then(() => {
-      if (this.dash && this.dash.onboarding_pending) { UIModeOnboarding.open(); return; }
-      this.go(location.hash.slice(1) || 'dash');
-    });
+    ZMStartup.start(this);
+    this.pollDash();
     this.timer = setInterval(() => this.pollDash(), 5000);
   },
 };
+
+// These are configured paths and component readiness, not packet probes.
+const ROUTE_CATEGORY_ORDER_KEY = 'zm.route-category-order.v1';
+let routeCategoryOrder = {};
+try {
+  const saved = JSON.parse(localStorage.getItem(ROUTE_CATEGORY_ORDER_KEY) || '{}');
+  if (saved && typeof saved === 'object') for (const key of ['zapret','vpn','direct','presets']) {
+    if (Array.isArray(saved[key])) routeCategoryOrder[key] = [...new Set(saved[key].filter(id => typeof id === 'string'))];
+  }
+} catch (_) { /* storage unavailable: preserve order in memory */ }
+function orderedRouteCategories(scope, items, key = item => item.id) {
+  const rank = new Map((routeCategoryOrder[scope] || []).map((id,i)=>[id,i]));
+  return items.slice().sort((a,b)=>(rank.get(key(a)) ?? Infinity)-(rank.get(key(b)) ?? Infinity));
+}
+function routeCategoryHeader(title, count, scope, id, index, length) {
+  const control = (dir,label,arrow,disabled) => `<button type="button" class="zm-category-move" data-category-move="${dir}" aria-label="${esc(label+' '+title)}" title="${esc(label)}" ${disabled?'disabled':''}>${arrow}</button>`;
+  const remove=['vpn','direct','zapret'].includes(scope)?`<button type="button" class="zm-category-move route-group-delete" data-act="routeGroupDelete" data-bucket="${esc(scope)}" data-group="${esc(id)}" title="Удалить группу и её правила" aria-label="${esc('Удалить группу '+title)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`:'';
+  return `<summary class="zm-category-header"><span class="zm-category-title">${esc(title)}</span><span class="zm-category-count">${esc(count)}</span><span class="zm-category-order-controls">${control(-1,'Переместить выше','↑',index===0)}${control(1,'Переместить ниже','↓',index===length-1)}${remove}</span></summary>`;
+}
+function moveRouteCategory(button) {
+  const details = button.closest('[data-category-order-id]');
+  if (!details || button.disabled) return;
+  const scope = details.dataset.categoryOrderScope, parent = details.parentElement;
+  const items = Array.from(parent.children).filter(el=>el.dataset.categoryOrderScope===scope);
+  const from = items.indexOf(details), to = from+Number(button.dataset.categoryMove);
+  if (from<0 || to<0 || to>=items.length || Math.abs(to-from)!==1) return;
+  const other=items[to], id=details.dataset.categoryOrderId, otherID=other.dataset.categoryOrderId;
+  // Merge visible order with remembered but currently absent categories.
+  const visible=items.map(el=>el.dataset.categoryOrderId);
+  const known=[...new Set([...(routeCategoryOrder[scope]||[]),...visible])];
+  const visibleSet=new Set(visible);
+  let next=0;
+  const order=known.map(x=>visibleSet.has(x)?visible[next++]:x);
+  const i=order.indexOf(id),j=order.indexOf(otherID);
+  [order[i],order[j]]=[order[j],order[i]];
+  routeCategoryOrder[scope]=order;
+  try { localStorage.setItem(ROUTE_CATEGORY_ORDER_KEY,JSON.stringify(routeCategoryOrder)); }
+  catch (_) { ZM.toast('Порядок изменён, но браузер не разрешил сохранить его','err'); }
+  // Move existing nodes: preserve open state, selections and partially loaded rows.
+  if(to<from)parent.insertBefore(details,other);else parent.insertBefore(details,other.nextSibling);
+  const reordered=Array.from(parent.children).filter(el=>el.dataset.categoryOrderScope===scope);
+  reordered.forEach((el,k)=>{
+    el.querySelector(':scope > summary [data-category-move="-1"]').disabled=k===0;
+    el.querySelector(':scope > summary [data-category-move="1"]').disabled=k===reordered.length-1;
+  });
+  (button.disabled?details.querySelector(':scope > summary [data-category-move]:not(:disabled)'):button)?.focus({preventScroll:true});
+}
+function dialogTabStops(dialog) {
+  return Array.from(dialog.querySelectorAll('button,input,textarea,select,a[href],summary,[tabindex]')).filter(el=>
+    !el.matches(':disabled')&&el.tabIndex>=0&&el.getClientRects().length&&getComputedStyle(el).visibility!=='hidden'&&
+    !el.closest('[inert]')&&!el.closest('[aria-hidden="true"]'));
+}
+function routeCategoryGroups(entries) {
+  const groups = new Map();
+  entries.forEach((entry, i) => {
+    const meta = (typeof customRouteMeta==="function" ? customRouteMeta(entry.text) : null) || ZMRoutePresets.classifyTarget(entry.text) ||
+      (/\.exe$/i.test(entry.text) ? {id:'custom-apps',title:'Приложения'} : {id:'custom-sites',title:'Свои сайты и адреса'});
+    if (!groups.has(meta.id)) groups.set(meta.id, {...meta, entries:[]});
+    groups.get(meta.id).entries.push({entry,i});
+  });
+  return Array.from(groups.values());
+}
+function routeFlowStates(st) {
+  if (!st) return Object.fromEntries(['vpn','zapret','direct'].map(k => [k,{kind:'warn',label:'Состояние недоступно'}]));
+  const directMode=st.traffic_mode==='direct';
+  const vpn = directMode ? {kind:'off',label:'Режим напрямую'} : st.direct_all ? {kind:'off',label:'Всё напрямую'} : st.mixomo_on ? {kind:'warn',label:'Работает Mixomo'} :
+    !st.enabled ? {kind:'off',label:'VPN выключен'} : !(st.nodes || []).some(n => !n.bad) ? {kind:'warn',label:'Нет доступных серверов'} :
+    !st.running || !st.ready ? {kind:'warn',label:'VPN не готов'} : {kind:'ok',label:'VPN готов'};
+  const zapret = st.direct_all || st.zapret_suppressed ? {kind:'off',label:'Zapret отключён режимом'} :
+    st.zapret_on ? {kind:'ok',label:'Zapret запущен'} : {kind:'off',label:'Zapret не запущен'};
+  return {vpn,zapret,direct:{kind:'off',label:'Без VPN и Zapret'}};
+}
+function routeFlowRow(source, route, state, destination='Интернет') {
+  return `<div class="zm-route-flow-row"><div class="zm-route-node"><small>Источник</small><b>${esc(source)}</b></div><span class="zm-route-connector" aria-hidden="true"></span><div class="zm-route-node zm-route-node-path"><small>Маршрут</small><b>${esc(route)}</b><span class="zm-route-state is-${state.kind}">${esc(state.label)}</span></div><span class="zm-route-connector ${state.kind==='bad'?'is-blocked':''}" aria-hidden="true"></span><div class="zm-route-node"><small>Назначение</small><b>${esc(destination)}</b></div></div>`;
+}
+function routeFlowOverview(st, buckets) {
+  const states=routeFlowStates(st);
+  if (!buckets && st?.buckets && typeof ZMRoutePresets !== 'undefined') buckets = ZMRoutePresets.parseBuckets(st.buckets, st.buckets_off || {});
+  const labels={vpn:'Через VPN',zapret:'Zapret',direct:'Напрямую'};
+  return `<section class="zm-route-flow" aria-label="Схема маршрутов"><div class="zm-route-flow-title"><b>Схема подключения</b><small>Правила и состояние компонентов, не проверка доставки пакетов</small></div>${['zapret','vpn','direct'].map(id=>{
+    const entries=(buckets?.[id]||[]).filter(e=>e.on);
+    const source=buckets ? (entries.length ? entries.slice(0,2).map(e=>e.text).join(', ') + (entries.length>2 ? ' +' + (entries.length-2) : '') : 'Нет активных правил') : 'Сайт / приложение';
+    const destination=id==='vpn' && states[id].kind!=='ok' && !st?.direct_all ? 'Доступ не подтверждён' : 'Интернет';
+    return routeFlowRow(source,labels[id],states[id],destination);
+  }).join('')}</section>`;
+}
 
 // ---------- helpers ----------
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
@@ -629,8 +898,8 @@ function btn(act, label, cls, data) {
 function tog(id, title, sub, on, chg, data) {
   let d = '';
   for (const k in (data || {})) d += ` data-${k}="${esc(data[k])}"`;
-  return `<div class="tog"><div class="t"><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}</div>
-    <label class="switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} data-chg="${chg}"${d}><i></i></label></div>`;
+  return `<div class="tog"><div class="t"><b id="${esc(id)}-label">${title}</b>${sub ? `<small>${sub}</small>` : ''}</div>
+    <label class="switch"><input type="checkbox" id="${id}" aria-labelledby="${esc(id)}-label" ${on ? 'checked' : ''} data-chg="${chg}"${d}><i></i></label></div>`;
 }
 function row(label, val) { return `<div class="zm-row"><span class="lbl">${label}</span><span>${val}</span></div>`; }
 function sel(id, opts, cur, chg) {
@@ -665,12 +934,12 @@ function procInfo(p) {
 }
 // tabs: keeps the selected tab per page
 function tabs(page, list, cur) {
-  return `<div class="tabs">${list.map(([id, t]) => `<button data-act="tab" data-tab="${id}" class="${cur === id ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+  return `<div class="tabs">${list.map(([id, t]) => `<button data-act="tab" data-tab="${id}" aria-pressed="${cur===id}" class="${cur === id ? 'on' : ''}">${t}</button>`).join('')}</div>`;
 }
 async function logViewer(name) {
   const r = await ZM.api('proc_log', { name });
   ZM.modal(`<h3>Журнал: ${esc(name)}</h3><pre class="log">${(r.lines || []).map(fmtLog).join('\n') || 'пусто'}</pre>
-    <div class="zm-actions"><button class="btn pri" onclick="ZM.closeModal()">Закрыть</button></div>`);
+    <div class="zm-actions"><button class="btn pri" data-x="close" onclick="ZM.closeModal()">Закрыть</button></div>`);
 }
 
 // ---------- foreign zapret / GoodbyeDPI ----------
@@ -726,7 +995,9 @@ async function updateSelf() {
   const t0 = Date.now();
   await new Promise(r => setTimeout(r, 4000));
   for (;;) {
-    try { const r = await fetch('/api/status', { method: 'POST', headers: { 'X-ZM': '1' }, body: '{}' }); if (r.ok) break; } catch (e) {}
+    const deadline = apiRequestDeadline(Math.max(1,Math.min(10000,90000-(Date.now()-t0))));
+    try { const r = await fetch('/api/status', { method: 'POST', signal: deadline.signal, headers: { 'X-ZM': '1' }, body: '{}' }); if (r.ok) break; }
+    catch (e) {} finally { deadline.dispose(); }
     if (Date.now() - t0 > 90000) { ZM.toast('Служба не вернулась за 90 секунд — откройте панель ярлыком', 'err'); return; }
     await new Promise(r => setTimeout(r, 1500));
   }

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"image/png"
 	"io"
 	"net/http"
 	"testing"
@@ -59,6 +60,23 @@ func TestAppIconAPIWithMock(t *testing.T) {
 			if !bytes.Equal(body, want) {
 				t.Fatal("served asset differs from tray asset")
 			}
+		}
+	}
+}
+
+func TestBrowserIconPNG(t *testing.T) {
+	srv, tok := setupPanel(t)
+	for _, path := range []string{"/app-icon/classic.png?accent=%2312ab34", "/app-icon/blue.png", "/app-icon/graphite.png"} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.AddCookie(&http.Cookie{Name: "zm_token", Value: tok})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = png.Decode(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" || err != nil {
+			t.Fatalf("%s: status=%d type=%s decode=%v", path, resp.StatusCode, resp.Header.Get("Content-Type"), err)
 		}
 	}
 }

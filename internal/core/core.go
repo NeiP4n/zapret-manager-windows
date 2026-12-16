@@ -217,6 +217,7 @@ func safe(name string, fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			app.Logf("scheduler %s panic: %v", name, r)
+			return
 		}
 	}()
 	fn()

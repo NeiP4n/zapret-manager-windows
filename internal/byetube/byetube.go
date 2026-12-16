@@ -154,7 +154,7 @@ function FindProxyForURL(url, host) {
 	return b.String()
 }
 
-func start(c Config) error {
+func start(c Config) (retErr error) {
 	if app.S().DirectAll { // «Всё напрямую» (П11): config keeps Enabled, nothing runs
 		osx.ProcStop(procName)
 		setPAC(&c, false)

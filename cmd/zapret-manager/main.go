@@ -38,6 +38,12 @@ func main() {
 	if len(os.Args) > 1 {
 		cmd = strings.ToLower(strings.TrimLeft(os.Args[1], "-/"))
 	}
+	if cmd == "open-data-folder" {
+		if err := osx.OpenDataFolder(); err != nil {
+			app.Logf("open folder: %v", err)
+		}
+		return
+	}
 	if cmd == "restart-helper" {
 		os.Exit(restartHelper())
 	}
@@ -252,9 +258,8 @@ func install() error {
 			fmt.Printf("==> Запущена версия %s, а установлена новее (%s) — копирование пропущено, чтобы не откатить обновление\n", app.Version, v)
 		} else {
 			fmt.Println("==> Копируем программу в", app.Base)
-			if osx.ServiceRunning() {
-				_ = osx.ServiceStop()
-				time.Sleep(time.Second)
+			if err := osx.ServiceStop(); err != nil {
+				return fmt.Errorf("не удалось остановить службу перед заменой файла: %w", err)
 			}
 			if err := copyFile(self, dst); err != nil {
 				return fmt.Errorf("не удалось скопировать: %v", err)
@@ -359,16 +364,16 @@ func createShortcuts(target string, withOpen bool) {
 }
 
 func waitPanel(d time.Duration) error {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(web.BaseURL() + "/byetube.pac")
-		if err == nil {
-			resp.Body.Close()
-			return nil
-		}
-		time.Sleep(400 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	client := &http.Client{
+		Timeout:       800 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return fmt.Errorf("панель не ответила на %s — смотрите %s", web.BaseURL(), app.P("logs", "manager.log"))
+	if err := waitPanelReady(ctx, client, web.BaseURL()+"/byetube.pac", 400*time.Millisecond); err != nil {
+		return fmt.Errorf("панель не ответила на %s — смотрите %s: %w", web.BaseURL(), app.P("logs", "manager.log"), err)
+	}
+	return nil
 }
 
 func launch() error {
@@ -440,15 +445,9 @@ func uninstall() error {
 		fmt.Println("Отменено")
 		return nil
 	}
-	if osx.ServiceRunning() {
-		if err := cli.Uninstall(); err == nil {
-			fmt.Println("Готово")
-			return nil
-		}
+	if err := cli.Uninstall(); err != nil {
+		return fmt.Errorf("удаление не подтверждено; автоматическое частичное удаление не выполнялось: %w", err)
 	}
-	_ = osx.TrayRunRemove()
-	_ = osx.ServiceRemove()
-	web.RemoveShortcut()
-	fmt.Println("Служба удалена. Папку", app.Base, "можно удалить вручную.")
+	fmt.Println("Фоновая задача очистки завершилась по отчёту приложения. Окончательное удаление службы и файлов не подтверждено.")
 	return nil
 }

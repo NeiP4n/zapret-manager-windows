@@ -55,6 +55,7 @@ type Settings struct {
 	NightUpdTime string `json:"night_upd_time"` // HH:MM
 
 	// UI
+	PingOverlay       PingOverlay  `json:"ping_overlay"`
 	AppIcon           string       `json:"app_icon,omitempty"`
 	Theme             string       `json:"theme"`
 	ThemePalette      ThemePalette `json:"theme_palette,omitempty"`
@@ -76,11 +77,18 @@ type ThemePalette struct {
 	Radius            int    `json:"radius,omitempty"`
 	Backdrop          string `json:"backdrop,omitempty"`
 	Font              string `json:"font,omitempty"`
+	CustomFont        string `json:"custom_font,omitempty"`
+	FontSize          int    `json:"font_size,omitempty"`
+	LineHeight        int    `json:"line_height,omitempty"`
+	LetterSpacing     int    `json:"letter_spacing,omitempty"`
+	BlockLayout       string `json:"block_layout,omitempty"`
+	BackgroundScale   int    `json:"background_scale,omitempty"`
 	SidebarPosition   string `json:"sidebar_position,omitempty"`
 	Media             string `json:"media,omitempty"`
 	MediaOpacity      int    `json:"media_opacity,omitempty"`
 	Glass             bool   `json:"glass,omitempty"`
 	PanelTransparency int    `json:"panel_transparency,omitempty"`
+	Compact           bool   `json:"compact,omitempty"`
 }
 
 func defaultSettings() Settings {
@@ -118,7 +126,7 @@ func InitializeUIMode() error {
 		return fmt.Errorf("не удалось определить, является ли установка новой: %w", err)
 	}
 	fresh := os.IsNotExist(err) || len(entries) == 0
-	Update(func(s *Settings) {
+	_, err = UpdateChecked(func(s *Settings) {
 		if fresh {
 			s.UIMode = ""
 			s.OnboardingPending = true
@@ -127,7 +135,7 @@ func InitializeUIMode() error {
 		s.UIMode = "advanced"
 		s.OnboardingPending = false
 	})
-	return nil
+	return err
 }
 
 // SetUIMode saves a supported presentation mode and completes first-run onboarding.
@@ -135,11 +143,11 @@ func SetUIMode(mode string) error {
 	if mode != "simple" && mode != "advanced" {
 		return fmt.Errorf("неизвестный режим интерфейса: %q", mode)
 	}
-	Update(func(s *Settings) {
+	_, err := UpdateChecked(func(s *Settings) {
 		s.UIMode = mode
 		s.OnboardingPending = false
 	})
-	return nil
+	return err
 }
 
 // S returns a copy of the current settings.
@@ -150,15 +158,44 @@ func S() Settings {
 	return *cur
 }
 
-// Update mutates settings under lock and persists them.
+// Update preserves the legacy best-effort runtime contract. Callers which
+// report persistence success must use UpdateChecked instead. In particular,
+// existing stop/kill-switch callers rely on an in-memory update even when
+// the disk is unavailable.
 func Update(fn func(s *Settings)) Settings {
+	s, err := updateSettings(fn, true)
+	if err != nil {
+		Logf("settings: %v (изменение только в памяти)", err)
+	}
+	return s
+}
+
+// UpdateChecked publishes a settings change only after it has been saved.
+// On failure the previous settings remain active and the error reaches the caller.
+func UpdateChecked(fn func(s *Settings)) (Settings, error) {
+	return updateSettings(fn, false)
+}
+
+func updateSettings(fn func(s *Settings), keepRuntimeOnError bool) (Settings, error) {
 	setMu.Lock()
 	defer setMu.Unlock()
 	loadLocked()
-	fn(cur)
-	b, _ := json.MarshalIndent(cur, "", "  ")
-	_ = WriteFileAtomic(settingsPath(), b)
-	return *cur
+	next := *cur
+	// A shallow copy would share the mutable strategy backup with cur.
+	next.XtremeBackup = append([]string(nil), cur.XtremeBackup...)
+	fn(&next)
+	b, err := json.MarshalIndent(&next, "", "  ")
+	if err == nil {
+		err = WriteFileAtomic(settingsPath(), b)
+	}
+	if err != nil {
+		if keepRuntimeOnError {
+			cur = &next
+		}
+		return *cur, fmt.Errorf("не удалось сохранить настройки: %w", err)
+	}
+	cur = &next
+	return *cur, nil
 }
 
 // ReloadSettings drops the cached settings so the next S()/Update re-reads

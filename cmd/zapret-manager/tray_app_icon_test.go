@@ -40,8 +40,8 @@ func TestAlternateTrayIconResources(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		images := trayIconResources(data)
-		if len(images) != 9 || len(images[0]) < 40 || images[0][0] != 40 {
+		images := trayIconResources(data, 32)
+		if len(images) != 16 || len(images[0]) < 40 || images[0][0] != 40 {
 			t.Fatalf("%s: invalid or missing preferred DIB: %d resources", id, len(images))
 		}
 	}

@@ -23,13 +23,15 @@ import (
 
 // Commands — the fixed set, nothing else is accepted.
 const (
-	CmdStatus    = "status"
-	CmdAppIcon   = "app_icon"
-	CmdZapretOn  = "zapret_on"
-	CmdZapretOff = "zapret_off"
-	CmdVPNOn     = "vpn_on"
-	CmdVPNOff    = "vpn_off"
-	CmdShutdown  = "shutdown"
+	CmdStatus       = "status"
+	CmdPingOverlay  = "ping_overlay"
+	CmdPingPosition = "ping_position"
+	CmdAppIcon      = "app_icon"
+	CmdZapretOn     = "zapret_on"
+	CmdZapretOff    = "zapret_off"
+	CmdVPNOn        = "vpn_on"
+	CmdVPNOff       = "vpn_off"
+	CmdShutdown     = "shutdown"
 	// 1.3.10: the tray's «Автозапуск» checkbox.
 	CmdAutostartOn  = "autostart_on"
 	CmdAutostartOff = "autostart_off"
@@ -55,12 +57,17 @@ type Response struct {
 
 // Status is what the tray shows: plain words, live facts.
 type Status struct {
-	AppIcon    string `json:"app_icon,omitempty"`
-	Host       string `json:"host"` // "service" | "console"
-	ZapretName string `json:"zapret_name"`
-	ZapretOn   bool   `json:"zapret_on"`
-	VPNOn      bool   `json:"vpn_on"`
-	Label      string `json:"label"`
+	PingPosition *app.PingPosition `json:"ping_position,omitempty"`
+	TrayTheme    string            `json:"tray_theme,omitempty"`
+	TrayPalette  app.ThemePalette  `json:"tray_palette,omitempty"`
+	PingOverlay  app.PingOverlay   `json:"ping_overlay"`
+	VPNPing      int               `json:"vpn_ping,omitempty"`
+	AppIcon      string            `json:"app_icon,omitempty"`
+	Host         string            `json:"host"` // "service" | "console"
+	ZapretName   string            `json:"zapret_name"`
+	ZapretOn     bool              `json:"zapret_on"`
+	VPNOn        bool              `json:"vpn_on"`
+	Label        string            `json:"label"`
 	// Autostart is the host mode's boot state, read live from the
 	// system (1.3.10): the service's start type, or the tray host's
 	// logon Run entry. AutostartKnown=false means the fact could not
@@ -208,8 +215,18 @@ func Execute(cmd string) (Status, error) {
 	switch cmd {
 	case CmdStatus:
 		return HostStatus(), nil
+	case CmdPingOverlay:
+		cfg := app.S().PingOverlay.Normalized()
+		delay := 0
+		if cfg.Enabled && cfg.VPNPanel {
+			delay = routing.OverlayVPNDelay()
+		}
+		return Status{PingOverlay: cfg, VPNPing: delay}, nil
+	case CmdPingPosition:
+		return Status{PingPosition: app.ReadPingPositionPreview()}, nil
 	case CmdAppIcon:
-		return Status{AppIcon: app.S().AppIcon}, nil
+		s := app.S()
+		return Status{AppIcon: s.AppIcon, TrayTheme: s.Theme, TrayPalette: s.ThemePalette}, nil
 	case CmdZapretOn, CmdZapretOff:
 		on := cmd == CmdZapretOn
 		s := app.S()
@@ -279,7 +296,7 @@ var (
 // Handle is the pipe server's dispatch: request in, response out.
 func Handle(req Request) Response {
 	deadline := actionDeadline
-	if req.Cmd == CmdStatus || req.Cmd == CmdAppIcon {
+	if req.Cmd == CmdStatus || req.Cmd == CmdAppIcon || req.Cmd == CmdPingOverlay || req.Cmd == CmdPingPosition {
 		deadline = statusDeadline
 	}
 	type result struct {

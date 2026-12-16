@@ -246,21 +246,18 @@ func Restart2() error {
 
 func restart2Locked() error {
 	if err := CheckSavedCompatibility(); err != nil {
-		stopBoth()
-		return err
+		return errors.Join(err, stopBothChecked())
 	}
 	if app.S().DirectAll { // «Всё напрямую» (П11)
-		osx.ProcStop(Proc2Name)
-		return nil
+		return stopRestartProcess(Proc2Name)
 	}
 	s := app.S()
 	SyncPorts2() // ports follow the strategy2 profiles, like in Zapret (П4)
 	if !Installed2() || !s.Zapret2Enabled {
-		osx.ProcStop(Proc2Name)
-		return nil
+		return stopRestartProcess(Proc2Name)
 	}
 	if err := checkLaunchPolicy(); err != nil {
-		stopErr := osx.ProcStopChecked(Proc2Name)
+		stopErr := stopRestartProcess(Proc2Name)
 		if errors.Is(err, errScopeEmpty) || errors.Is(err, errDirectTrafficMode) {
 			return stopErr
 		}
@@ -269,24 +266,23 @@ func restart2Locked() error {
 	}
 	args, err := build2Args()
 	if err != nil {
-		osx.ProcStop(Proc2Name)
+		stopErr := stopRestartProcess(Proc2Name)
 		if errors.Is(err, errScopeEmpty) {
 			// A scoped mode with no eligible destinations is a normal pause.
-			return nil
+			return stopErr
 		}
 		stopOnPolicyFailure(err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	if err := startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}, true)); err != nil {
-		osx.ProcStop(Proc2Name)
+		stopErr := stopRestartProcess(Proc2Name)
 		stopOnPolicyFailure(err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	time.Sleep(700 * time.Millisecond)
 	if st := osx.ProcStatus(Proc2Name); !st.Running && !app.Dev {
 		err := crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
-		osx.ProcStop(Proc2Name)
-		return err
+		return errors.Join(err, stopRestartProcess(Proc2Name))
 	}
 	return nil
 }

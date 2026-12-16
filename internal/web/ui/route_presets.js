@@ -8,6 +8,7 @@ const ZMRoutePresets = (() => {
     claude: { id: 'claude', title: 'Claude', category: 'ai', domains: ['claude.ai', 'claude.com', 'anthropic.com', 'claudeusercontent.com'] },
     gemini: { id: 'gemini', title: 'Gemini', category: 'ai', domains: ['gemini.google.com', 'gemini.google', 'generativelanguage.googleapis.com', 'aistudio.google.com', 'ai.google.dev'] },
     deepseek: { id: 'deepseek', title: 'DeepSeek', category: 'ai', domains: ['deepseek.com'] },
+    muse: { id: 'muse', title: 'Muse AI', category: 'ai', domains: ['muse.ai'] },
     perplexity: { id: 'perplexity', title: 'Perplexity', category: 'ai', domains: ['perplexity.ai'] },
     copilot: { id: 'copilot', title: 'Copilot', category: 'ai', domains: ['copilot.microsoft.com', 'copilot.cloud.microsoft'] },
     grok: { id: 'grok', title: 'Grok', category: 'ai', domains: ['grok.com', 'x.ai'] },
@@ -15,7 +16,7 @@ const ZMRoutePresets = (() => {
     qwen: { id: 'qwen', title: 'Qwen', category: 'ai', domains: ['qwen.ai', 'tongyi.com'] },
     kimi: { id: 'kimi', title: 'Kimi', category: 'ai', domains: ['kimi.com', 'moonshot.cn'] },
     openrouter: { id: 'openrouter', title: 'OpenRouter', category: 'ai', domains: ['openrouter.ai'] },
-    huggingface: { id: 'huggingface', title: 'Hugging Face', category: 'ai', domains: ['huggingface.co', 'hf.co'] },
+    huggingface: { id: 'huggingface', title: 'Hugging Face', category: 'tools', domains: ['huggingface.co', 'hf.co'] },
     github: { id: 'github', title: 'GitHub', category: 'tools', domains: ['github.com', 'githubusercontent.com', 'githubassets.com', 'github.dev'] },
     instagram: { id: 'instagram', title: 'Instagram', category: 'social', domains: ['instagram.com', 'threads.net'] },
     facebook: { id: 'facebook', title: 'Facebook', category: 'social', domains: ['facebook.com', 'messenger.com'] },
@@ -33,6 +34,28 @@ const ZMRoutePresets = (() => {
     steam: { id: 'steam', title: 'Steam', category: 'gaming', domains: ['steampowered.com', 'steamcommunity.com', 'steamstatic.com', 'steamcontent.com', 'steamusercontent.com', 'steamserver.net'] },
     epic: { id: 'epic', title: 'Epic Games', category: 'gaming', domains: ['epicgames.com', 'epicgames.dev', 'unrealengine.com'] },
     roblox: { id: 'roblox', title: 'Roblox', category: 'gaming', domains: ['roblox.com', 'rbxcdn.com'] },
+    dbd: { id: 'dbd', title: 'Dead by Daylight', category: 'games', domains: ['deadbydaylight.com'], apps: ['DeadByDaylight-Win64-Shipping.exe'] },
+    dota2: { id: 'dota2', title: 'Dota 2', category: 'games', domains: ['dota2.com'], apps: ['dota2.exe'] },
+    cs2: { id: 'cs2', title: 'Counter-Strike 2', category: 'games', domains: ['counter-strike.net'], apps: ['cs2.exe'] },
+    fortnite: { id: 'fortnite', title: 'Fortnite', category: 'games', domains: ['fortnite.com'], apps: ['FortniteClient-Win64-Shipping.exe'] },
+    apex: { id: 'apex', title: 'Apex Legends', category: 'games', domains: ['apexlegends.com'], apps: ['r5apex.exe'] },
+    warframe: { id: 'warframe', title: 'Warframe', category: 'games', domains: ['warframe.com'], apps: ['Warframe.x64.exe'] },
+    warthunder: { id: 'warthunder', title: 'War Thunder', category: 'games', domains: ['warthunder.com'], apps: ['aces.exe'] },
+    valorant: { id: 'valorant', title: 'VALORANT', category: 'games', domains: ['playvalorant.com'], apps: ['VALORANT-Win64-Shipping.exe'] },
+    minecraft: { id: 'minecraft', title: 'Minecraft', category: 'games', domains: ['minecraft.net', 'mojang.com'] },
+    wot: { id: 'wot', title: 'World of Tanks', category: 'games', domains: ['worldoftanks.eu', 'worldoftanks.com'] },
+    signal: { id: 'signal', title: 'Signal', category: 'messaging', domains: ['signal.org'] },
+    slack: { id: 'slack', title: 'Slack', category: 'messaging', domains: ['slack.com', 'slack-edge.com', 'slack-msgs.com'] },
+    zoom: { id: 'zoom', title: 'Zoom', category: 'messaging', domains: ['zoom.us', 'zoomcdn.net'] },
+    gitlab: { id: 'gitlab', title: 'GitLab', category: 'tools', domains: ['gitlab.com', 'gitlab.io'] },
+    npm: { id: 'npm', title: 'npm', category: 'tools', domains: ['npmjs.com', 'npmjs.org'] },
+    docker: { id: 'docker', title: 'Docker Hub', category: 'tools', domains: ['docker.com', 'docker.io'] },
+    dropbox: { id: 'dropbox', title: 'Dropbox', category: 'cloud', domains: ['dropbox.com', 'dropboxapi.com', 'dropboxusercontent.com'] },
+    onedrive: { id: 'onedrive', title: 'OneDrive', category: 'cloud', domains: ['onedrive.live.com', 'onedrive.com'] },
+    gdrive: { id: 'gdrive', title: 'Google Drive', category: 'cloud', domains: ['drive.google.com', 'docs.google.com'] },
+    proton: { id: 'proton', title: 'Proton Mail', category: 'cloud', domains: ['proton.me', 'protonmail.com'] },
+    soundcloud: { id: 'soundcloud', title: 'SoundCloud', category: 'video', domains: ['soundcloud.com', 'sndcdn.com'] },
+    deepl: { id: 'deepl', title: 'DeepL', category: 'tools', domains: ['deepl.com'] },
     figma: { id: 'figma', title: 'Figma', category: 'tools', domains: ['figma.com'] },
     notion: { id: 'notion', title: 'Notion', category: 'tools', domains: ['notion.so', 'notion.site'] },
     canva: { id: 'canva', title: 'Canva', category: 'tools', domains: ['canva.com'] },
@@ -40,14 +63,18 @@ const ZMRoutePresets = (() => {
 
   const groups = {
     social: { title: 'Социальные сети', bundles: ['vk', 'instagram', 'facebook', 'x', 'reddit', 'tiktok', 'pinterest', 'linkedin'] },
-    video: { title: 'Видео и музыка', bundles: ['youtube', 'twitch', 'netflix', 'spotify'] },
-    ai: { title: 'ИИ-сервисы', bundles: ['chatgpt', 'claude', 'gemini', 'deepseek', 'perplexity', 'copilot', 'grok', 'mistral', 'qwen', 'kimi', 'openrouter'] },
-    messaging: { title: 'Общение', bundles: ['discord', 'telegram', 'whatsapp'] },
-    gaming: { title: 'Игры', bundles: ['steam', 'epic', 'roblox'] },
-    tools: { title: 'Работа и инструменты', bundles: ['github', 'huggingface', 'figma', 'notion', 'canva'] },
+    video: { title: 'Видео и музыка', bundles: ['youtube', 'twitch', 'netflix', 'spotify', 'soundcloud'] },
+    ai: { title: 'ИИ-сервисы', bundles: ['chatgpt', 'claude', 'gemini', 'deepseek', 'muse', 'perplexity', 'copilot', 'grok', 'mistral', 'qwen', 'kimi', 'openrouter'] },
+    messaging: { title: 'Общение', bundles: ['discord', 'telegram', 'whatsapp', 'signal', 'slack', 'zoom'] },
+    gaming: { title: 'Игровые платформы', bundles: ['steam', 'epic', 'roblox'] },
+    games: { title: 'Отдельные игры', bundles: ['dbd', 'dota2', 'cs2', 'fortnite', 'apex', 'warframe', 'warthunder', 'valorant', 'minecraft', 'wot'] },
+    cloud: { title: 'Облако и почта', bundles: ['dropbox', 'onedrive', 'gdrive', 'proton'] },
+    tools: { title: 'Работа и инструменты', bundles: ['github', 'huggingface', 'figma', 'notion', 'canva', 'gitlab', 'npm', 'docker', 'deepl'] },
   };
 
   const icons = {
+    grip: '<circle cx="9" cy="5" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="19" r="1"/>',
+    edit: '<path d="m4 20 4.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L4 20Zm10-13 3 3"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.4 2.5 3.5 5.5 3.5 9s-1.1 6.5-3.5 9c-2.4-2.5-3.5-5.5-3.5-9S9.6 5.5 12 3Z"/>',
     app: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="M3.5 8h17M7 6.3h.1m3 0h.1"/>',
     shield: '<path d="M12 3 20 6v5.5c0 4.7-3.1 7.8-8 9.5-4.9-1.7-8-4.8-8-9.5V6z"/><path d="m8.5 12 2.2 2.2 4.8-5"/>',
@@ -86,6 +113,51 @@ const ZMRoutePresets = (() => {
       }
     }
     return result;
+  }
+
+  // Resolve a saved host or executable to its most specific catalog entry.
+  // This also groups subdomains such as gateway.discord.com with Discord.
+  const targetIndex = new Map();
+  for (const [id, bundle] of Object.entries(bundles)) {
+    const meta = { id: bundle.category, title: groups[bundle.category].title, bundle: id, bundleTitle: bundle.title };
+    for (const target of [...bundle.domains, ...(bundle.apps || [])]) {
+      const key = normalizeDomain(target);
+      if (!targetIndex.has(key)) targetIndex.set(key, meta);
+    }
+  }
+  function classifyTarget(value) {
+    let key = normalizeDomain(value);
+    if (!key) return null;
+    if (targetIndex.has(key)) return targetIndex.get(key);
+    if (!isDomain(key)) return null;
+    while (key.includes('.')) {
+      key = key.slice(key.indexOf('.') + 1);
+      if (targetIndex.has(key)) return targetIndex.get(key);
+    }
+    return null;
+  }
+
+  // Process rules cover dynamic game servers. Zapret's domain rules do not
+  // select a process, so only include executable names for VPN or direct.
+  function collectTargets(ids, removed = [], target = 'vpn') {
+    const targets = collectDomains(ids, removed);
+    if (target === 'zapret') return targets;
+    const excluded = new Set(removed.map(normalizeDomain));
+    const selected = new Set();
+    for (const id of ids || []) {
+      if (bundles[id]) selected.add(id);
+      else if (groups[id]) groups[id].bundles.forEach(key => selected.add(key));
+    }
+    const seen = new Set(targets);
+    for (const id of selected) for (const app of bundles[id].apps || []) {
+      const key = normalizeDomain(app);
+      if (key && !excluded.has(key) && !seen.has(key)) { seen.add(key); targets.push(key); }
+    }
+    return targets;
+  }
+
+  function isProcess(value) {
+    return /^[a-z0-9_. -]+\.exe$/i.test(value);
   }
 
   function mergeEntries(existing, domains, previous = existing) {
@@ -144,16 +216,16 @@ const ZMRoutePresets = (() => {
     const conflicts = [], seen = new Set();
     for (const candidate of domains || []) {
       const wanted = normalizeDomain(candidate);
-      if (!isDomain(wanted)) continue;
+      if (!isDomain(wanted) && !isProcess(wanted)) continue;
       for (const bucket of ['vpn', 'direct', 'zapret']) {
         if (bucket === target) continue;
         const entries = buckets && buckets[bucket] || [];
         for (const item of entries) {
           const entry = normalizeDomain(typeof item === 'string' ? item : item.text);
-          if (!isDomain(entry)) continue;
+          if (!isDomain(entry) && !isProcess(entry)) continue;
           let kind = '';
           if (wanted === entry) kind = 'exact';
-          else if (wanted.endsWith('.' + entry) || entry.endsWith('.' + wanted)) kind = 'parent';
+          else if (isDomain(wanted) && isDomain(entry) && (wanted.endsWith('.' + entry) || entry.endsWith('.' + wanted))) kind = 'parent';
           if (!kind) continue;
           const key = `${wanted}\n${bucket}\n${entry}`;
           if (!seen.has(key)) {
@@ -170,6 +242,6 @@ const ZMRoutePresets = (() => {
     return `<svg class="${className}" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.globe}</svg>`;
   }
 
-  return Object.freeze({ bundles, groups, collectDomains, mergeEntries, moveDomains, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
+  return Object.freeze({ bundles, groups, collectDomains, collectTargets, classifyTarget, mergeEntries, moveDomains, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
 })();
 window.ZMRoutePresets = ZMRoutePresets;

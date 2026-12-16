@@ -2,8 +2,12 @@ package web
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -174,41 +178,257 @@ func DirectSet(j *app.Job, on bool) error {
 	return nil
 }
 
-// UninstallAll removes everything and restores the system (router: system_uninstall_panel +
-// removal of every component).
+// UninstallAll reports the in-process cleanup and preparation of a deferred
+// removal, not completion of service/file deletion (the host is still alive).
 func UninstallAll(j *app.Job) error {
-	j.Say("==> Останавливаем маршрутизацию и прокси")
-	routing.Stop()
-	byetube.Shutdown()
-	tg.StopAll()
-	for _, t := range awg.Tunnels() {
-		_ = awg.Stop(t.Name)
-	}
-	j.Say("==> Возвращаем DNS адаптеров")
-	_ = doh.Enable(false)
-	j.Say("==> Останавливаем Zapret и выгружаем WinDivert")
-	osx.StopAll()
-	osx.UnloadWinDivert()
-	j.Say("==> Убираем правила брандмауэра")
-	_, _ = osx.PS(nil, 60*time.Second, `Get-NetFirewallRule -DisplayName 'ZM *' -EA SilentlyContinue | Remove-NetFirewallRule`)
-	j.Say("==> Удаляем ярлык и службу")
-	RemoveShortcut()
+	var base string
 	if !app.Dev {
-		// delete files after the service process exits
-		cmd := exec.Command("cmd.exe", "/c", "ping -n 6 127.0.0.1 >nul & sc.exe delete "+app.ServiceName+" & rmdir /s /q \""+app.Base+"\"")
-		osx.Detach(cmd)
-		_ = cmd.Start()
-		go func() {
-			time.Sleep(2 * time.Second)
-			_ = osx.ServiceStop()
-			os.Exit(0)
-		}()
+		if !app.ServiceMode && !app.ConsoleMode {
+			return fmt.Errorf("удаление доступно из работающей службы или хоста трея; отладочный запуск не поддерживается")
+		}
+		var err error
+		base, err = uninstallBase()
+		if err != nil {
+			return err
+		}
 	}
-	j.Say("==> Готово. Zapret Manager удалён, система возвращена к исходному состоянию")
+	if label, busy := app.BusyJob(j.Name); busy {
+		return fmt.Errorf("перед удалением дождитесь завершения задачи «%s»", label)
+	}
+
+	steps := []uninstallStep{
+		{"Останавливаем маршрутизацию и прокси", func() error {
+			names := []string{"mihomo", "byedpi", "byedpi-test", zapret.ProcName, zapret.Proc2Name}
+			for _, v := range tg.Variants {
+				names = append(names, "tg-"+v.ID)
+			}
+			var stops []uninstallStep
+			for _, name := range names {
+				name := name
+				stops = append(stops, uninstallStep{name, func() error { return osx.ProcStopChecked(name) }})
+			}
+			if err := runUninstallSteps(j.Ctx(), j.Say, stops); err != nil {
+				return err
+			}
+			routing.Stop() // legacy orphan sweep is best-effort
+			tg.StopAll()
+			osx.StopAll()
+			return nil
+		}},
+		{"Останавливаем туннели AmneziaWG", func() error {
+			return uninstallAWGTunnels(j)
+		}},
+		{"Возвращаем PAC и DNS адаптеров", func() error {
+			byetube.Shutdown()
+			// These existing APIs do not expose every restore failure.
+			j.Say("!! Восстановление PAC/DNS выполняется существующими процедурами; все изменения системы не подтверждены")
+			return doh.Enable(false)
+		}},
+		{"Убираем правила брандмауэра", func() error {
+			_, err := osx.PS(j.Ctx(), 60*time.Second, uninstallFirewallScript)
+			return err
+		}},
+		{"Убираем ярлыки", func() error {
+			return removeShortcutChecked(j.Ctx())
+		}},
+		{"Убираем запись автозапуска трея", func() error {
+			err := osx.TrayRunRemove()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}},
+	}
+	if err := runUninstallSteps(j.Ctx(), j.Say, steps); err != nil {
+		return fmt.Errorf("очистка завершилась с ошибками; удаление службы и файлов не запланировано: %w", err)
+	}
+
+	// Do not attempt to unload the driver if the checked process stops failed.
+	if err := runUninstallSteps(j.Ctx(), j.Say, []uninstallStep{
+		{"Выгружаем WinDivert", func() error {
+			_, err := osx.PS(j.Ctx(), 45*time.Second, uninstallDriverScript)
+			return err
+		}},
+	}); err != nil {
+		return fmt.Errorf("отложенное удаление не запланировано: %w", err)
+	}
+	j.Say("!! Остановка неучтённых процессов существующими процедурами не имеет полного подтверждения")
+	if app.Dev {
+		j.Say("==> Проверяемые шаги очистки выполнены в режиме разработки; служба и файлы не удаляются")
+		return nil
+	}
+	if label, busy := app.BusyJob(j.Name); busy {
+		return fmt.Errorf("удаление службы и файлов не запланировано: выполняется задача «%s»", label)
+	}
+	if err := j.Ctx().Err(); err != nil {
+		return err
+	}
+	if err := prepareDeferredUninstall(j, base); err != nil {
+		return fmt.Errorf("очистка выполнена в пределах доступных проверок, отложенное удаление не запланировано: %w", err)
+	}
+	j.Say("==> Проверяемые шаги очистки выполнены; помощник подготовлен. Остановка хоста и удаление службы/файлов отложены и пока не подтверждены")
+	// Cancellation after helper creation must still fail the job, so
+	// the helper cannot receive the grant for a cancelled operation.
+	return j.Ctx().Err()
+}
+
+// Check ownership before any cleanup. An unrelated foreground binary or a
+// stale service path must not initiate removal of the installation directory.
+func uninstallBase() (string, error) {
+	base, err := filepath.Abs(app.Base)
+	if err != nil {
+		return "", err
+	}
+	if base == filepath.VolumeName(base)+string(os.PathSeparator) {
+		return "", fmt.Errorf("не подтверждён каталог установленного приложения")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	active, err := os.Stat(self)
+	if err != nil {
+		return "", err
+	}
+	installed, err := os.Stat(app.ExePath())
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(active, installed) {
+		return "", fmt.Errorf("хост запущен не из установленного файла")
+	}
+	return base, nil
+}
+
+func uninstallAWGTunnels(j *app.Job) error {
+	var owned []string
+	for _, tunnel := range awg.Tunnels() {
+		owned = append(owned, tunnel.Name)
+	}
+	registered := func() ([]string, error) {
+		if app.Dev {
+			return awg.RunningTunnelNames(awg.Tunnels()), nil
+		}
+		if len(owned) == 0 {
+			return nil, nil
+		}
+		out, err := osx.PS(j.Ctx(), 20*time.Second, uninstallTunnelServicesScript)
+		if err != nil {
+			return nil, err
+		}
+		return registeredUninstallTunnels(owned, out), nil
+	}
+	names, err := registered()
+	if err != nil {
+		return err
+	}
+	var stops []uninstallStep
+	for _, name := range names {
+		name := name
+		stops = append(stops, uninstallStep{name, func() error { return awg.Stop(name) }})
+	}
+	if err := runUninstallSteps(j.Ctx(), j.Say, stops); err != nil {
+		return err
+	}
+	left, err := registered()
+	if err != nil {
+		return err
+	}
+	if len(left) != 0 {
+		return fmt.Errorf("службы туннелей остались зарегистрированы: %v", left)
+	}
 	return nil
 }
 
-// RemoveShortcut deletes the desktop shortcut created by the installer.
+// prepareDeferredUninstall starts a worker that is inert until the successful
+// completion of this exact job has been observed. It never waits for the SCM
+// to stop its own service from within that service's job.
+func prepareDeferredUninstall(j *app.Job, base string) error {
+	log, err := os.CreateTemp("", "zapret-manager-uninstall-*.log")
+	if err != nil {
+		return err
+	}
+	logPath := log.Name()
+	// A temporary directory on another volume is also outside the base.
+	if strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(logPath)) {
+		rel, err := filepath.Rel(base, logPath)
+		if err != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+			log.Close()
+			return fmt.Errorf("журнал отложенного удаления должен находиться вне каталога приложения")
+		}
+	}
+
+	serviceMode := app.ServiceMode
+	script := deferredUninstallScript(base, app.ServiceName, os.Getpid(), serviceMode)
+	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeUninstallScript(script))
+	osx.Detach(cmd)
+	cmd.Stdout, cmd.Stderr = log, log
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		log.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		input.Close()
+		log.Close()
+		return err
+	}
+	log.Close() // the worker owns its inherited output handles
+	j.Say("==> Отдельный журнал отложенного удаления: %s", logPath)
+
+	go func() {
+		// Wait for job.finish, then allow status clients a grace period.
+		// A client that loses the connection still cannot infer final success.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := armDeferredUninstall(ctx, func() uninstallJobState {
+			if app.GetJob(j.Name) != j {
+				return uninstallJobState{}
+			}
+			st := app.JobState(j.Name)
+			if app.GetJob(j.Name) != j {
+				return uninstallJobState{}
+			}
+			return uninstallJobState{exists: st.Exists, running: st.Running, failed: st.Failed || st.Interrupted, ended: st.Ended != 0}
+		}, 100*time.Millisecond, 3*time.Second, func() error {
+			if label, busy := app.BusyJob(j.Name); busy {
+				return fmt.Errorf("выполняется задача «%s»", label)
+			}
+			_, err := io.WriteString(input, "uninstall-confirmed\n")
+			if err != nil {
+				return err
+			}
+			if err := input.Close(); err != nil {
+				return err
+			}
+			// The external worker requests SCM stop and checks the result.
+			// Only a tray host uses the in-process orderly exit flag.
+			if !serviceMode {
+				app.RequestExit()
+			}
+			return nil
+		})
+		_ = input.Close() // EOF without the grant makes the worker exit harmlessly.
+		if err != nil {
+			app.Logf("отложенное удаление: %v; журнал %s", err, logPath)
+			appendUninstallLog(logPath, err)
+		}
+		if err := cmd.Wait(); err != nil {
+			app.Logf("помощник удаления: %v; журнал %s", err, logPath)
+		}
+	}()
+	return nil
+}
+
+// RemoveShortcut remains a best-effort compatibility wrapper for callers
+// outside the uninstall job. The job uses the checked version.
 func RemoveShortcut() {
-	_, _ = osx.PS(nil, 20*time.Second, `$p=[Environment]::GetFolderPath('CommonDesktopDirectory'); Remove-Item (Join-Path $p 'Zapret Manager.lnk') -EA SilentlyContinue`)
+	if err := removeShortcutChecked(context.Background()); err != nil {
+		app.Logf("удаление ярлыков: %v", err)
+	}
+}
+
+func removeShortcutChecked(ctx context.Context) error {
+	_, err := osx.PS(ctx, 20*time.Second, uninstallShortcutsScript)
+	return err
 }

@@ -155,6 +155,7 @@ func Handler() http.Handler {
 	sub, _ := fs.Sub(uiFS, "ui")
 	static := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/app-icon/", serveAppIcon)
+	mux.HandleFunc("/appearance-font/", serveCustomFont)
 
 	mux.HandleFunc("/byetube.pac", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
@@ -167,6 +168,19 @@ func Handler() http.Handler {
 			return
 		}
 		skinHandler(w, r)
+	})
+	mux.HandleFunc("/startup-background", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		app.AppearanceMu.Lock()
+		defer app.AppearanceMu.Unlock()
+		serveStartupImage(w, r)
 	})
 	mux.HandleFunc("/appearance-background", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(r) {
@@ -239,7 +253,8 @@ func Handler() http.Handler {
 				return
 			}
 		}
-		res, err := safeCall(r.Context(), h, args)
+		ctx := r.Context()
+		res, err := safeCall(ctx, h, args)
 		if err != nil {
 			app.Logf("api %s: %v", name, err)
 			var conflict *AppearanceConflict
@@ -304,7 +319,8 @@ func Serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("порт %d занят: %v", Port(), err)
 	}
-	srv := &http.Server{Handler: Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: Handler(), ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -328,7 +344,11 @@ func serveIndex(w http.ResponseWriter) {
 	s := app.S()
 	attr := indexThemeAttr(s.Theme) + ` data-app-icon="` + app.NormalizeAppIcon(s.AppIcon) + `"`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(strings.Replace(string(b), `<html lang="ru">`, `<html lang="ru"`+attr+`>`, 1)))
+	html := strings.Replace(string(b), `<html lang="ru">`, `<html lang="ru"`+attr+`>`, 1)
+	if currentStartupImageExtension() != "" {
+		html = strings.Replace(html, "<!-- startup-wallpaper -->", `<img class="startup-wallpaper" alt="" src="/startup-background">`, 1)
+	}
+	_, _ = w.Write([]byte(html))
 }
 
 // Include an explicit marker for auto as well as light/dark. The browser

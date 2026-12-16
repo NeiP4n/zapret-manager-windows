@@ -13,19 +13,20 @@ import (
 // Job is a long-running background operation with a log the UI tails
 // (router: job_start + /tmp/zapret-manager-luci/<job>.log).
 type Job struct {
-	Name     string
-	Label    string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	lines    []string
-	running  bool
-	failed   bool
-	errText  string
-	action   string
-	conflict map[string]string // terminal appearance conflict, read-only snapshot
-	started  time.Time
-	ended    time.Time
+	Name      string
+	Label     string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	lines     []string
+	running   bool
+	failed    bool
+	errText   string
+	resultErr error
+	action    string
+	conflict  map[string]string // terminal appearance conflict, read-only snapshot
+	started   time.Time
+	ended     time.Time
 	// finished makes finish() a once operation (wrapper, recover and the
 	// watchdog race to it). timedOut marks a watchdog force-finish;
 	// goroutineDone is set by the wrapper when fn actually returns — a
@@ -140,10 +141,23 @@ func jobLimitFor(name string) time.Duration {
 
 // StartJob runs fn in the background unless a job with the same name is running.
 func StartJob(name, label string, fn func(j *Job) error) error {
+	_, err := startJob(name, label, fn)
+	return err
+}
+
+// StartJobContext schedules a job independently of the initiating HTTP request.
+func StartJobContext(ctx context.Context, name, label string, fn func(j *Job) error) error {
+	_, err := startJob(name, label, fn)
+	return err
+}
+
+// Return the exact instance so synchronous waiters cannot attach to a
+// successor with the same name.
+func startJob(name, label string, fn func(j *Job) error) (*Job, error) {
 	jobsMu.Lock()
 	if old, ok := jobs[name]; ok && old.busy() {
 		jobsMu.Unlock()
-		return ErrBusy
+		return nil, ErrBusy
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &Job{Name: name, Label: label, ctx: ctx, cancel: cancel, running: true, started: time.Now(), doneCh: make(chan struct{})}
@@ -151,35 +165,28 @@ func StartJob(name, label string, fn func(j *Job) error) error {
 	jobsMu.Unlock()
 	Event("job", label)
 	j.journalStart()
-	go watchJob(j, jobLimitFor(name))
+	// Capture both budgets before starting the goroutine.
+	go watchJob(j, jobLimitFor(name), jobWatchGrace)
 	go func() {
+		var err error
+		returned := false
 		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("внутренний сбой: %v", r)
+			} else if !returned {
+				err = errors.New("операция завершилась без результата")
+			}
+			j.finish(err)
 			j.mu.Lock()
 			j.goroutineDone = true
-			timedOut := j.timedOut
 			j.mu.Unlock()
-			if timedOut {
-				// The watchdog already closed the record; drop it so the
-				// name is free again. Only if the registry still holds
-				// THIS job — a successor may already be registered.
-				jobsMu.Lock()
-				if jobs[name] == j {
-					delete(jobs, name)
-				}
-				jobsMu.Unlock()
-			}
-			if r := recover(); r != nil {
-				j.Say("ОШИБКА: внутренний сбой: %v", r)
-				j.finish(fmt.Errorf("%v", r))
-			}
+			// Retain the terminal record until a successor is registered.
+			// A forced timeout reserves the name until this worker returns.
 		}()
-		err := fn(j)
-		if err != nil {
-			j.Say("ОШИБКА: %v", err)
-		}
-		j.finish(err)
+		err = fn(j)
+		returned = true
 	}()
-	return nil
+	return j, nil
 }
 
 // watchJob is the registry watchdog: at the limit it cancels the job's
@@ -188,7 +195,7 @@ func StartJob(name, label string, fn func(j *Job) error) error {
 // finish. The panel unblocks (BusyJob looks at running), while the name
 // stays taken until the goroutine actually returns. A job that finishes
 // on its own closes doneCh (in finish), which parks the watchdog.
-func watchJob(j *Job, limit time.Duration) {
+func watchJob(j *Job, limit, grace time.Duration) {
 	t := time.NewTimer(limit)
 	defer t.Stop()
 	select {
@@ -197,7 +204,7 @@ func watchJob(j *Job, limit time.Duration) {
 		return
 	}
 	j.cancel()
-	g := time.NewTimer(jobWatchGrace)
+	g := time.NewTimer(grace)
 	defer g.Stop()
 	select {
 	case <-g.C:
@@ -209,11 +216,7 @@ func watchJob(j *Job, limit time.Duration) {
 
 func (j *Job) forceTimeout(limit time.Duration) {
 	msg := fmt.Sprintf("превышено время выполнения (%d мин) — операция прервана", int(limit/time.Minute))
-	j.mu.Lock()
-	j.timedOut = true
-	j.mu.Unlock()
-	j.Say("ОШИБКА: %s", msg)
-	j.finish(errors.New(msg))
+	j.finishWithTimeout(errors.New(msg), true)
 }
 
 // busy reports whether the name is taken: the job is running, or it timed
@@ -224,64 +227,73 @@ func (j *Job) busy() bool {
 	return j.running || (j.timedOut && !j.goroutineDone)
 }
 
-// RunJobSync runs fn as a named job and waits (used by the console menu and scheduled ticks).
+// RunJobSync waits for the registry's terminal outcome, including a panic
+// or a watchdog timeout. It must not depend on fn reaching its return.
 func RunJobSync(name, label string, fn func(j *Job) error, echo func(string)) error {
-	done := make(chan error, 1)
-	err := StartJob(name, label, func(j *Job) error {
-		e := fn(j)
-		done <- e
-		return e
-	})
+	j, err := startJob(name, label, fn)
 	if err != nil {
 		return err
 	}
 	shown := 0
+	flush := func() {
+		if echo != nil {
+			ls := j.linesFrom(shown)
+			for _, l := range ls {
+				echo(l)
+			}
+			shown += len(ls)
+		}
+	}
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
-		case e := <-done:
-			if echo != nil {
-				for _, l := range GetJob(name).linesFrom(shown) {
-					echo(l)
-				}
-			}
-			return e
-		case <-time.After(300 * time.Millisecond):
-			if echo != nil {
-				ls := GetJob(name).linesFrom(shown)
-				for _, l := range ls {
-					echo(l)
-				}
-				shown += len(ls)
-			}
+		case <-j.doneCh:
+			flush()
+			j.mu.Lock()
+			err := j.resultErr
+			j.mu.Unlock()
+			return err
+		case <-ticker.C:
+			flush()
 		}
 	}
 }
 
-// finish completes the job record exactly once: the StartJob wrapper, its
-// recover path and the watchdog race here, the first caller wins and the
-// rest are no-ops. Only the winner emits the event and writes the journal.
+// finish claims the terminal outcome once. Keep the name busy and the
+// record running until its completion has been journaled. Otherwise a
+// newer job can save its start before the old finish overwrites it.
 func (j *Job) finish(err error) bool {
+	return j.finishWithTimeout(err, false)
+}
+
+func (j *Job) finishWithTimeout(err error, timedOut bool) bool {
 	j.mu.Lock()
 	if j.finished {
 		j.mu.Unlock()
 		return false
 	}
 	j.finished = true
-	j.running = false
+	j.timedOut = timedOut
 	j.ended = time.Now()
+	j.resultErr = err
 	if err != nil {
 		j.failed = true
 		j.errText = err.Error()
 	}
 	j.mu.Unlock()
-	close(j.doneCh)
 	if err != nil {
+		j.Say("ОШИБКА: %v", err)
 		Event("job", j.Label+" — ошибка: "+err.Error())
 	} else {
 		Event("job", j.Label+" — готово")
 	}
 	j.journalFinish()
 	j.cancel()
+	j.mu.Lock()
+	j.running = false
+	close(j.doneCh)
+	j.mu.Unlock()
 	return true
 }
 
@@ -297,6 +309,9 @@ func (j *Job) linesFrom(n int) []string {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if n < 0 {
+		n = 0
+	}
 	if n >= len(j.lines) {
 		return nil
 	}

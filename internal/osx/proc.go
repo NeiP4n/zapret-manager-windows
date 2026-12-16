@@ -33,7 +33,7 @@ type ProcSpec struct {
 	OnRelaunchBlocked func(error)
 }
 
-type launchBlockedError struct { err error }
+type launchBlockedError struct{ err error }
 
 func (e *launchBlockedError) Error() string { return e.err.Error() }
 func (e *launchBlockedError) Unwrap() error { return e.err }
@@ -44,6 +44,8 @@ type proc struct {
 	running  bool
 	stopping bool
 	started  time.Time
+	ended    time.Time
+	done     chan struct{} // closed by Wait after publishing the exit
 	restarts int
 	lastErr  string
 	exitCode int
@@ -68,7 +70,7 @@ var (
 func LogPath(name string) string { return app.P("logs", name+".log") }
 
 // ProcStart (re)starts a supervised process.
-func ProcStart(spec ProcSpec) error {
+func ProcStart(spec ProcSpec) (retErr error) {
 	procLifeMu.Lock()
 	defer procLifeMu.Unlock()
 	if err := procStopLocked(spec.Name); err != nil {
@@ -92,7 +94,7 @@ func ProcStart(spec ProcSpec) error {
 	return nil
 }
 
-func (p *proc) launch() error {
+func (p *proc) launch() (retErr error) {
 	if p.spec.BeforeLaunch != nil {
 		if err := p.spec.BeforeLaunch(); err != nil {
 			return &launchBlockedError{err: err}
@@ -102,6 +104,8 @@ func (p *proc) launch() error {
 	if app.Dev && (!app.Exists(p.spec.Exe) || strings.HasSuffix(strings.ToLower(p.spec.Exe), ".exe")) {
 		procMu.Lock()
 		p.running, p.started, p.pid = true, time.Now(), 4242
+		p.ended, p.done = time.Time{}, make(chan struct{})
+		p.exited, p.exitCode = false, 0
 		procMu.Unlock()
 		appendLog(p.spec.Name, "[dev] simulated: "+p.spec.Exe+" "+strings.Join(p.spec.Args, " "))
 		return nil
@@ -124,19 +128,24 @@ func (p *proc) launch() error {
 		}
 		return err
 	}
+	started := time.Now()
 	attachKillOnClose(cmd)
 	procMu.Lock()
-	p.cmd, p.running, p.started, p.pid = cmd, true, time.Now(), cmd.Process.Pid
+	p.cmd, p.running, p.started, p.pid = cmd, true, started, cmd.Process.Pid
 	p.exited, p.exitCode = false, 0
+	done := make(chan struct{})
+	p.ended, p.done = time.Time{}, done
 	procMu.Unlock()
 	go func() {
 		err := cmd.Wait()
+		ended := time.Now()
 		if lf != nil {
 			lf.Close()
 		}
 		procMu.Lock()
 		p.running = false
 		p.exited = true
+		p.ended = ended
 		p.exitCode = 0
 		if err != nil {
 			var ee *exec.ExitError
@@ -149,76 +158,70 @@ func (p *proc) launch() error {
 				p.lastErr = err.Error()
 			}
 		}
+		close(done)
 		procMu.Unlock()
 	}()
 	return nil
 }
 
-// watch restarts a crashed process with growing back-off.
+// watch waits for a real exit notification instead of polling healthy
+// children once a second. Only the exact registered instance may relaunch.
 func (p *proc) watch() {
-	backoff := 2 * time.Second
-	for {
-		select {
-		case <-p.stopCh:
-			return
-		case <-time.After(time.Second):
-		}
-		procMu.Lock()
-		dead := !p.running && !p.stopping
-		quick := time.Since(p.started) < 5*time.Second
-		procMu.Unlock()
-		if !dead {
-			if !quick {
-				backoff = 2 * time.Second
+	runProcWatch(
+		func() (time.Duration, bool) {
+			procMu.Lock()
+			done := p.done
+			procMu.Unlock()
+			if !waitProcExit(p.stopCh, done) {
+				return 0, false
 			}
-			continue
-		}
-		tail := TailLog(p.spec.Name, 3)
-		app.Logf("%s exited: %s | %s", p.spec.Name, p.lastErr, strings.Join(tail, " / "))
-		if !p.spec.Restart {
-			return
-		}
-		select {
-		case <-p.stopCh:
-			return
-		case <-time.After(backoff):
-		}
-		if backoff < 60*time.Second {
-			backoff *= 2
-		}
-		// Relaunch only while this entry is still the registered one
-		// and not being stopped: a replaced entry's process belongs to
-		// its successor, and resurrecting ours would recreate the
-		// two-instance split the lifecycle lock exists to prevent.
-		procLifeMu.Lock()
-		procMu.Lock()
-		own := procs[p.spec.Name] == p && !p.stopping && !p.running
-		if own {
-			p.restarts++
-		}
-		procMu.Unlock()
-		if !own {
-			procLifeMu.Unlock()
-			return
-		}
-		err := p.launch()
-		procLifeMu.Unlock()
-		if err != nil {
+			procMu.Lock()
+			stopping := p.stopping
+			uptime := p.ended.Sub(p.started)
+			lastErr, exitCode := p.lastErr, p.exitCode
+			procMu.Unlock()
+			if stopping {
+				return 0, false
+			}
+			tail := TailLog(p.spec.Name, 3)
+			app.Logf("%s exited (code %d, uptime %s): %s | %s", p.spec.Name, exitCode, uptime.Round(time.Millisecond), lastErr, strings.Join(tail, " / "))
+			return uptime, p.spec.Restart
+		},
+		func(delay time.Duration) bool {
+			app.Logf("%s: повторный запуск через %s", p.spec.Name, delay)
+			return waitProcBackoff(p.stopCh, delay)
+		},
+		func() (bool, error) {
+			procLifeMu.Lock()
+			defer procLifeMu.Unlock()
+			procMu.Lock()
+			own := procs[p.spec.Name] == p && !p.stopping && !p.running
+			if own {
+				p.restarts++
+			}
+			procMu.Unlock()
+			if !own {
+				return false, nil
+			}
+			return true, p.launch()
+		},
+		func(err error) bool {
 			procMu.Lock()
 			p.lastErr = err.Error()
 			procMu.Unlock()
 			var blocked *launchBlockedError
 			if errors.As(err, &blocked) {
-				// Do not resurrect old arguments after a policy failure.
-				// Only an explicit start with newly validated args may recover.
+				// The callback runs outside both lifecycle locks.
 				app.Logf("%s: автоперезапуск запрещён: %v", p.spec.Name, err)
 				if p.spec.OnRelaunchBlocked != nil {
 					p.spec.OnRelaunchBlocked(err)
 				}
-				return
+				return false
 			}
-		}
-	}
+			app.Logf("%s: повторный запуск не удался: %v", p.spec.Name, err)
+			return true
+		},
+	)
 }
 
 func ProcStop(name string) {
@@ -230,7 +233,7 @@ func ProcStop(name string) {
 // ProcStopChecked confirms exit of the tracked instance. Keep the
 // stopping entry on error so a replacement cannot overwrite it and
 // later stop/recovery can still address the same instance.
-func ProcStopChecked(name string) error {
+func ProcStopChecked(name string) (retErr error) {
 	procLifeMu.Lock()
 	defer procLifeMu.Unlock()
 	return procStopLocked(name)
@@ -248,7 +251,7 @@ func procStopLocked(name string) error {
 		p.stopping = true
 		close(p.stopCh)
 	}
-	cmd := p.cmd
+	cmd, done := p.cmd, p.done
 	// A simulated instance has no exec.Cmd or Wait goroutine.
 	if !p.running || (app.Dev && cmd == nil && p.pid == 4242) {
 		p.running = false
@@ -267,25 +270,25 @@ func procStopLocked(name string) error {
 
 	killTree(cmd.Process.Pid)
 	killErr := cmd.Process.Kill()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		procMu.Lock()
-		if !p.running {
-			delete(procs, name)
-			procMu.Unlock()
-			app.Logf("stop %s", name)
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			err := errors.Join(fmt.Errorf("%s: завершение процесса не подтверждено за 3 секунды", name), killErr)
-			p.lastErr = err.Error()
-			procMu.Unlock()
-			return err
-		}
-		procMu.Unlock()
-		// cmd.Wait publishes exit under procMu, not procLifeMu.
-		time.Sleep(100 * time.Millisecond)
+	// Wait publishes running=false before closing done. On timeout
+	// recheck the state under the lock so a concurrent exit still wins.
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
+	procMu.Lock()
+	if !p.running {
+		delete(procs, name)
+		procMu.Unlock()
+		app.Logf("stop %s", name)
+		return nil
+	}
+	err := errors.Join(fmt.Errorf("%s: завершение процесса не подтверждено за 3 секунды", name), killErr)
+	p.lastErr = err.Error()
+	procMu.Unlock()
+	return err
 }
 
 type ProcState struct {

@@ -295,12 +295,48 @@ func hasProtectedProcess(bk VPNBuckets) bool {
 	return directProc || vpnProc
 }
 
-// Packet filters cannot distinguish a PROCESS-NAME or a redir-host
+func protectedProcessDescription(bk VPNBuckets) string {
+	var groups []string
+	for _, group := range []struct{ label, list, target string }{
+		{"Напрямую", bk.Direct, "DIRECT"}, {"Через VPN", bk.VPN, "VPN"},
+	} {
+		rules, _ := bucketRules(group.list, group.target)
+		var names []string
+		for _, rule := range rules {
+			parts := strings.Split(rule, ",")
+			if len(parts) >= 2 && parts[0] == "PROCESS-NAME" {
+				names = append(names, parts[1])
+			}
+		}
+		if len(names) > 0 {
+			if len(names) > 3 {
+				names = append(names[:3], "…")
+			}
+			groups = append(groups, "«"+group.label+"»: "+strings.Join(names, ", "))
+		}
+	}
+	return strings.Join(groups, "; ")
+}
+
+// A VPN process rule can be enforced by the managed Mihomo TUN. Its
+// encrypted transport and fake-IP range are excluded from winws separately.
+// Direct process rules still cannot be enforced by an address-only filter.
+func managedVPNProcessProtection(c Config) bool {
+	if c.mode() != "generated" || c.DNSMode == "redir-host" || c.TrafficMode == TrafficModeDirect {
+		return false
+	}
+	bk := c.activeBuckets()
+	_, direct := bucketRules(bk.Direct, "DIRECT")
+	_, vpn := bucketRules(bk.VPN, "VPN")
+	return vpn && !direct
+}
+
+// Packet filters cannot distinguish a DIRECT PROCESS-NAME or a redir-host
 // TUN leg from the same real destination on the direct interface.
 func zapretPolicyConstraint(c Config) error {
 	bk := c.activeBuckets()
-	if hasProtectedProcess(bk) {
-		return fmt.Errorf("Zapret остановлен: исключение PROCESS-NAME в списках «Напрямую»/«Через VPN» нельзя точно применить в winws")
+	if hasProtectedProcess(bk) && !managedVPNProcessProtection(c) {
+		return fmt.Errorf("Zapret остановлен. Правила приложений (PROCESS-NAME) нельзя точно применить в winws. Проверьте %s в «VPN и маршруты». Для маршрута через VPN нужен управляемый Mihomo с fake-ip. Прямое исключение требует доменов или IP вместо правила приложения", protectedProcessDescription(bk))
 	}
 	if c.mode() == "mixomo" {
 		return fmt.Errorf("Zapret остановлен: правила Mixomo не позволяют гарантировать исключение VPN-трафика")

@@ -13,7 +13,7 @@ function fixture(initial = 'classic') {
   const calls = [];
   let saved = initial, fail = false, release;
   const context = vm.createContext({ document:{
-    documentElement:root, getElementById:id=>id==='appLogo'?logo:favicon, createElement:()=>({}), querySelectorAll:()=>buttons,
+    documentElement:root, getElementById:id=>id==='appLogo'?logo:id==='appFavicon'?favicon:null, createElement:()=>({}), querySelectorAll:()=>buttons,
   }, ZM:{
     async call(cmd,args){calls.push([cmd,args.id]); if(fail)return null; saved=args.id; return {job:'app_icon'};},
     async api(cmd){calls.push([cmd]);return {app_icon:saved};}, toast(){},
@@ -23,13 +23,16 @@ function fixture(initial = 'classic') {
 }
 test('saved alternate updates both surfaces; classic restores original',()=>{
   const f=fixture('blue');
-  assert.equal(f.logo.children[0].src,'/app-icon/blue.ico');
-  assert.equal(f.favicon.href,'/app-icon/blue.ico');
+  assert.equal(f.logo.children[0].src,'/app-icon/blue.png');
+  assert.equal(f.favicon.href,'/app-icon/blue.png');
   f.api.apply('graphite');
-  assert.equal(f.logo.children[0].src,'/app-icon/graphite.ico');
-  assert.equal(f.favicon.href,'/app-icon/graphite.ico');
+  assert.equal(f.logo.children[0].src,'/app-icon/graphite.png');
+  assert.equal(f.favicon.href,'/app-icon/graphite.png');
   f.api.apply('classic');
-  assert.equal(f.logo.text,'Z');assert.equal(f.logo.children.length,0);assert.equal(f.favicon.href,'original-data-uri');
+  assert.equal(f.logo.children[0].src,'/app-icon/classic.png?accent=%23e99b80');
+  assert.equal(f.favicon.href,f.logo.children[0].src);
+  f.api.setPalette({accent:'#12ab34'},'dark');
+  assert.equal(f.favicon.href,'/app-icon/classic.png?accent=%2312ab34');
 });
 test('selection uses API, reads committed choice and updates controls',async()=>{
   const f=fixture();
@@ -45,7 +48,7 @@ test('failed update keeps saved selection',async()=>{
   const f=fixture('graphite');f.fail();
   assert.equal(await f.api.choose('blue'),false);
   assert.equal(f.root.dataset.appIcon,'graphite');
-  assert.equal(f.favicon.href,'/app-icon/graphite.ico');
+  assert.equal(f.favicon.href,'/app-icon/graphite.png');
 });
 test('production UI is wired to selector and status',()=>{
   const read=name=>fs.readFileSync(path.join(__dirname,'../ui',name),'utf8');

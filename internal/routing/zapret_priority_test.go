@@ -14,7 +14,7 @@ func TestZapretExplicitPriorityAcrossManagedModes(t *testing.T) {
 	for _, mode := range []string{TrafficModeVPN, TrafficModeZapret, ""} {
 		c := Config{TrafficMode: mode, DNSMode: "fake-ip"}
 		c.VPN.Buckets = VPNBuckets{
-			VPN: "example.com\n203.0.113.0/24\n2001:db8::/32\nvpn-only.example.net\nshared.example.net\npaused.example.net",
+			VPN:    "example.com\n203.0.113.0/24\n2001:db8::/32\nvpn-only.example.net\nshared.example.net\npaused.example.net",
 			Direct: "skip.zap.example.com\n203.0.113.16/28\nshared.example.net",
 			Zapret: "zap.example.com\n203.0.113.0/26\n2001:db8:1::/48\napp.exe\npaused.example.net\nskip.zap.example.com",
 		}
@@ -97,11 +97,11 @@ func TestZapretPriorityRespectsUnsupportedPolicies(t *testing.T) {
 		t.Fatal("supported overlap should be promoted and removed from VPN exclusions")
 	}
 	for name, modify := range map[string]func(*Config){
-		"redir-host": func(c *Config) { c.DNSMode = "redir-host" },
-		"mixomo": func(c *Config) { c.Mixomo.Enabled = true },
+		"redir-host":     func(c *Config) { c.DNSMode = "redir-host" },
+		"mixomo":         func(c *Config) { c.Mixomo.Enabled = true },
 		"direct process": func(c *Config) { c.VPN.Buckets.Direct = "app.exe" },
-		"vpn process": func(c *Config) { c.VPN.Buckets.VPN += "\napp.exe" },
-		"direct mode": func(c *Config) { c.TrafficMode = TrafficModeDirect },
+		"vpn process":    func(c *Config) { c.VPN.Buckets.VPN += "\napp.exe" },
+		"direct mode":    func(c *Config) { c.TrafficMode = TrafficModeDirect },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := c
@@ -122,7 +122,7 @@ func TestVPNZapretScopePriorityRules(t *testing.T) {
 	t.Cleanup(func() { _ = save(old) })
 	c := Config{TrafficMode: TrafficModeVPN, DNSMode: "fake-ip"}
 	c.VPN.Buckets = VPNBuckets{
-		VPN: "example.com\n203.0.113.0/24\n2001:db8::/32\nvpn-only.example.net\n203.0.114.0/24\nboth-only.example.net",
+		VPN:    "example.com\n203.0.113.0/24\n2001:db8::/32\nvpn-only.example.net\n203.0.114.0/24\nboth-only.example.net",
 		Direct: "skip.example.com\n203.0.113.128/25\nboth-only.example.net",
 		Zapret: "example.com\n203.0.113.0/24\n2001:db8::/32\napp.exe\npaused.example.net\nskip.example.com",
 	}
@@ -152,7 +152,7 @@ func TestVPNZapretScopePriorityRules(t *testing.T) {
 		"www.example.com": "Zapret", "skip.example.com": "напрямую",
 		"203.0.113.7": "Zapret", "203.0.113.150": "напрямую",
 		"both-only.example.net": "BLOCK",
-		"2001:db8::1": "Zapret", "paused.example.net": "BLOCK",
+		"2001:db8::1":           "Zapret", "paused.example.net": "BLOCK",
 		"vpn-only.example.net": "BLOCK", "203.0.114.1": "BLOCK",
 		"default.example.net": "BLOCK",
 	} {
@@ -189,14 +189,14 @@ func TestVPNZapretScopePriorityConstraints(t *testing.T) {
 		t.Fatalf("simple priority: %v", rules)
 	}
 	for name, modify := range map[string]func(*Config){
-		"redir-host": func(c *Config) { c.DNSMode = "redir-host" },
-		"mixomo": func(c *Config) { c.Mixomo.Enabled = true },
+		"redir-host":     func(c *Config) { c.DNSMode = "redir-host" },
+		"mixomo":         func(c *Config) { c.Mixomo.Enabled = true },
 		"direct process": func(c *Config) { c.VPN.Buckets.Direct = "app.exe" },
-		"vpn process": func(c *Config) { c.VPN.Buckets.VPN += "\napp.exe" },
-		"direct mode": func(c *Config) { c.TrafficMode = TrafficModeDirect },
-		"off row": func(c *Config) { c.VPN.BucketsOff.Zapret = "example.com" },
-		"empty bucket": func(c *Config) { c.VPN.Buckets.Zapret = "" },
-		"process only": func(c *Config) { c.VPN.Buckets.Zapret = "app.exe" },
+		"vpn process":    func(c *Config) { c.VPN.Buckets.VPN += "\napp.exe" },
+		"direct mode":    func(c *Config) { c.TrafficMode = TrafficModeDirect },
+		"off row":        func(c *Config) { c.VPN.BucketsOff.Zapret = "example.com" },
+		"empty bucket":   func(c *Config) { c.VPN.Buckets.Zapret = "" },
+		"process only":   func(c *Config) { c.VPN.Buckets.Zapret = "app.exe" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := c
@@ -216,9 +216,14 @@ func TestVPNZapretScopePriorityConstraints(t *testing.T) {
 			if !strings.Contains(bucketHostExcludeContent(cfg), "example.com\n") {
 				t.Fatal("inactive or unsupported scope removed VPN exclusion")
 			}
-			if name == "direct process" || name == "vpn process" || name == "redir-host" || name == "mixomo" {
+			if name == "direct process" || name == "redir-host" || name == "mixomo" {
 				if err := zapretPolicyConstraint(cfg); err == nil {
 					t.Fatal("unsupported policy must still refuse Zapret")
+				}
+			}
+			if name == "vpn process" {
+				if err := zapretPolicyConstraint(cfg); err != nil {
+					t.Fatal(err)
 				}
 			}
 		})

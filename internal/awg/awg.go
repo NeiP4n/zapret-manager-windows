@@ -150,7 +150,13 @@ func field(conf, key string) string {
 	return ""
 }
 
-func Tunnels() []Tunnel {
+// Tunnels reads current handshakes for operations that require fresh state.
+func Tunnels() []Tunnel { return tunnels(handshake) }
+
+// StatusTunnels rate-limits the external handshake command used by the dashboard.
+func StatusTunnels() []Tunnel { return tunnels(statusHandshakes.get) }
+
+func tunnels(readHandshake func(string) int64) []Tunnel {
 	files, _ := filepath.Glob(filepath.Join(Dir(), "*.conf"))
 	sort.Strings(files)
 	var out []Tunnel
@@ -162,7 +168,7 @@ func Tunnels() []Tunnel {
 		t.FullRoute = strings.Contains(t.Allowed, "0.0.0.0/0")
 		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devUp[name])
 		if t.Running {
-			t.Handshake = handshake(name)
+			t.Handshake = readHandshake(name)
 		}
 		out = append(out, t)
 	}
@@ -215,7 +221,9 @@ func SaveConf(name, conf string) error {
 	return nil
 }
 
-func Start(name string) error {
+func Start(name string) (retErr error) {
+	statusHandshakes.forget(name)
+	defer statusHandshakes.forget(name)
 	if app.S().DirectAll {
 		return app.ErrDirectAll
 	}
@@ -241,7 +249,9 @@ func Start(name string) error {
 	return nil
 }
 
-func Stop(name string) error {
+func Stop(name string) (retErr error) {
+	statusHandshakes.forget(name)
+	defer statusHandshakes.forget(name)
 	if app.Dev {
 		devUp[name] = false
 		return nil
@@ -603,6 +613,6 @@ type StatusInfo struct {
 }
 
 func Status() StatusInfo {
-	return StatusInfo{Client: ClientInstalled(), Tunnels: Tunnels(), Warp: app.Exists(WarpConf()),
+	return StatusInfo{Client: ClientInstalled(), Tunnels: StatusTunnels(), Warp: app.Exists(WarpConf()),
 		Endpoints: Endpoints, I1Kinds: I1Kinds, Dir: Dir(), Fix: FixStatus()}
 }

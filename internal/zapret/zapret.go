@@ -270,7 +270,7 @@ func absPathArg(a string) string {
 }
 
 // Restart applies the configuration: (re)start winws if enabled, otherwise stop it.
-func Restart() error {
+func Restart() (retErr error) {
 	routingPolicyStartMu.Lock()
 	defer routingPolicyStartMu.Unlock()
 	return restartLocked()
@@ -278,24 +278,20 @@ func Restart() error {
 
 func restartLocked() error {
 	if err := CheckSavedCompatibility(); err != nil {
-		stopBoth()
-		return err
+		return errors.Join(err, stopBothChecked())
 	}
 	if app.S().DirectAll { // «Всё напрямую» (П11): settings stay, the process doesn't
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
 	}
 	if !Installed() {
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
 	}
 	SyncPorts() // router: _zp_sync inside zapret_restart — ports follow the strategy
 	if !app.S().ZapretEnabled {
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
 	}
 	if err := checkLaunchPolicy(); err != nil {
-		stopErr := osx.ProcStopChecked(ProcName)
+		stopErr := stopRestartProcess(ProcName)
 		if errors.Is(err, errScopeEmpty) || errors.Is(err, errDirectTrafficMode) {
 			return stopErr
 		}
@@ -304,32 +300,31 @@ func restartLocked() error {
 	}
 	args, err := BuildArgs()
 	if err != nil {
-		osx.ProcStop(ProcName)
+		stopErr := stopRestartProcess(ProcName)
 		if errors.Is(err, errScopeEmpty) {
 			// A scoped mode with no eligible destinations is a normal pause.
-			return nil
+			return stopErr
 		}
 		stopOnPolicyFailure(err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	if err := validateArgs(args); err != nil {
 		// Never keep the previous strategy after a failed apply.
-		osx.ProcStop(ProcName)
+		stopErr := stopRestartProcess(ProcName)
 		app.Logf("winws не запущен: %v", err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	err = startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true}, false))
 	if err != nil {
-		osx.ProcStop(ProcName)
+		stopErr := stopRestartProcess(ProcName)
 		stopOnPolicyFailure(err)
-		return err
+		return errors.Join(err, stopErr)
 	}
 	if err == nil {
 		time.Sleep(700 * time.Millisecond)
 		if st := osx.ProcStatus(ProcName); !st.Running && !app.Dev {
 			err := crashErr("winws", "zapret", ProcName, WinwsExe())
-			osx.ProcStop(ProcName)
-			return err
+			return errors.Join(err, stopRestartProcess(ProcName))
 		}
 	}
 	return err

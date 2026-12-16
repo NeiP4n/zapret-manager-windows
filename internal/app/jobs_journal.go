@@ -141,6 +141,9 @@ func journalLines(name string, from int) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
+	if from < 0 {
+		from = 0
+	}
 	if from >= len(rec.Lines) {
 		return nil, true
 	}

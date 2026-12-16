@@ -1,0 +1,133 @@
+// Release regressions: the actual embedded UI, with a fake backend only.
+import assert from 'node:assert/strict';
+
+export async function runReleaseRegressions({rpc,evaluate}) {
+  const size=width=>rpc('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+  const run=fn=>evaluate('('+fn.toString()+')()');
+  const failures=[];
+  async function check(id,fn,verify) {
+    try {const result=await run(fn);verify(result);console.log('PASS release '+id);}
+    catch(e){failures.push(id+': '+e.message);console.error('FAIL release '+id+': '+e.message);}
+  }
+  await size(1280);
+  await check('B-004 bounded API reads and writes, no automatic replay',async()=>{
+    const original=window.fetch,timeout=AbortSignal.timeout,seen={},budgets=[];
+    const cmds=['status','vpn_status','job_status','log_tail','monitor_snapshot','ping_overlay_probe','self_check','awg_status','doh_status','hosts_status','system_status','rt_status','zapret_status','vpn_apps','ping_overlay_set','vpn_buckets'];
+    AbortSignal.timeout=ms=>{budgets.push(ms);return timeout.call(AbortSignal,30);};
+    try {
+      window.fetch=(url,opts)=>new Promise((resolve,reject)=>{
+        const cmd=String(url).split('/').pop(),v=seen[cmd]||={attempts:0,aborted:false};v.attempts++;
+        opts.signal?.addEventListener('abort',()=>{v.aborted=true;reject(opts.signal.reason);},{once:true});
+        setTimeout(()=>resolve(new Response('{}')),100);
+      });
+      const results=await Promise.allSettled(cmds.map(c=>ZM.api(c,{})));
+      return {seen,budgets,rejected:results.filter(x=>x.status==='rejected').length};
+    }finally{window.fetch=original;AbortSignal.timeout=timeout;}
+  },r=>{assert.equal(r.rejected,16,JSON.stringify(r));assert.equal(Object.keys(r.seen).length,16);assert.ok(Object.values(r.seen).every(v=>v.aborted&&v.attempts===1),JSON.stringify(r));assert.ok(r.budgets.every(n=>n>0&&Number.isFinite(n)));});
+  await check('B-005 cancel old VPN polling on navigation',async()=>{
+    const orig=window.fetch,results=[];
+    const response=b=>new Response(JSON.stringify({installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{vpn:b},buckets_off:{},subs:[]}));
+    try{
+      for(const id of ['vpn','simple']){
+        ZM.uiMode=id==='simple'?'simple':'advanced';await ZM.go(id);
+        let oldResolve,oldSignal,calls=0;
+        window.fetch=(url,opts)=>String(url).endsWith('/vpn_status')?(oldSignal=opts.signal,new Promise(r=>oldResolve=r)):orig(url,opts);
+        ZM.pages[id].live();await Promise.resolve();
+        window.fetch=orig;await ZM.go('system');
+        const aborted=oldSignal?.aborted===true;
+        await ZM.go(id);
+        window.fetch=(url,opts)=>String(url).endsWith('/vpn_status')?(calls++,Promise.resolve(response('new.example'))):orig(url,opts);
+        ZM.pages[id].live();await new Promise(r=>setTimeout(r,50));
+        const count=calls;
+        oldResolve?.(response('stale.example'));await new Promise(r=>setTimeout(r,30));
+        results.push({id,aborted,count,stale:document.getElementById('page').innerText.includes('stale.example')});
+        window.fetch=orig;await ZM.go('system');
+      }
+      return results;
+    }finally{window.fetch=orig;}
+  },r=>{assert.equal(r.length,2);for(const v of r){assert.ok(v.aborted,JSON.stringify(v));assert.equal(v.count,1,JSON.stringify(v));assert.equal(v.stale,false,JSON.stringify(v));}});
+  await check('B-006 VPN summary and diagram use same fresh state',async()=>{
+    const original=ZM.api.bind(ZM),results=[];
+    try{
+      for(const mode of ['simple','advanced']){
+        ZM.uiMode=mode;const st={installed:true,enabled:true,running:true,ready:false,nodes:[{name:'T',bad:false}],buckets:{vpn:'audit.example'},buckets_off:{},subs:[],active_label:'T'};
+        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve({...st}):original(c,a,o);await ZM.go('vpn');
+        const sel=mode==='simple'?'.zm-simple-status-copy':'#vpnTop';
+        const initial=document.querySelector(sel)?.innerText;
+        const toggle=document.getElementById('vpnOn');toggle?.focus();
+        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve({...st,ready:true,active_label:'Fresh'}):original(c,a,o);
+        ZM.pages.vpn.live();await new Promise(r=>setTimeout(r,50));
+        results.push({mode,initial,after:document.querySelector(sel)?.innerText,flow:document.getElementById('vpnRouteFlow').innerText,focus:document.activeElement===toggle});
+      }return results;
+    }finally{ZM.api=original;}
+  },r=>{for(const v of r){assert.notEqual(v.after,v.initial,JSON.stringify(v));assert.match(v.after,/Fresh/);assert.match(v.flow,/VPN готов/);assert.ok(v.focus,JSON.stringify(v));}});
+  await check('B-006 VPN mode transitions clear obsolete status warnings',async()=>{
+    const original=ZM.api.bind(ZM),results=[];
+    try{
+      for(const mode of ['simple','advanced']){
+        ZM.uiMode=mode;
+        let st={installed:true,enabled:true,running:true,ready:true,direct_all:true,traffic_mode:'',nodes:[{name:'T',bad:false}],buckets:{vpn:'audit.example'},buckets_off:{},subs:[],active_label:'Fresh'};
+        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve({...st}):original(c,a,o);await ZM.go('vpn');
+        const read=()=>({summary:document.querySelector(mode==='simple'?'.vpn-summary-stack':'#vpnTop')?.innerText,flow:document.getElementById('vpnRouteFlow')?.innerText});
+        const directAll=read();
+        st={...st,direct_all:false};await ZM.pages.vpn.live();
+        const normal=read();
+        st={...st,traffic_mode:'direct'};await ZM.pages.vpn.live();
+        const direct=read();
+        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.reject(Error('offline')):original(c,a,o);await ZM.pages.vpn.live();
+        const unavailable=read();
+        results.push({mode,directAll,normal,direct,unavailable});
+      }return results;
+    }finally{ZM.api=original;}
+  },r=>{for(const v of r){
+    assert.match(v.directAll.summary,/Всё напрямую/);
+    assert.match(v.normal.summary,/VPN готов/);assert.match(v.normal.flow,/VPN готов/);
+    assert.doesNotMatch(v.normal.summary,/Всё напрямую/);
+    assert.match(v.direct.summary,/Режим напрямую/);assert.match(v.direct.flow,/Режим напрямую/);
+    assert.doesNotMatch(v.direct.summary,/VPN готов/);
+    assert.match(v.unavailable.summary,/Состояние недоступно/);assert.match(v.unavailable.flow,/Состояние недоступно/);
+  }});
+  await check('B-007 keyboard move preserves focus on relocated rule',async()=>{
+    const original=ZM.api.bind(ZM),call=ZM.call.bind(ZM),results=[];
+    try{
+      for(const id of ['vpn','simple']){
+        ZM.uiMode=id==='simple'?'simple':'advanced';
+        let st={installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{vpn:'example.com',direct:'app.exe',zapret:''},buckets_off:{},subs:[]};
+        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve(st):original(c,a,o);
+        ZM.call=async(c,a)=>{if(c==='vpn_buckets'){st={...st,buckets:a.buckets,buckets_off:a.off};return {ok:true};}throw Error('unexpected command '+c);};
+        await ZM.go(id);
+        const h=document.querySelector('[data-route-entry][data-bucket="vpn"] [data-route-handle]');h.focus();
+        const label=h.getAttribute('aria-label');h.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+        await new Promise(r=>setTimeout(r,150));
+        const active=document.activeElement,entry=active?.closest('[data-route-entry]');
+        results.push({id,bucket:entry?.dataset.bucket,label:active?.getAttribute('aria-label'),expected:label});
+      }return results;
+    }finally{ZM.api=original;ZM.call=call;}
+  },r=>{for(const v of r){assert.equal(v.bucket,'direct',JSON.stringify(v));assert.equal(v.label,v.expected);}});
+  await check('B-008 primary button has legible user accent contrast',async()=>{
+    ZM.uiMode='advanced';await ZM.go('system');ZM.applyTheme('dark');
+    const button=document.createElement('button');button.className='btn pri';button.textContent='Audit';document.getElementById('page').append(button);
+    const l=s=>s.match(/\d+(?:\.\d+)?/g).slice(0,3).map(Number).map(x=>x/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0);
+    const out=[];try{for(const accent of ['#808080','#777777','#000000','#ffffff','#bb3300','#e99b80']){ZM.applyPalette({accent,media:'',font_size:14});const c=getComputedStyle(button),a=l(c.color),b=l(c.backgroundColor);out.push({accent,ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)});}return out;}finally{button.remove();ZM.applyPalette({});}
+  },r=>{for(const v of r)assert.ok(v.ratio>=4.5,JSON.stringify(v));});
+  await size(320);
+  await check('B-009 AWG buttons fit large typography on narrow viewport',async()=>{
+    ZM.uiMode='advanced';await ZM.go('awg');
+    const paint=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    ZM.applyPalette({font_size:24,line_height:200,letter_spacing:5,block_layout:'adaptive',media:''});await paint();
+    const p=document.getElementById('page'),r={width:p.clientWidth,scroll:p.scrollWidth};ZM.applyPalette({});return r;
+  },r=>assert.ok(r.scroll<=r.width+1,JSON.stringify(r)));
+  await size(1280);
+  await check('B-010 DoH visual card order matches DOM in both themes and every layout',async()=>{
+    const out=[],paint=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    ZM.uiMode='advanced';
+    for(const theme of ['dark','light']){ZM.applyTheme(theme);for(const density of ['adaptive','compact','stretch']){
+      ZM.applyPalette({font_size:14,line_height:150,letter_spacing:0,block_layout:density,media:''});await ZM.go('doh');await paint();
+      const cards=[...document.querySelectorAll('#page .zm-card')],a=cards.find(e=>e.querySelector('h3')?.textContent.includes('Если сервер перестал отвечать')),b=cards.find(e=>e.querySelector('h3')?.textContent.includes('Сетевые адаптеры'));
+      out.push({theme,density,found:!!a&&!!b,domOrder:a&&b?cards.indexOf(a)<cards.indexOf(b):null,dy:a&&b?b.getBoundingClientRect().top-a.getBoundingClientRect().top:null,flow:getComputedStyle(document.getElementById('page')).gridAutoFlow});
+    }}
+    ZM.applyTheme('dark');ZM.applyPalette({});return out;
+  },r=>{for(const v of r){assert.ok(v.found&&v.domOrder,JSON.stringify(v));assert.ok(v.dy>=-1,JSON.stringify(v));assert.ok(!v.flow.includes('dense'),JSON.stringify(v));}});
+  await evaluate("ZM.uiMode='advanced'; ZM.go('dash')");
+  if(failures.length)throw Error(failures.join('\n'));
+}

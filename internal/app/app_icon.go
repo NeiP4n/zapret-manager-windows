@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"os"
+	"regexp"
 )
 
 const DefaultAppIcon = "classic"
@@ -16,7 +18,12 @@ var blueAppIcon []byte
 //go:embed icons/graphite.ico
 var graphiteAppIcon []byte
 
+var customIconPattern = regexp.MustCompile("^custom-[0-9a-f]{16}$")
+
 func ValidAppIcon(id string) bool {
+	if customIconPattern.MatchString(id) {
+		return true
+	}
 	return id == DefaultAppIcon || id == "blue" || id == "graphite"
 }
 
@@ -36,6 +43,10 @@ func AppIconBytes(id string) ([]byte, bool) {
 	case "graphite":
 		return graphiteAppIcon, true
 	default:
+		if customIconPattern.MatchString(id) {
+			b, err := os.ReadFile(P("icons", id+".ico"))
+			return b, err == nil && len(b) > 22
+		}
 		return nil, false
 	}
 }
