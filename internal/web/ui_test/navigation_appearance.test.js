@@ -13,9 +13,15 @@ function fixture() {
   const cl = { toggle(){}, add(){}, remove(){}, contains(){return false;} };
   const mk = () => ({ classList:cl, dataset:{}, innerHTML:'', textContent:'', setAttribute(){}, contains(){return false;}, querySelector(){return null;} });
   const elements = {page:mk(), side:mk(), burger:mk(), title:mk(), topJobs:mk(), ver:mk()};
+  const mkProgress = () => {
+    const label = mk();
+    const live = mk();
+    live.querySelector = selector => selector === '.zm-action-progress-label' ? label : null;
+    return live;
+  };
   const messages = [];
   const ctx = vm.createContext({
-    document:{hidden:false,body:{classList:cl},getElementById:id=>elements[id]||null,querySelectorAll:()=>[]},
+    document:{hidden:false,body:{classList:cl,append(node){elements[node.id]=node;}},createElement:mkProgress,getElementById:id=>elements[id]||null,querySelectorAll:()=>[]},
     window:{scrollY:0,scrollTo(){}},
     ZMTheme:{initial:'dark',server:'dark',valid:t=>['dark','light','auto'].includes(t),paint(){}},
     ZMAppIcon:{choices:()=>'',apply(){}},
@@ -81,7 +87,7 @@ test('operations refresh same visit, but not a later visit or a different page (
       zm.page('a',{title:'A',render:async()=>'A'});
       zm.page('b',{title:'B',render:async()=>'B'});
       zm.refresh=async()=>{refreshes++;};zm.pollDash=async()=>{};
-      zm.api=async()=>job?{job:'mock'}:d.promise;zm.queuedJobDialog=()=>d.promise;
+      zm.api=async()=>job?{job:'mock'}:d.promise;zm.watchJobStatus=()=>d.promise;zm.queuedJobDialog=()=>new Promise(()=>{});
       await zm.go('a');const pending=zm.call('mock',{});
       if(navigate!=='none')await zm.go('b');
       if(navigate==='return')await zm.go('a');
