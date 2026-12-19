@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -25,9 +26,37 @@ import (
 // Shutdown waits on it: teardown racing a half-finished boot would make
 // restore and apply fight over the same system settings. Set by Run.
 var bootDoneCh chan struct{}
+var bootMu sync.Mutex
+var shutdownOnce sync.Once
+
+// bootWaitLimit bounds Shutdown's wait for the async boot. A boot wedged
+// on the network must not hang teardown forever: the service stop would
+// be killed mid-restore and leave replaced DNS/PAC behind. Restoring
+// after the limit races a still-applying boot, but a bounded race beats
+// a certain dirty exit.
+var bootWaitLimit = 30 * time.Second
+
+// waitBoot reports whether boot finished within limit. A nil channel
+// (boot never started) counts as finished.
+func waitBoot(done <-chan struct{}, limit time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
 
 // Run starts the panel and all components; it blocks until ctx is cancelled.
 func Run(ctx context.Context) error {
+	if err := app.InitializeUIMode(); err != nil {
+		return err
+	}
 	app.EnsureDirs()
 	secureState()
 	_ = web.Token()
@@ -35,12 +64,18 @@ func Run(ctx context.Context) error {
 	healPreviousExit()
 	settleHostBooks()
 
+	// Restore only strategy data before exposing APIs. The launch
+	// gate remains closed until routing publishes its first policy.
+	zapret.RecoverTest()
+
 	errc := make(chan error, 1)
 	go func() { errc <- web.Serve(ctx) }()
 	go ctl.Serve() // tray control channel (1.3.6) — every host serves it
 
 	bootDone := make(chan struct{})
+	bootMu.Lock()
 	bootDoneCh = bootDone
+	bootMu.Unlock()
 	go func() {
 		defer close(bootDone)
 		boot()
@@ -65,25 +100,35 @@ func boot() {
 			app.Logf("boot panic: %v", r)
 		}
 	}()
-	zapret.RecoverTest()
+	if !app.Dev && (app.ServiceMode || app.ConsoleMode) {
+		defer func() {
+			if err := osx.SyncAppIconShortcuts(); err != nil {
+				app.Logf("shortcut icon: %v", err)
+			}
+		}()
+	}
 	if app.S().DirectAll {
 		// «Всё напрямую» (П11) переживает перезапуск службы: компоненты
 		// остаются выключенными, пока пользователь не выключит режим.
 		app.Logf("«Всё напрямую»: компоненты не запускаются")
+		// Still stop helpers a dirty exit may have left running:
+		// DirectAll means nothing of ours routes traffic.
+		routing.Stop()
+		tg.StopAll()
+		byetube.Shutdown()
+		doh.Shutdown()
 		return
 	}
-	if err := zapret.Restart(); err != nil {
-		app.Logf("zapret: %v", err)
-	}
-	if err := zapret.Restart2(); err != nil {
-		app.Logf("zapret2: %v", err)
-	}
-	if err := doh.Apply(); err != nil {
-		app.Logf("doh: %v", err)
-	}
-	tg.Boot()
-	byetube.Boot()
-	routing.Boot()
+	// Each component is isolated: a panic in one must not leave the
+	// rest unbooted (partial boot with no signal which half applied).
+	safe("boot-doh", func() {
+		if err := doh.Apply(); err != nil {
+			app.Logf("doh: %v", err)
+		}
+	})
+	safe("boot-tg", tg.Boot)
+	safe("boot-byetube", byetube.Boot)
+	safe("boot-routing", routing.Boot)
 }
 
 // settleHostBooks performs the boot accounting of a real host process.
@@ -128,16 +173,30 @@ func healPreviousExit() {
 // last: its presence with a dead owner is how the next boot detects
 // this exit was dirty.
 func Shutdown() {
+	shutdownOnce.Do(shutdown)
+}
+
+func shutdown() {
 	if n := app.CancelAllJobs(); n > 0 {
 		app.Logf("shutdown: отменено фоновых задач: %d", n)
 	}
-	if bootDoneCh != nil {
-		<-bootDoneCh
+	bootMu.Lock()
+	done := bootDoneCh
+	bootMu.Unlock()
+	if !app.WaitJobs(10 * time.Second) {
+		app.Logf("shutdown: jobs did not finish in 10s, restoring anyway")
 	}
+	if !waitBoot(done, bootWaitLimit) {
+		app.Logf("shutdown: boot did not finish in %s, restoring anyway", bootWaitLimit)
+	}
+
 	app.Logf("shutdown")
+	// TUN first: restoring DNS/PAC while Mihomo still intercepts
+	// leaves a window where plain DNS is hijacked by a dying TUN.
+	routing.Stop()
 	byetube.Shutdown()
 	doh.Shutdown()
-	routing.Stop()
+	tg.StopAll()
 	// AmneziaWG tunnels are separate services: nothing stops them by
 	// itself when the host goes down. Since 1.3.7 the stop lives here,
 	// for every host — in 1.3.5/1.3.6 only the console exit path did
@@ -188,8 +247,17 @@ func scheduler(ctx context.Context) {
 					go safe("excl", func() { zapret.ExclTick(ctx) })
 				}
 			}
-			// nightly auto-best (test_auto_tick)
-			if s.AutobestTime != "" && minute == s.AutobestTime && zapret.Installed() && s.ZapretEnabled && !s.DirectAll {
+			// scheduled auto-best: several times and/or every N hours, weekdays
+			abTimes, _ := zapret.ParseAutobestTimes(s.AutobestTimes)
+			if len(abTimes) == 0 && s.AutobestTime != "" {
+				abTimes = []string{s.AutobestTime}
+			}
+			abDays, _ := zapret.ParseAutobestDays(s.AutobestDays)
+			var abLast time.Time
+			if last := zapret.AutoLastGet(); last != nil {
+				abLast = time.Unix(last.At, 0)
+			}
+			if zapret.AutobestDue(now, abTimes, s.AutobestIntervalH, abDays, abLast) && zapret.Installed() && s.ZapretEnabled && !s.DirectAll {
 				if _, busy := app.BusyJob(); !busy {
 					_ = app.StartJob("strategy_test", "Автоподбор стратегии", zapret.AutoBest)
 				}
@@ -209,6 +277,7 @@ func safe(name string, fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			app.Logf("scheduler %s panic: %v", name, r)
+			return
 		}
 	}()
 	fn()

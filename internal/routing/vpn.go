@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -64,6 +65,9 @@ type VPNConfig struct {
 	// BucketWarnings holds the unrecognized lines of the last bucket save
 	// so the page can show them after the apply job finishes.
 	BucketWarnings []string `json:"bucket_warnings,omitempty"`
+	// AutoExclude lists country codes that auto-selection must skip.
+	// Manual server choice is not affected.
+	AutoExclude []string `json:"auto_exclude,omitempty"`
 }
 
 const (
@@ -95,6 +99,15 @@ func loadCache(id string) []ParsedNode {
 	if err := json.Unmarshal([]byte(b), &c); err != nil {
 		return nil
 	}
+	for i := range c.Nodes {
+		if c.Nodes[i].Proxy == nil {
+			continue
+		}
+		if !validServerAddress(fmt.Sprint(c.Nodes[i].Proxy["server"])) {
+			c.Nodes[i].Proxy = nil
+			c.Nodes[i].Bad = "неверный адрес сервера"
+		}
+	}
 	return c.Nodes
 }
 
@@ -122,6 +135,10 @@ func loadAllCaches(c Config) map[string][]ParsedNode {
 // would reject the whole config).
 func groupNames(c Config) (map[string]string, map[string]bool) {
 	used := map[string]bool{"DIRECT": true, "REJECT": true, "GLOBAL": true}
+	if c.astraEnabled() {
+		used[astraName] = true
+		used[datagramName] = true
+	}
 	if c.VPN.Enabled {
 		used[vpnGroup] = true
 		used[vpnAutoGroup] = true
@@ -218,8 +235,20 @@ func activeCfg(c Config, refs []vpnNodeRef) string {
 
 // vpnProxiesGroups builds the proxies + groups fragment for Generate and
 // for the standalone mihomo -t validation of a candidate cache set.
+func autoExcludedSet(c Config) map[string]bool {
+	out := map[string]bool{}
+	for _, raw := range c.VPN.AutoExclude {
+		if code := strings.ToUpper(strings.TrimSpace(raw)); code != "" {
+			out[code] = true
+		}
+	}
+	return out
+}
+
 func vpnProxiesGroups(c Config, caches map[string][]ParsedNode) (proxies []M, groups []M, names []string) {
 	refs := collectFrom(c, caches)
+	excluded := autoExcludedSet(c)
+	var autoNames []string
 	for _, r := range refs {
 		if r.Cfg == "" {
 			continue
@@ -231,14 +260,20 @@ func vpnProxiesGroups(c Config, caches map[string][]ParsedNode) (proxies []M, gr
 		px["name"] = r.Cfg
 		proxies = append(proxies, px)
 		names = append(names, r.Cfg)
+		if !excluded[strings.ToUpper(r.Node.Country.Code)] {
+			autoNames = append(autoNames, r.Cfg)
+		}
 	}
 	if len(names) == 0 {
 		return proxies, nil, names
 	}
+	if len(autoNames) == 0 {
+		autoNames = names // never build an empty url-test group
+	}
 	groups = []M{
-		{"name": vpnAutoGroup, "type": "url-test", "proxies": names,
+		{"name": vpnAutoGroup, "type": "url-test", "proxies": autoNames,
 			"url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "lazy": false},
-		{"name": vpnGroup, "type": "select", "proxies": append(append([]string{vpnAutoGroup}, names...), "DIRECT")},
+		{"name": vpnGroup, "type": "select", "proxies": append([]string{vpnAutoGroup}, names...)},
 	}
 	return proxies, groups, names
 }
@@ -849,6 +884,9 @@ func VPNSubToggle(ctx context.Context, id string, on bool) error {
 // (its settings and config file stay — only the mode flag flips) and says
 // so in the job log.
 func VPNEnable(ctx context.Context, on bool, say func(string, ...any)) error {
+	if Load().Standalone() {
+		return errors.New("сначала отключите самостоятельный режим ASTRA в разделе «Система»")
+	}
 	if on {
 		if !Installed() {
 			return fmt.Errorf("сначала установите Mihomo — кнопка на карточке движка выше")
@@ -856,97 +894,405 @@ func VPNEnable(ctx context.Context, on bool, say func(string, ...any)) error {
 		if app.S().DirectAll {
 			return app.ErrDirectAll
 		}
+		return applyWithPreparation(ctx, Config{}, say, nil, func(ctx context.Context, old Config) (Config, error) {
+			next, err := prepareManualVPNEnable(ctx, old)
+			if err == nil && old.Mixomo.Enabled && say != nil {
+				say("==> Адреса VPN проверены; при применении VPN заменит Mixomo")
+			}
+			return next, err
+		})
 	}
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
-	if on && c.Mixomo.Enabled {
-		c.Mixomo.Enabled = false
-		say("==> Mixomo выключен: у движка один режим, теперь это VPN и секции")
-	}
-	c.VPN.Enabled = on
+	c.VPN.Enabled = false
 	return apply(ctx, c, say)
 }
 
-// VPNSelect stores the chosen node ({sub, name} identity) and applies it
-// to the running engine when there is one. "" selects auto.
-func VPNSelect(cfgName string) error {
-	mu.Lock()
-	c := Load()
-	mu.Unlock()
-	if cfgName == "" || cfgName == vpnAutoGroup {
-		c.VPN.ActiveSub, c.VPN.ActiveName = "", ""
-		mu.Lock()
-		if err := save(c); err != nil {
-			mu.Unlock()
+// The manual selector and background pin restore share a bounded gate.
+// Never hold the routing config mutex across controller I/O: a silent
+// Mihomo must not prevent unrelated settings from being read or saved.
+var vpnSelectionGate = make(chan struct{}, 1)
+var vpnSelectionBudget = 5 * time.Second
+
+// Context-aware controller seam for local regression tests.
+var vpnSelectNode = selectCtx
+
+func lockVPNSelection(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case vpnSelectionGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-vpnSelectionGate
 			return err
-		}
-		mu.Unlock()
-		if c.VPN.Enabled && Status().Running {
-			_ = Select(vpnGroup, vpnAutoGroup)
 		}
 		return nil
 	}
-	for _, r := range collectVPN(c) {
-		if r.Cfg == cfgName {
-			c.VPN.ActiveSub, c.VPN.ActiveName = r.SubID, r.Node.Name
-			mu.Lock()
-			err := save(c)
+}
+
+func unlockVPNSelection() { <-vpnSelectionGate }
+
+// stageSub may hold vpnMu during mihomo config validation. Do not wait
+// for that lock while holding mu: unrelated configuration writes must
+// continue even when subscription validation stalls. Keep the existing
+// mu -> vpnMu lock order, but acquire both without an unbounded wait.
+func lockVPNSelectionConfig(ctx context.Context, needsCache bool) error {
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if mu.TryLock() {
+			if !needsCache || vpnMu.TryLock() {
+				return nil
+			}
 			mu.Unlock()
-			if err != nil {
-				return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+func unlockVPNSelectionConfig(needsCache bool) {
+	if needsCache {
+		vpnMu.Unlock()
+	}
+	mu.Unlock()
+}
+
+// VPNSelect keeps the existing public contract for CLI and panel callers.
+func VPNSelect(cfgName string) error {
+	return VPNSelectContext(context.Background(), cfgName)
+}
+
+// VPNSelectContext serializes persistence and controller application.
+// A request that times out waiting for the gate does not change settings.
+func VPNSelectContext(parent context.Context, cfgName string) (retErr error) {
+	ctx, cancel := context.WithTimeout(parent, vpnSelectionBudget)
+	defer cancel()
+	if err := lockVPNSelection(ctx); err != nil {
+		return fmt.Errorf("не удалось дождаться переключения VPN: %w", err)
+	}
+	defer unlockVPNSelection()
+	automatic := cfgName == "" || cfgName == vpnAutoGroup
+	if automatic {
+		cfgName = vpnAutoGroup
+	}
+
+	// The read/modify/save transaction must use the current config under
+	// mu, not a stale full snapshot captured before another writer.
+	c, err := func() (Config, error) {
+		if err := lockVPNSelectionConfig(ctx, !automatic); err != nil {
+			return Config{}, err
+		}
+		defer unlockVPNSelectionConfig(!automatic)
+		c := Load()
+		if err := ctx.Err(); err != nil {
+			return c, err
+		}
+		if automatic {
+			c.VPN.ActiveSub, c.VPN.ActiveName = "", ""
+		} else {
+			found := false
+			for _, r := range collectFrom(c, loadAllCaches(c)) {
+				if r.Cfg == cfgName && r.Cfg != "" {
+					c.VPN.ActiveSub, c.VPN.ActiveName = r.SubID, r.Node.Name
+					found = true
+					break
+				}
 			}
-			// While the switch is off the stored pair is enough: it is
-			// applied when VPN is enabled, and a running engine may be
-			// serving a Mixomo config with no VPN group to select in.
-			if c.VPN.Enabled && Status().Running {
-				return Select(vpnGroup, cfgName)
+			if !found {
+				return c, fmt.Errorf("сервер не найден — обновите страницу")
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return c, err
+		}
+		return c, save(c)
+	}()
+	if err != nil {
+		return err
+	}
+	if !c.VPN.Enabled || !engineProcRunning() || app.S().DirectAll || c.TrafficMode == TrafficModeDirect {
+		return nil // preference only; never start a stopped/disabled component
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("выбор сохранён, применение не подтверждено: %w", err)
+	}
+	// Status() can trigger a synchronous foreign-policy scan/restart.
+	// Only process liveness is needed here, and all writes use one seam.
+	if err := vpnSelectNode(ctx, vpnGroup, cfgName); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if automatic {
+			return fmt.Errorf("автовыбор сохранён, но не применён: %w", err)
+		}
+		return fmt.Errorf("сервер сохранён, но не применён: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("выбор сохранён, применение не подтверждено: %w", err)
+	}
+	return nil
+}
+
+// restoreVPNPin is the VPN branch of applyPins. Call it instead of the
+// generic retrying pin closure, once per engine startup/recovery.
+// Ignore an obsolete snapshot, and avoid sending a redundant PUT when
+// the controller already has the desired node. No blind write retries.
+func restoreVPNPin(parent context.Context, snapshot Config) error {
+	ctx, cancel := context.WithTimeout(parent, vpnSelectionBudget)
+	defer cancel()
+	if err := lockVPNSelection(ctx); err != nil {
+		return err
+	}
+	defer unlockVPNSelection()
+
+	c := Load()
+	if !snapshot.VPN.Enabled || !c.VPN.Enabled || !engineProcRunning() || app.S().DirectAll || c.TrafficMode == TrafficModeDirect ||
+		c.CtrlPort != snapshot.CtrlPort || c.Secret != snapshot.Secret ||
+		c.VPN.ActiveSub != snapshot.VPN.ActiveSub || c.VPN.ActiveName != snapshot.VPN.ActiveName {
+		return nil
+	}
+	target := vpnAutoGroup
+	if c.VPN.ActiveSub != "" {
+		// The cache lock can be held by subscription validation; wait
+		// only within the selection budget, without holding mu.
+		if err := lockVPNSelectionConfig(ctx, true); err != nil {
+			return err
+		}
+		current := Load()
+		same := current.VPN.Enabled && current.CtrlPort == c.CtrlPort && current.Secret == c.Secret &&
+			current.VPN.ActiveSub == c.VPN.ActiveSub && current.VPN.ActiveName == c.VPN.ActiveName &&
+			current.TrafficMode != TrafficModeDirect
+		if same {
+			c = current
+			if cfg := activeCfg(c, collectFrom(c, loadAllCaches(c))); cfg != "" {
+				target = cfg
+			}
+		}
+		unlockVPNSelectionConfig(true)
+		if !same {
 			return nil
 		}
 	}
-	return fmt.Errorf("сервер не найден — обновите страницу")
+
+	// Check the actual selection first. An inaccessible or malformed
+	// controller is not permission to issue repeated mutating requests.
+	var group struct {
+		Now string `json:"now"`
+	}
+	if err := apiCtx(ctx, "GET", "/proxies/"+url.PathEscape(vpnGroup), nil, &group); err != nil {
+		return err
+	}
+	if group.Now == "" {
+		return fmt.Errorf("контроллер не сообщил текущий выбор VPN")
+	}
+	if group.Now == target {
+		return nil
+	}
+
+	// Settings may change outside this gate (disable, reload, subscription
+	// update). Re-read before the single PUT; never intentionally apply
+	// an obsolete selection or one belonging to a replaced controller.
+	current := Load()
+	if !current.VPN.Enabled || !engineProcRunning() || app.S().DirectAll || current.TrafficMode == TrafficModeDirect ||
+		current.CtrlPort != c.CtrlPort || current.Secret != c.Secret ||
+		current.VPN.ActiveSub != c.VPN.ActiveSub || current.VPN.ActiveName != c.VPN.ActiveName {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := vpnSelectNode(ctx, vpnGroup, target); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // ---------------- ping ----------------
 
 var (
-	pingMu   sync.Mutex
-	pingAt   int64
-	pingRes  map[string]int
-	pingOnce sync.Once
+	pingMu         sync.Mutex
+	pingAt         int64
+	pingRes        map[string]int
+	pingGeneration uint64
+	livePingCancel context.CancelFunc
+)
+
+// engineProcRunning reports whether the mihomo process exists at
+// all. A variable so tests can stub the process table (the pattern
+// of strayPids/killPid in engine.go).
+var engineProcRunning = func() bool { return osx.ProcStatus(procName).Running }
+
+// The ping readiness budget: right after a start the controller
+// needs seconds before /proxies answers, and one attempt gets only
+// the short ctrlTimeout — a single failed attempt is not a stopped
+// engine (the 2026-12-06 panel report). Variables so tests can
+// shrink them (the delayBudget pattern).
+var (
+	pingReadyBudget = 15 * time.Second
+	pingRetryDelay  = 750 * time.Millisecond
 )
 
 // VPNPing delay-tests every VPN node at once through the mihomo
 // controller (it probes the group members in parallel itself).
 func VPNPing() (map[string]int, error) {
-	groups, err := Groups()
+	return VPNPingContext(context.Background())
+}
+
+// VPNPingContext propagates the caller's cancellation all the way to
+// the controller. An older, slower request may not publish stale delays.
+func VPNPingContext(ctx context.Context) (map[string]int, error) {
+	pingMu.Lock()
+	pingGeneration++
+	generation := pingGeneration
+	pingRes, pingAt = nil, 0
+	pingMu.Unlock()
+
+	groups, err := groupsForPingContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+		return nil, err
 	}
-	found := false
+	var found bool
+	nodes := map[string]bool{}
 	for _, g := range groups {
 		if g.Name == vpnGroup {
 			found = true
+		}
+		if g.Name == vpnAutoGroup {
+			for _, n := range g.Nodes {
+				if n.Name != "" {
+					nodes[n.Name] = true
+				}
+			}
 		}
 	}
 	if !found {
 		return nil, fmt.Errorf("группа VPN не запущена — включите VPN и дождитесь запуска движка")
 	}
-	d, err := TestDelay(vpnAutoGroup)
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("нет узлов VPN для проверки")
+	}
+	d, err := TestDelayContext(ctx, vpnAutoGroup)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !engineProcRunning() {
+		return nil, fmt.Errorf("движок остановился во время проверки")
+	}
+	// Missing or nonpositive delays mean that a known node did not respond.
+	// Unknown response keys must not be used to claim a reachable VPN.
+	measured := make(map[string]int, len(nodes))
+	reachable := 0
+	for name := range nodes {
+		if ms := d[name]; ms > 0 {
+			measured[name] = ms
+			reachable++
+		} else {
+			measured[name] = 0
+		}
+	}
 	pingMu.Lock()
-	pingRes, pingAt = d, time.Now().Unix()
-	pingMu.Unlock()
-	return d, nil
+	defer pingMu.Unlock()
+	if generation != pingGeneration {
+		return nil, fmt.Errorf("проверка заменена более новой")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pingRes = make(map[string]int, len(measured))
+	for name, ms := range measured {
+		pingRes[name] = ms
+	}
+	pingAt = time.Now().Unix()
+	if reachable == 0 {
+		return measured, fmt.Errorf("ни один из %d узлов VPN не ответил", len(nodes))
+	}
+	return measured, nil
+}
+
+// groupsForPing polls the controller until it answers or the
+// readiness budget runs out, telling «process is gone» apart from
+// «controller is not answering yet»: any single failed call used to
+// be reported as «движок не запущен» even with mihomo alive and
+// serving traffic (2026-12-06). Only failures that can heal by
+// waiting are retried (1.3.18): a transport error (nobody listening
+// yet) and a 5xx (the API still warming up). A 401/403, another 4xx
+// or an undecodable answer will not heal — the poll returns at
+// once instead of burning the whole budget on a hopeless wait. The
+// budget itself is a context deadline, so an in-flight call is
+// bounded by it too.
+func groupsForPing() ([]Group, error) { return groupsForPingContext(context.Background()) }
+func groupsForPingContext(parent context.Context) ([]Group, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if !engineProcRunning() {
+		return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+	}
+	ctx, cancel := context.WithTimeout(parent, pingReadyBudget)
+	defer cancel()
+	for {
+		groups, err := groupsCtx(ctx)
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		if err == nil {
+			return groups, nil
+		}
+		if !engineProcRunning() {
+			return nil, fmt.Errorf("движок не запущен — включите VPN и дождитесь запуска")
+		}
+		if !pingRetryable(err) {
+			var se *ctrlStatusError
+			if errors.As(err, &se) {
+				return nil, fmt.Errorf("контроллер отклонил запрос: %v", err)
+			}
+			return nil, fmt.Errorf("контроллер вернул непонятный ответ: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("движок запущен, но контроллер не отвечает — подождите несколько секунд и попробуйте ещё раз")
+		case <-time.After(pingRetryDelay):
+		}
+	}
+}
+
+// pingRetryable classifies a controller failure for the readiness
+// poll: transport errors and 5xx statuses may heal while mihomo
+// warms up; everything else (4xx, undecodable answers) is final.
+func pingRetryable(err error) bool {
+	var te *ctrlTransportError
+	if errors.As(err, &te) {
+		return true
+	}
+	var se *ctrlStatusError
+	if errors.As(err, &se) {
+		return se.code >= 500
+	}
+	return false
 }
 
 func lastPing() (map[string]int, int64) {
 	pingMu.Lock()
 	defer pingMu.Unlock()
-	return pingRes, pingAt
+	copy := make(map[string]int, len(pingRes))
+	for name, delay := range pingRes {
+		copy[name] = delay
+	}
+	return copy, pingAt
 }
 
 // ---------------- buckets (простая маршрутизация) ----------------
@@ -959,10 +1305,10 @@ func bucketEntry(line, target string) (string, bool) {
 	if l == "" {
 		return "", false
 	}
-	if strings.HasSuffix(strings.ToLower(l), ".exe") {
-		base := l
-		if i := max(strings.LastIndex(base, `\`), strings.LastIndex(base, "/")); i >= 0 {
-			base = base[i+1:]
+	if base := bucketBase(l); strings.HasSuffix(strings.ToLower(base), ".exe") {
+		if strings.TrimSpace(base[:len(base)-4]) == "" || strings.Contains(l, "://") ||
+			strings.ContainsAny(base, ",:\"<>|?*\x00\r\n\t") {
+			return "", false
 		}
 		return "PROCESS-NAME," + base + "," + target, true
 	}
@@ -1098,10 +1444,46 @@ func validateBuckets(b VPNBuckets) (VPNBuckets, []string) {
 	return VPNBuckets{VPN: clean(b.VPN), Direct: clean(b.Direct), Zapret: clean(b.Zapret)}, warnings
 }
 
-// VPNSetBuckets saves the three routing lists with their off-lists
-// (1.3.13) and applies them; the unrecognized lines are kept in the
-// config for the page to display.
+func withRouteLists(current Config, edit VPNConfig) Config {
+	current.VPN.Buckets = edit.Buckets
+	current.VPN.BucketsOff = edit.BucketsOff
+	current.VPN.BucketWarnings = edit.BucketWarnings
+	return current
+}
+
+// Validate new conflicts before replacing a working configuration. Old
+// incompatible lists must still be editable one entry at a time.
+func checkNewProcessRules(previous, next Config) error {
+	st := app.S()
+	if st.DirectAll || next.TrafficMode == TrafficModeDirect || !(st.ZapretEnabled || st.Zapret2Enabled) {
+		return nil
+	}
+	b := next.activeBuckets()
+	if !hasProtectedProcess(b) || managedVPNProcessProtection(next) {
+		return nil
+	}
+	old := previous.activeBuckets()
+	for _, pair := range [][2]string{{old.Direct, b.Direct}, {old.VPN, b.VPN}} {
+		existing := make(map[string]bool)
+		for _, line := range splitLines(pair[0]) {
+			existing[strings.ToLower(bucketBase(line))] = true
+		}
+		for _, line := range splitLines(pair[1]) {
+			if rule, ok := bucketEntry(line, "DIRECT"); ok && strings.HasPrefix(rule, "PROCESS-NAME,") &&
+				!existing[strings.ToLower(bucketBase(line))] {
+				return fmt.Errorf("маршрут для %s не изменён. При включённом Zapret укажите домены или IP для прямого подключения. Для приложений через VPN нужен управляемый Mihomo с fake-ip без прямых правил по .exe", bucketBase(line))
+			}
+		}
+	}
+	return nil
+}
+
+// VPNSetBuckets saves the three routing lists and their disabled entries.
 func VPNSetBuckets(ctx context.Context, b, off VPNBuckets) error {
+	return VPNSetBucketsChecked(ctx, b, off, nil)
+}
+
+func VPNSetBucketsChecked(ctx context.Context, b, off VPNBuckets, expected *VPNRuleExpectation) error {
 	clean, warnings := validateBuckets(b)
 	mu.Lock()
 	c := Load()
@@ -1109,7 +1491,7 @@ func VPNSetBuckets(ctx context.Context, b, off VPNBuckets) error {
 	c.VPN.Buckets = clean
 	c.VPN.BucketsOff = validateBucketsOff(clean, off)
 	c.VPN.BucketWarnings = warnings
-	return apply(ctx, c, nil)
+	return applyWithRuleExpectation(ctx, c, nil, expected, true)
 }
 
 // VPNSetAuto validates and saves the auto-update interval.
@@ -1125,6 +1507,44 @@ func VPNSetAuto(v string) error {
 	err := save(c)
 	mu.Unlock()
 	return err
+}
+
+// VPNSetAutoExclude saves countries skipped by the auto-selection group.
+func VPNSetAutoExclude(ctx context.Context, codes []string) error {
+	seen := map[string]bool{}
+	clean := make([]string, 0, len(codes))
+	for _, raw := range codes {
+		code := strings.ToUpper(strings.TrimSpace(raw))
+		if code == "" {
+			continue
+		}
+		if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
+			return fmt.Errorf("неверный код страны: %s", raw)
+		}
+		if seen[code] {
+			continue
+		}
+		seen[code] = true
+		clean = append(clean, code)
+	}
+	mu.Lock()
+	c := Load()
+	mu.Unlock()
+	good, kept := 0, 0
+	for _, r := range collectVPN(c) {
+		if r.Cfg == "" {
+			continue
+		}
+		good++
+		if !seen[strings.ToUpper(r.Node.Country.Code)] {
+			kept++
+		}
+	}
+	if good > 0 && kept == 0 {
+		return fmt.Errorf("нельзя исключить все страны из автовыбора")
+	}
+	c.VPN.AutoExclude = clean
+	return apply(ctx, c, nil)
 }
 
 // ---------------- auto-update (Tick hook) ----------------
@@ -1242,10 +1662,12 @@ func vpnAutoRun(ctx context.Context, now time.Time) {
 	}
 	_ = save(c)
 	mu.Unlock()
-	// Restart only a running engine: an auto-update must not resurrect
-	// one the user stopped by hand.
-	if changed && osx.ProcStatus(procName).Running {
-		_ = Restart()
+	// Refresh packet filters even when mihomo is stopped. Preserve
+	// the user's stopped routing state.
+	if changed {
+		if err := refreshForeignPolicyForced(false, true); err != nil {
+			app.Logf("routing: обновление исключений после подписки: %v", err)
+		}
 	}
 }
 
@@ -1262,9 +1684,29 @@ const (
 	TrafficModeZapret = "zapret"
 )
 
+// protectedVPNTarget is shared by generation and explanation. Loss of
+// endpoints is a denial, never permission to bypass the protected bucket.
+func protectedVPNTarget(live bool) string {
+	if live {
+		return vpnGroup
+	}
+	return "REJECT"
+}
+
+func requiresVPNPolicy(c Config) bool {
+	if c.TrafficMode == TrafficModeDirect {
+		return false
+	}
+	rules, _ := bucketRules(c.activeBuckets().VPN, "REJECT")
+	return c.TrafficMode == TrafficModeVPN || c.Standalone() && c.Astra.QUICVPN || len(rules) != 0
+}
+
 // CheckTrafficMode validates a mode switch without changing
 // anything, so the caller can refuse BEFORE touching Zapret's state.
 func CheckTrafficMode(mode string) error {
+	if Load().Standalone() {
+		return errors.New("сначала отключите самостоятельный режим ASTRA в разделе «Система»")
+	}
 	switch mode {
 	case TrafficModeVPN, TrafficModeDirect, TrafficModeZapret:
 	default:
@@ -1286,11 +1728,23 @@ func CheckTrafficMode(mode string) error {
 	return nil
 }
 
+func describeTrafficModeApply(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("Режим сохранён. Применить полностью не удалось: %w", err)
+}
+
 // SetTrafficMode persists the mode and restarts the engine so the
 // new MATCH rule takes effect. The Zapret half of the switch is the
 // caller's job (web layer).
 func SetTrafficMode(mode string) error {
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
 	if err := CheckTrafficMode(mode); err != nil {
+		return err
+	}
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
 		return err
 	}
 	mu.Lock()
@@ -1299,9 +1753,10 @@ func SetTrafficMode(mode string) error {
 	err := save(c)
 	mu.Unlock()
 	if err != nil {
+		zapret.SetRoutingPolicyError(err)
 		return err
 	}
-	return Restart()
+	return describeTrafficModeApply(restartLocked())
 }
 
 // ---------------- status for the page ----------------
@@ -1321,6 +1776,8 @@ type VPNNodeView struct {
 type VPNStatusInfo struct {
 	Installed      bool          `json:"installed"`
 	Running        bool          `json:"running"`
+	Reconnecting   bool          `json:"reconnecting"`
+	Ready          bool          `json:"ready"` // the controller answers, not just the process (1.3.17)
 	Mode           string        `json:"mode"`
 	MixomoOn       bool          `json:"mixomo_on"`
 	DirectAll      bool          `json:"direct_all"`
@@ -1331,6 +1788,7 @@ type VPNStatusInfo struct {
 	Buckets        VPNBuckets    `json:"buckets"`
 	BucketsOff     VPNBuckets    `json:"buckets_off"`
 	BucketWarnings []string      `json:"bucket_warnings,omitempty"`
+	AutoExclude    []string      `json:"auto_exclude"`
 	Subs           []VPNSub      `json:"subs"`
 	Nodes          []VPNNodeView `json:"nodes"`
 	BestDelay      int           `json:"best_delay"`
@@ -1341,28 +1799,41 @@ type VPNStatusInfo struct {
 	// Traffic mode (1.3.9): the chosen default-route category and
 	// whether a Zapret engine is really up, so the page can warn
 	// when the chosen mode cannot currently do its job.
-	TrafficMode string `json:"traffic_mode"`
-	ZapretOn    bool   `json:"zapret_on"`
+	TrafficMode      string `json:"traffic_mode"`
+	AstraQUICVPN     bool   `json:"astra_quic_vpn,omitempty"`
+	ZapretOn         bool   `json:"zapret_on"`
+	ZapretSuppressed bool   `json:"zapret_suppressed"`
+	ZapretPreference bool   `json:"zapret_preference"`
 }
 
 func VPNStatus() VPNStatusInfo {
-	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
-	c := Load()
+	saved := Load()
+	c := saved.effectiveDesktop()
 	s := app.S()
+	engine := osx.ProcStatus(procName)
 	st := VPNStatusInfo{
-		Installed: Installed(), Running: osx.ProcStatus(procName).Running,
-		Mode: c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
-		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: c.VPN.Buckets,
-		BucketsOff: c.VPN.BucketsOff,
+		Installed: Installed(), Running: engine.Running,
+		Reconnecting: engine.Managed && !engine.Running,
+		Ready:        engine.Running && ctrlReady(),
+		Mode:         c.mode(), MixomoOn: c.Mixomo.Enabled, DirectAll: s.DirectAll,
+		Enabled: c.VPN.Enabled, AutoUpdate: c.VPN.AutoUpdate, Buckets: saved.VPN.Buckets,
+		BucketsOff:     c.VPN.BucketsOff,
 		BucketWarnings: c.VPN.BucketWarnings,
+		AutoExclude:    c.VPN.AutoExclude,
 		Subs:           c.VPN.Subs,
 		Foreign:        LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff,
-		TrafficMode: c.TrafficMode,
+		TrafficMode:      c.TrafficMode,
+		AstraQUICVPN:     c.Standalone() && c.Astra.QUICVPN,
+		ZapretSuppressed: c.Standalone() || c.TrafficMode == TrafficModeDirect || s.DirectAll,
+		ZapretPreference: s.ZapretEnabled || s.Zapret2Enabled,
 		ZapretOn: (s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)) ||
 			(s.Zapret2Enabled && osx.ProcRunning(zapret.Proc2Name)),
 	}
 	if st.Subs == nil {
 		st.Subs = []VPNSub{}
+	}
+	if st.AutoExclude == nil {
+		st.AutoExclude = []string{}
 	}
 	refs := collectVPN(c)
 	delays, at := lastPing()
@@ -1374,13 +1845,14 @@ func VPNStatus() VPNStatusInfo {
 		}
 		st.SelectionLost = active == ""
 	}
+	excluded := autoExcludedSet(c)
 	for _, r := range refs {
 		nv := VPNNodeView{Name: r.Node.Name, Cfg: r.Cfg, SubID: r.SubID, Sub: r.Sub,
 			Country: r.Node.Country, Bad: r.Node.Bad, Active: r.Cfg != "" && r.Cfg == active}
-		if at > 0 && r.Cfg != "" {
+		if delay, measured := delays[r.Cfg]; at > 0 && r.Cfg != "" && measured {
 			nv.Pinged = true
-			nv.Delay = delays[r.Cfg]
-			if nv.Delay > 0 && (st.BestDelay == 0 || nv.Delay < st.BestDelay) {
+			nv.Delay = delay
+			if nv.Delay > 0 && !excluded[strings.ToUpper(r.Node.Country.Code)] && (st.BestDelay == 0 || nv.Delay < st.BestDelay) {
 				st.BestDelay = nv.Delay
 			}
 		}

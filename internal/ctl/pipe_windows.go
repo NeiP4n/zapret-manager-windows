@@ -30,6 +30,18 @@ var (
 	procWaitPipe  = kernel32.NewProc("WaitNamedPipeW")
 )
 
+// pipeSDDL: SYSTEM full, interactive users read+write only.
+// GA for IU also granted WRITE_DAC/WRITE_OWNER, letting any
+// interactive process rewrite the pipe ACL; the channel needs
+// only GENERIC_READ|GENERIC_WRITE.
+func pipeSDDL(sid string) string {
+	s := "D:(A;;GA;;;SY)(A;;GRGW;;;IU)"
+	if sid != "" {
+		s += "(A;;GRGW;;;" + sid + ")"
+	}
+	return s
+}
+
 func pipeSecurityAttributes() (*windows.SecurityAttributes, uintptr, error) {
 	// SY + IU (INTERACTIVE, S-1-5-4: any user logged on at the
 	// console) + the concrete interactive user's SID when it can be
@@ -42,10 +54,7 @@ func pipeSecurityAttributes() (*windows.SecurityAttributes, uintptr, error) {
 	// forever. The pipe executes only the six fixed commands, and an
 	// interactively logged-on user is exactly the trust class the
 	// per-SID ACE always meant to grant.
-	sdStr := "D:(A;;GA;;;SY)(A;;GA;;;IU)"
-	if sid := osx.InteractiveUserSID(); sid != "" {
-		sdStr += "(A;;GA;;;" + sid + ")"
-	}
+	sdStr := pipeSDDL(osx.InteractiveUserSID())
 	p, err := windows.UTF16PtrFromString(sdStr)
 	if err != nil {
 		return nil, 0, err
@@ -88,10 +97,15 @@ func createPipe(first bool) (windows.Handle, error) {
 // design. It used to read ONE BYTE per ReadFile; that slow drain is
 // half of the 1.3.11 defect (see serveOne): hundreds of syscalls
 // against a server that disconnects the moment it has written.
-func readLine(h windows.Handle) (string, error) {
+const (
+	maxRequestLine  = 8192
+	maxResponseLine = 65536
+)
+
+func readLine(h windows.Handle, max int) (string, error) {
 	var sb strings.Builder
 	buf := make([]byte, 4096)
-	for sb.Len() < 8192 {
+	for sb.Len() < max {
 		var n uint32
 		if err := windows.ReadFile(h, buf, &n, nil); err != nil {
 			return sb.String(), err
@@ -100,6 +114,9 @@ func readLine(h windows.Handle) (string, error) {
 			return sb.String(), nil
 		}
 		chunk := buf[:n]
+		if sb.Len()+len(chunk) > max && strings.IndexByte(string(chunk), '\n') < 0 {
+			return sb.String(), errors.New("ctl: line too long")
+		}
 		if i := strings.IndexByte(string(chunk), '\n'); i >= 0 {
 			sb.Write(chunk[:i])
 			return sb.String(), nil
@@ -114,6 +131,9 @@ func writeAll(h windows.Handle, b []byte) error {
 		var n uint32
 		if err := windows.WriteFile(h, b, &n, nil); err != nil {
 			return err
+		}
+		if n == 0 {
+			return errors.New("ctl: write made no progress")
 		}
 		b = b[n:]
 	}
@@ -132,12 +152,15 @@ func serveOne(h windows.Handle, onConnect func()) {
 		return // ERROR_PIPE_CONNECTED (535): the client was already there
 	}
 	onConnect()
-	line, err := readLine(h)
+	line, err := readLine(h, maxRequestLine)
 	if err != nil && line == "" {
 		return
 	}
 	var req Request
 	if json.Unmarshal([]byte(line), &req) != nil {
+		out, _ := json.Marshal(Response{OK: false, Version: ProtocolVersion, Error: "ctl: bad request"})
+		_ = writeAll(h, append(out, '\n'))
+		_ = windows.FlushFileBuffers(h)
 		return
 	}
 	out, _ := json.Marshal(Handle(req))
@@ -168,6 +191,15 @@ func serveOne(h windows.Handle, onConnect func()) {
 // was a single serial loop).
 const serveConnDeadline = 45 * time.Second
 
+// maxConns bounds concurrent pipe connections (each holds a
+// goroutine and a handle for up to serveConnDeadline). Without
+// it an interactive process could open instances without limit
+// and exhaust handles; the tray needs one, a few spare cover
+// polls racing a menu action.
+const maxConns = 8
+
+var connSem = make(chan struct{}, maxConns)
+
 // serveConn runs serveOne under the watchdog and then releases
 // the handle. It closes busy the moment a client attaches (or the
 // instance dies trying) — Serve waits on it before raising the
@@ -178,6 +210,7 @@ const serveConnDeadline = 45 * time.Second
 // serveOne's blocked pipe call; a short grace lets the goroutine
 // actually exit.
 func serveConn(h windows.Handle, busy chan struct{}) {
+	defer func() { <-connSem }()
 	var once sync.Once
 	mark := func() { once.Do(func() { close(busy) }) }
 	done := make(chan struct{})
@@ -223,8 +256,10 @@ func Serve() {
 	first := true
 	failed := false
 	for {
+		connSem <- struct{}{}
 		h, err := createPipe(first)
 		if err != nil {
+			<-connSem
 			if !failed {
 				app.Logf("ctl: канал управления не создан (%v) — повторяю попытки", err)
 				failed = true
@@ -250,12 +285,23 @@ const callTimeout = 30 * time.Second
 
 // Call sends one command to the host's pipe and returns its response.
 func Call(req Request) (Response, error) {
+	if req.Version == 0 {
+		req.Version = ProtocolVersion
+	}
 	name, err := windows.UTF16PtrFromString(pipeName)
 	if err != nil {
 		return Response{}, err
 	}
 	var h windows.Handle
-	deadline := time.Now().Add(3 * time.Second)
+	connectTimeout, responseTimeout := 3*time.Second, callTimeout
+	busyWait, retrySleep := uintptr(1000), 150*time.Millisecond
+	if req.Cmd == CmdPingPosition {
+		// Coordinates are disposable. Skip a busy sample rather than
+		// blocking the overlay worker behind an unrelated tray action.
+		connectTimeout, responseTimeout = 35*time.Millisecond, 75*time.Millisecond
+		busyWait, retrySleep = 10, 8*time.Millisecond
+	}
+	deadline := time.Now().Add(connectTimeout)
 	for {
 		h, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
 			0, nil, windows.OPEN_EXISTING, 0, 0)
@@ -277,9 +323,9 @@ func Call(req Request) (Response, error) {
 			return Response{}, err
 		}
 		if busy {
-			procWaitPipe.Call(uintptr(unsafe.Pointer(name)), 1000)
+			procWaitPipe.Call(uintptr(unsafe.Pointer(name)), busyWait)
 		} else {
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(retrySleep)
 		}
 	}
 	// The exchange runs in a goroutine so the read can be bounded:
@@ -299,7 +345,7 @@ func Call(req Request) (Response, error) {
 	case res := <-resCh:
 		windows.CloseHandle(h)
 		return res.resp, res.err
-	case <-time.After(callTimeout):
+	case <-time.After(responseTimeout):
 		windows.CloseHandle(h)
 		<-resCh
 		return Response{}, errors.New("канал управления не отвечает")
@@ -312,7 +358,7 @@ func exchange(h windows.Handle, req Request) (Response, error) {
 	if err := writeAll(h, append(out, '\n')); err != nil {
 		return Response{}, err
 	}
-	line, err := readLine(h)
+	line, err := readLine(h, maxResponseLine)
 	if err != nil {
 		// A truncated line is not a response: report the read
 		// failure itself. The old code fell through to Unmarshal

@@ -21,6 +21,51 @@ function engineCard(s, page) {
     s.mode === 'off' ? badge('off', 'выключено') : stBadge(true, s.running));
 }
 
+
+// Animate the inner clip, not ::details-content: Chromium can briefly
+// reveal the full intrinsic height again as a large native disclosure closes.
+const engineGroupAnimations = new WeakMap();
+function toggleEngineGroup(event) {
+  const summary = event.target.closest('.engine-group > summary');
+  const group = summary?.parentElement;
+  if (!group || event.defaultPrevented) return;
+  const clip = group.querySelector('.engine-group-clip');
+  const body = clip?.firstElementChild;
+  if (!body) return;
+  const previous = engineGroupAnimations.get(group);
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!previous && (reduce || typeof clip.animate !== 'function')) return;
+  event.preventDefault();
+  const opening = previous ? !previous.opening : !group.open;
+  const from = group.open ? clip.getBoundingClientRect().height : 0;
+  previous?.animation.cancel();
+  if (reduce) {
+    engineGroupAnimations.delete(group);
+    group.classList.remove('engine-group-moving','engine-group-closing');
+    group.open = opening;
+    body.inert = false;
+    return;
+  }
+  group.open = true;
+  group.classList.add('engine-group-moving');
+  group.classList.toggle('engine-group-closing', !opening);
+  if (!opening && body.contains(document.activeElement)) summary.focus({preventScroll:true});
+  body.inert = !opening;
+  const to = opening ? body.getBoundingClientRect().height : 0;
+  const animation = clip.animate([{height:from+'px'},{height:to+'px'}],
+    {duration:255,easing:'cubic-bezier(.33,.05,.27,1)',fill:'both'});
+  const state = {opening, animation};
+  engineGroupAnimations.set(group,state);
+  animation.onfinish = () => {
+    if (engineGroupAnimations.get(group) !== state) return;
+    engineGroupAnimations.delete(group);
+    group.open = opening;
+    animation.cancel();
+    group.classList.remove('engine-group-moving','engine-group-closing');
+    body.inert = false;
+  };
+}
+
 const rtActs = {
   rtInstall() { ZM.call('rt_action', { action: 'install' }, { title: 'Установка Mihomo', mode: 'auto' }); },
   rtUI() { ZM.call('rt_action', { action: 'ui' }, { title: 'Веб-интерфейс metacubexd', mode: 'auto' }); },
@@ -42,21 +87,56 @@ const rtActs = {
   },
   rtLog() { logViewer('mihomo'); },
   async explain() {
-    const t = val('exT'); if (!t && !val('exP')) return;
-    const r = await ZM.api('rt_explain', { target: t, program: val('exP') }).catch(e => ({ route: 'ошибка', reason: e.message }));
-    const what = r.program ? `${esc(r.program)}${t ? ' → ' + esc(r.target || t) : ''}` : esc(r.target || t);
-    document.getElementById('exR').innerHTML = `<b>${what}</b> → ${badge(r.route === 'напрямую' ? 'off' : 'ok', r.route)} <span class="muted">${esc(r.reason)}</span>`;
+    const t = val('exT'), program = val('exP'), box = document.getElementById('exR');
+    if ((!t && !program) || !box) return;
+    const request = {};
+    box.routeRequest = request;
+    box.textContent = 'Определяем маршрут…';
+    const r = await ZM.api('rt_explain', { target: t, program }).catch(e => ({ route: 'ошибка', reason: e.message }));
+    if (!box.isConnected || box.routeRequest !== request || document.getElementById('exR') !== box) return;
+    box.innerHTML = routeExplanationHTML(r, t, program, ZM.dash);
   },
-  async groups() {
+  async groups(keepVisible = false) {
+    keepVisible = keepVisible === true && ZM.cur === 'mixomo';
     const box = document.getElementById('groups');
-    box.innerHTML = '<span class="spin"></span>';
+    if(!box)return;
+    box.addEventListener('click',toggleEngineGroup);
+    const expanded=new Set([...box.querySelectorAll('details[open]')].filter(d=>engineGroupAnimations.get(d)?.opening!==false).map(d=>d.dataset.group));
+    const hadGroups=!!box.querySelector('details');
+    if (!keepVisible || !hadGroups) box.innerHTML = ZM.cur === 'mixomo'
+      ? '<p class="hint" role="status"><span class="spin" aria-hidden="true"></span> Загружаем серверы и группы…</p>'
+      : '<span class="spin"></span>';
     try {
       const r = await ZM.api('rt_groups');
-      box.innerHTML = (r.groups || []).map(g => `<div style="margin:10px 0"><b>${esc(g.name)}</b> <span class="muted">${esc(g.type)} → ${esc(g.now || '—')}</span> ${btn('delay', 'Проверить задержку', 'sm', { g: g.name })}
-        <div class="grid-btns" style="margin-top:6px">${(g.nodes || []).map(n => `<button class="btn sm ${g.now === n.name ? 'on' : ''}" data-act="pick" data-g="${esc(g.name)}" data-n="${esc(n.name)}" ${g.type !== 'Selector' ? 'disabled' : ''}>${esc(n.name)}${n.delay ? ` <span class="muted">${n.delay} мс</span>` : ''}</button>`).join('')}</div></div>`).join('') || '<p class="empty">Групп нет</p>';
-    } catch (e) { box.innerHTML = `<p class="hint">${esc(e.message)}</p>`; }
+      if(!box.isConnected)return;
+      box.innerHTML = `<div class="engine-groups">${(r.groups || []).map((g,i) => `<details class="engine-group" data-group="${esc(g.name)}" ${(hadGroups?expanded.has(g.name):i===0)?'open':''}>
+        <summary><b>${esc(g.name)}</b><small>${esc(g.type)} → ${esc(g.now || '—')} · ${(g.nodes||[]).length}</small></summary>
+        <div class="engine-group-clip"><div class="engine-group-body">${btn('delay', 'Проверить задержку', 'sm', { g: g.name })}
+        <div class="grid-btns engine-group-nodes">${(g.nodes || []).map(n => `<button class="btn sm ${g.now === n.name ? 'on' : ''}" data-act="pick" data-g="${esc(g.name)}" data-n="${esc(n.name)}" ${g.type !== 'Selector' ? 'disabled' : ''}><span class="engine-node-label">${esc(n.name)}</span>${n.delay ? ` <span class="muted engine-node-delay">${n.delay} мс</span>` : ''}</button>`).join('')}</div></div></div></details>`).join('') || '<p class="empty">Групп нет</p>'}</div>`;
+    } catch (e) {
+      if (keepVisible && hadGroups) ZM.toast(e.message, 'err');
+      else box.innerHTML = '<p class="hint">' + esc(e.message) + '</p>';
+    }
   },
-  async delay(b) { b.innerHTML = '<span class="spin"></span>'; await ZM.api('rt_delay', { group: b.dataset.g }).catch(e => ZM.toast(e.message, 'err')); rtActs.groups(); },
+  async delay(b) {
+    if (ZM.cur !== 'mixomo') {
+      b.innerHTML = '<span class="spin"></span>';
+      await ZM.api('rt_delay', { group: b.dataset.g }).catch(e => ZM.toast(e.message, 'err'));
+      rtActs.groups();
+      return;
+    }
+    if (b.disabled) return;
+    const nav = ZM.navigationEpoch, original = b.innerHTML;
+    b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
+    b.innerHTML = '<span class="spin" aria-hidden="true"></span> Проверяем задержку…';
+    try {
+      await ZM.api('rt_delay', { group: b.dataset.g }).catch(e => ZM.toast(e.message, 'err'));
+      if (ZM.cur === 'mixomo' && ZM.navigationEpoch === nav) await rtActs.groups(true);
+    } finally {
+      if (b.isConnected) { b.innerHTML = original; b.disabled = false; b.removeAttribute('aria-busy'); }
+    }
+  },
   async pick(b) { try { await ZM.api('rt_select', { group: b.dataset.g, node: b.dataset.n }); ZM.toast('Выбран ' + b.dataset.n, 'ok'); rtActs.groups(); } catch (e) { ZM.toast(e.message, 'err'); } },
 };
 
@@ -66,7 +146,7 @@ function catRow(cat) {
     <input type="text" class="catTitle" value="${esc(cat.title || '')}" placeholder="Название" style="flex:0 1 180px">
     <input type="text" class="catUrl mono" value="${esc(cat.url || '')}" placeholder="https://…/lists.json" style="flex:1;min-width:200px">
     <span class="muted">списков: ${cat.loaded || 0}</span>
-    ${cat.id === 'tachyon' ? '<span class="muted">Tachyon</span>' : btn('catdel', '✕', 'sm dng')}
+    ${cat.id === 'tachyon' ? '<span class="muted">Tachyon</span>' : uiIconButton('catdel', 'close', 'Удалить список', 'sm dng')}
   </div>`;
 }
 
@@ -80,13 +160,22 @@ async function catalogsCard() {
     <div class="zm-actions">${btn('catadd', '+ Каталог')}${btn('catsave', 'Сохранить каталоги', 'pri')}${btn('rebuild', 'Пересобрать списки')}</div>`);
 }
 
+function routeExplanationHTML(r,t,program,dash) {
+  const source=[r.program||program,r.target||t].filter(Boolean).join(' → ');
+  const blocked=r.route==='BLOCK', failed=r.route==='ошибка';
+  const state=blocked?{kind:'bad',label:'REJECT по правилам'}:failed?{kind:'bad',label:'Не удалось определить'}:
+    r.route==='VPN'?{kind:dash?.routing?.running?'warn':'off',label:dash?.routing?.running?'Движок запущен; доступ не проверен':'Движок не подтверждён'}:
+    r.route==='Zapret'?{kind:dash?.zapret?.running||dash?.zapret2?.running?'ok':'off',label:dash?.zapret?.running||dash?.zapret2?.running?'Движок запущен':'Движок не запущен'}:{kind:'off',label:'По текущим правилам'};
+  return `<div class="zm-route-flow">${routeFlowRow(source,r.route||'Неизвестно',state,blocked?'Заблокировано':failed?'Не определено':'Интернет')}<p class="hint">${esc(r.reason)}</p><p class="hint">Расчёт маршрута, не тест подключения.</p></div>`;
+}
+
 function explainCard() {
   return card('Куда пойдёт сайт', `<p class="hint">Введите сайт или IP — панель покажет, пойдёт он через VPN/WARP или напрямую. Программа — необязательно: проверяет правила по имени программы (telegram.exe).</p>
-    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px"><input type="text" id="exP" placeholder="программа (необязательно)" style="flex:1;min-width:160px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-row"></div>`);
+    <div class="zm-row"><input type="text" id="exT" placeholder="youtube.com" style="flex:1;min-width:200px"><input type="text" id="exP" placeholder="программа (необязательно)" style="flex:1;min-width:160px">${btn('explain', 'Проверить')}</div><div id="exR" class="zm-route-result" role="status" aria-live="polite"></div>`);
 }
 
 function serversCard() {
-  return card('Серверы и группы', `<div id="groups"><p class="hint">Список групп mihomo с задержками. В группах «выбор» можно закрепить сервер.</p></div>`, btn('groups', 'Показать', 'sm'));
+  return card('Серверы и группы', `<div id="groups" data-auto-groups><p class="hint">Список групп mihomo с задержками. В группах «выбор» можно закрепить сервер.</p></div>`);
 }
 
 function svcChecks(services, chosen, prefix) {
@@ -108,17 +197,18 @@ ZM.page('steer', {
     const s = await rtStatus(), st = s.config.steer;
     let h = engineCard(s, 'steer');
     if (!s.installed) return h;
-    return h + `<div class="zm-cards c2">
-      ${card('Steer: сервисы через WARP', `
+    return h + `<div class="route-service-layout steer-workspace">
+      <div class="steer-config-stack">${card('Steer: сервисы через WARP', `
         <p class="hint">Бесплатные туннели Cloudflare WARP с маскировкой AmneziaWG. Панель получает ключи, поднимает несколько туннелей и сама выбирает самый быстрый живой. Выбранные сервисы идут через WARP, остальное — напрямую.</p>
         ${tog('stOn', 'Steer включён', `Туннелей WARP: ${s.warp_accounts}`, st.enabled, 'noop')}
         <div class="row2">${field('Количество туннелей', sel('stN', [[1, '1'], [2, '2'], [3, '3']], st.tunnels))}
         ${field('Маскировка I1', sel('stI1', [['quic', 'QUIC'], ['quic2', 'QUIC 2'], ['dns', 'DNS'], ['stun', 'STUN'], ['icloud', 'iCloud'], ['sip', 'SIP'], ['none', 'без I1']], st.i1))}</div>
         ${field('Точка входа (пусто — разные для туннелей)', `<input type="text" id="stEp" value="${esc(st.endpoint)}" placeholder="162.159.192.1:2408">`)}
         <div class="zm-actions">${btn('save', 'Сохранить и применить', 'pri')}${btn('recreate', 'Новые ключи WARP')}</div>`)}
+        ${explainCard()}</div>
       ${card('Что пускать через WARP', `${svcChecks(s.services, st.services, 'stsvc')}
         ${field('Свои домены', `<textarea class="mono" id="stDom" style="min-height:90px" placeholder="chatgpt.com&#10;claude.ai">${esc(st.domains)}</textarea>`)}`)}
-    </div>${explainCard()}${serversCard()}`;
+    </div>${serversCard()}`;
   },
   act: Object.assign({}, rtActs, {
     noop() {},
@@ -141,7 +231,7 @@ ZM.page('forkozz', {
     const chainName = x => !x.chain ? '' : x.chain === 'warp' ? ' · выход через WARP' : ' · выход через «' + esc(((c.sections || []).find(v => v.id === x.chain) || {}).name || x.chain) + '»';
     const secs = (c.sections || []).map((x, i) => `<div class="tile" style="cursor:default">
       <span class="tt"><span class="dot ${x.enabled ? 'ok' : 'off'}"></span>${esc(x.name)} <span class="muted" style="font-weight:400">· ${modeT[x.mode]}${x.pinned ? ' · ' + esc(x.pinned) : ''}${chainName(x)}</span>
-        <span class="right">${btn('move', '↑', 'sm', { id: x.id, d: -1 })}${btn('move', '↓', 'sm', { id: x.id, d: 1 })}${btn('edit', 'Изменить', 'sm', { i: i })}${btn('del', '✕', 'sm dng', { id: x.id })}</span></span>
+        <span class="right">${uiIconButton('move', 'routeUp', 'Переместить секцию выше', 'sm', { id: x.id, d: -1 })}${uiIconButton('move', 'routeDown', 'Переместить секцию ниже', 'sm', { id: x.id, d: 1 })}${btn('edit', 'Изменить', 'sm', { i: i })}${uiIconButton('del', 'close', 'Удалить секцию', 'sm dng', { id: x.id })}</span></span>
       <span class="ts">${(x.services || []).map(id => (s.services.find(v => v.id === id) || {}).title || id).join(', ') || 'без готовых списков'}${x.domains ? ' · свои домены' : ''}${x.subnets ? ' · подсети' : ''}${x.mode === 'subscription' && subBySec[x.id] ? '<br>' + esc(fmtSubInfo(subBySec[x.id])) : ''}</span></div>`).join('');
     return h + `
       ${card('Секции', `<p class="hint">Каждая секция — способ подключения (VPN-ссылки, подписка, WARP или сетевой интерфейс, например туннель AmneziaWG) и что через него пускать. Правила проверяются сверху вниз.</p>
@@ -224,21 +314,22 @@ ZM.page('mixomo', {
     const conf = await ZM.api('rt_mixomo_get');
     const presets = s.services;
     const chosen = (m.list_preset || 'russia_inside').split(',');
-    return h + `<div class="zm-cards c2">
-      ${card('Mixomo по подписке', `<p class="hint">Mihomo со своей VPN-подпиской: через VPN идут сайты из выбранных списков, остальное — напрямую. Конфигурация создаётся автоматически, её можно поправить ниже.</p>
-        ${field('Ссылка на подписку', `<input type="text" id="mSub" style="width:100%" value="${esc(m.sub_url)}" placeholder="https://…">`)}
-        ${field('Скрыть серверы со словами', `<input type="text" id="mF" value="${esc(m.filter)}" placeholder="RU, Russia, Россия">`)}
-        <b>Через VPN</b>${svcChecks(presets, chosen, 'mpre')}
-        <label class="chk" style="margin-top:8px"><input type="checkbox" id="mW" ${m.warp_proxy ? 'checked' : ''}> Добавить WARP как запасной сервер</label>
-        <div class="zm-actions">${btn('gen', 'Создать конфигурацию и запустить', 'pri')}</div>`)}
+    return `<div class="zm-cards c2 mixomo-top">
+      ${h}
       ${card('Работа', `
         ${tog('mOn', 'Mixomo включён', 'Использовать свою конфигурацию вместо Steer / Forkozz', m.enabled, 'onoff')}
         ${field('Ежедневный перезапуск (ЧЧ:ММ, пусто — нет)', `<input type="time" id="mAR" value="${esc(m.auto_restart)}">`)}
         <div class="zm-actions">${btn('settings', 'Сохранить')}${btn('subs', 'Обновить подписки')}</div>`)}
     </div>
+      ${card('Mixomo по подписке', `<p class="hint">Mihomo со своей VPN-подпиской: через VPN идут сайты из выбранных списков, остальное — напрямую. Конфигурация создаётся автоматически. Её можно изменить в редакторе.</p>
+        ${field('Ссылка на подписку', `<input type="text" id="mSub" style="width:100%" value="${esc(m.sub_url)}" placeholder="https://…">`)}
+        ${field('Скрыть серверы со словами', `<input type="text" id="mF" value="${esc(m.filter)}" placeholder="RU, Russia, Россия">`)}
+        <b>Через VPN</b>${svcChecks(presets, chosen, 'mpre')}
+        <label class="chk" style="margin-top:8px"><input type="checkbox" id="mW" ${m.warp_proxy ? 'checked' : ''}> Добавить WARP как запасной сервер</label>
+        <div class="zm-actions">${btn('gen', 'Создать конфигурацию и запустить', 'pri')}</div>`, '', 'mixomo-subscription')}
+    ${serversCard()}
     ${card('Конфигурация mihomo (YAML или JSON)', `<p class="hint">Контроллер, секрет и веб-интерфейс панель добавляет сама. Если в конфигурации нет секции <span class="mono">tun:</span>, она будет добавлена.</p>
-      <textarea class="mono" id="mConf" style="min-height:420px">${esc(conf.content)}</textarea><div class="zm-actions">${btn('saveconf', 'Сохранить', 'pri')}</div>`)}
-    ${serversCard()}`;
+      <textarea class="mono" id="mConf" aria-label="Конфигурация Mihomo" style="min-height:clamp(240px,36vh,460px)">${esc(conf.content)}</textarea><div class="zm-actions">${btn('saveconf', 'Сохранить', 'pri')}</div>`)}`;
   },
   act: Object.assign({}, rtActs, {
     gen() { ZM.call('rt_mixomo_generate', { mixomo: { sub_url: val('mSub'), filter: val('mF'), list_preset: checked('mpre').join(','), warp_proxy: val('mW') } }, { title: 'Mixomo', mode: 'auto' }); },

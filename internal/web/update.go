@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"debug/pe"
 	"fmt"
 	"os"
 	"os/exec"
@@ -156,7 +157,7 @@ func SelfUpdate(j *app.Job) error {
 		return err
 	}
 	b, err := os.ReadFile(tmp)
-	if err != nil || len(b) < 1<<20 || !bytes.HasPrefix(b, []byte("MZ")) {
+	if err != nil || validateUpdateExe(b) != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("скачанный файл не похож на программу Windows — обновление отменено")
 	}
@@ -188,7 +189,56 @@ func SelfUpdate(j *app.Job) error {
 	default:
 		j.Say("==> Файл заменён — перезапускаем программу, панель переподключится через несколько секунд")
 	}
-	return restartViaHelper()
+	if err := restartViaHelper(); err != nil {
+		if rbErr := rollbackExeSwap(dst); rbErr != nil {
+			return fmt.Errorf("%v; откат exe не удался: %v", err, rbErr)
+		}
+		j.Say("!! Перезапуск не удался — возвращён прежний exe")
+		return err
+	}
+	return nil
+}
+
+// validateUpdateExe checks the download is a plausible 64-bit Windows
+// PE executable, not just an MZ prefix: a truncated or wrong-arch
+// asset must never replace the working binary. This is format
+// validation, not authenticity: the release carries no signature or
+// checksum asset, so trust still rests on HTTPS to GitHub (or the
+// user-configured mirror).
+func validateUpdateExe(b []byte) error {
+	if len(b) < 1<<20 || !bytes.HasPrefix(b, []byte("MZ")) {
+		return fmt.Errorf("too small or not MZ")
+	}
+	f, err := pe.NewFile(bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		return fmt.Errorf("unexpected machine %x", f.Machine)
+	}
+	oh, ok := f.OptionalHeader.(*pe.OptionalHeader64)
+	if !ok || oh.Magic != 0x20b {
+		return fmt.Errorf("not a PE32+ executable")
+	}
+	if f.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+		return fmt.Errorf("DLL, not an executable")
+	}
+	return nil
+}
+
+// rollbackExeSwap undoes the exe swap when the restart helper could
+// not even start: the old binary goes back so the next manual start
+// runs the known-good version instead of the unproven one.
+func rollbackExeSwap(dst string) error {
+	if err := os.Rename(dst, dst+".failed"); err != nil {
+		return err
+	}
+	if err := os.Rename(dst+".old", dst); err != nil {
+		_ = os.Rename(dst+".failed", dst)
+		return err
+	}
+	return nil
 }
 
 // restartViaHelper hands the restart after a self-update to a detached

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -318,9 +319,13 @@ func linkWith(id string, c *Config, ip string) string {
 	return fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", ip, c.Port, sec)
 }
 
-func start(v Variant, c *Config) error {
-	if !c.Enabled {
+func start(v Variant, c *Config) (retErr error) {
+	if !c.Enabled || app.S().DirectAll {
 		osx.ProcStop(procName(v))
+		osx.FirewallRemove(fwName(v))
+		if c.Enabled {
+			return app.ErrDirectAll
+		}
 		return nil
 	}
 	if c.Secret == "" {
@@ -365,6 +370,7 @@ func Status() []ItemStatus {
 		st := ItemStatus{ID: v.ID, Title: v.Title, Config: *c, Proc: osx.ProcStatus(procName(v))}
 		st.Running = st.Proc.Running
 		st.Config.Pass = ""
+		st.Config.Secret = ""
 		st.ArgsDef = defArgs(v, c)
 		if v.ID == "rs" {
 			st.SocksOK = socksCapable(c)
@@ -791,20 +797,31 @@ func CheckExt(ctx context.Context, id, host string) (ExtCheck, error) {
 }
 
 // Boot starts enabled proxies when the service starts.
+// Boot preserves best-effort service initialization. Backup restore uses
+// BootChecked so a failed proxy start cannot be silently committed.
 func Boot() {
-	if app.S().DirectAll { // «Всё напрямую» (П11)
-		return
+	if err := BootChecked(); err != nil {
+		app.Logf("tg boot: %v", err)
+	}
+}
+
+// BootChecked reports every enabled proxy start failure to the caller.
+func BootChecked() error {
+	if app.S().DirectAll {
+		return nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	s := load()
+	var failures []error
 	for _, v := range Variants {
-		if c := s[v.ID]; c.Enabled && installed(v) {
+		if c := s[v.ID]; c != nil && c.Enabled && installed(v) {
 			if err := start(v, c); err != nil {
-				app.Logf("tg %s: %v", v.ID, err)
+				failures = append(failures, fmt.Errorf("%s: %w", v.ID, err))
 			}
 		}
 	}
+	return errors.Join(failures...)
 }
 
 // Tick restarts proxies on their own interval (router: tg_auto_tick).

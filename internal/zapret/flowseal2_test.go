@@ -210,6 +210,11 @@ func TestFSBlobArgs(t *testing.T) {
 	if os.Getenv("ZM_BASE") == "" {
 		t.Skip("set ZM_BASE")
 	}
+	// Other tests seed the shared fake directory. Check presence against an
+	// empty directory so this test does not depend on execution order.
+	oldFakeDir := app.FakeDir
+	app.FakeDir = t.TempDir()
+	t.Cleanup(func() { app.FakeDir = oldFakeDir })
 	_ = os.MkdirAll(app.FakeDir, 0o755)
 	if err := app.WriteText(filepath.Join(app.FakeDir, "quic_initial_www_google_com_3.bin"), "x"); err != nil {
 		t.Fatal(err)

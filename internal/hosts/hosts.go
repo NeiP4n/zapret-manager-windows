@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -93,8 +94,11 @@ func write(lines []string) error {
 		text += "\r\n"
 	}
 	p := Path()
-	_ = app.CopyFile(p, app.P("state", "hosts.bak"))
-	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+	if err := app.CopyFile(p, app.P("state", "hosts.bak")); err != nil {
+		app.Logf("hosts: backup before write failed: %v", err)
+	}
+	// Atomic replace: a crash mid-write must not truncate hosts.
+	if err := app.WriteFileAtomic(p, []byte(text)); err != nil {
 		return fmt.Errorf("не удалось записать hosts (%v) — возможно, файл заблокирован антивирусом", err)
 	}
 	osx.FlushDNS()
@@ -130,25 +134,36 @@ type Item struct {
 }
 
 type StatusInfo struct {
-	Path     string `json:"path"`
-	GeoHide  string `json:"geohide"`
-	Auto     string `json:"auto"`
-	AutoLast int64  `json:"auto_last"`
-	AutoErr  string `json:"auto_err"`
-	Items    []Item `json:"items"`
-	Lines    int    `json:"lines"`
-	Size     int64  `json:"size"`
+	FileState string `json:"file_state"`
+	Path      string `json:"path"`
+	GeoHide   string `json:"geohide"`
+	Auto      string `json:"auto"`
+	AutoLast  int64  `json:"auto_last"`
+	AutoErr   string `json:"auto_err"`
+	Items     []Item `json:"items"`
+	Lines     int    `json:"lines"`
+	Size      int64  `json:"size"`
 }
 
 func Status() StatusInfo {
-	have := map[string]bool{}
-	text := app.ReadText(Path())
-	for _, l := range readLines() {
-		have[norm(l)] = true
+	st := StatusInfo{Path: Path(), FileState: "ok"}
+	data, err := os.ReadFile(st.Path)
+	if err != nil {
+		data = nil
+		st.FileState = "unreadable"
+		if os.IsNotExist(err) {
+			st.FileState = "missing"
+		}
 	}
-	st := StatusInfo{Path: Path(), Lines: strings.Count(text, "\n")}
-	if fi, err := os.Stat(Path()); err == nil {
-		st.Size = fi.Size()
+	text := string(data)
+	st.Size = int64(len(data))
+	st.Lines = strings.Count(text, "\n")
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		st.Lines++
+	}
+	have := map[string]bool{}
+	for _, l := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+		have[norm(l)] = true
 	}
 	st.GeoHide = srcOf(text)
 	if as, ok := autoGet(); ok {
@@ -169,6 +184,8 @@ func Status() StatusInfo {
 
 // Toggle adds or removes a preset block (hosts_toggle).
 func Toggle(id string) (bool, error) {
+	mu.Lock()
+	defer mu.Unlock()
 	ls, err := blockLines(id)
 	if err != nil {
 		return false, err
@@ -182,6 +199,20 @@ func Toggle(id string) (bool, error) {
 		drop := map[string]bool{}
 		for _, l := range ls {
 			drop[norm(l)] = true
+		}
+		// Lines shared with another enabled block stay: blocks
+		// overlap (spotify/spotifyext, ai/spotify).
+		for _, other := range enabledIDs(cur) {
+			if other == id {
+				continue
+			}
+			ols, err := blockLines(other)
+			if err != nil {
+				continue
+			}
+			for _, l := range ols {
+				delete(drop, norm(l))
+			}
 		}
 		var out []string
 		for _, l := range cur {
@@ -203,6 +234,8 @@ func Toggle(id string) (bool, error) {
 
 // AddBlocks enables several presets at once (full install adds the router's default set).
 func AddBlocks(ids []string) error {
+	mu.Lock()
+	defer mu.Unlock()
 	cur := trimTail(readLines())
 	have := map[string]bool{}
 	for _, l := range cur {
@@ -524,10 +557,10 @@ func extrasLines(cur []string, baseText string) []string {
 // replace also moves a running auto-update to the new list (router behaviour).
 func applyList(region, text string, extras []string) (int, error) {
 	on := enabledIDs(readLines())
-	if err := app.WriteText(basePath(), text); err != nil {
+	if err := write(compose(text, on, extras)); err != nil {
 		return 0, err
 	}
-	if err := write(compose(text, on, extras)); err != nil {
+	if err := app.WriteText(basePath(), text); err != nil {
 		return 0, err
 	}
 	if st, ok := autoGet(); ok {
@@ -544,12 +577,18 @@ func ReplaceGeoHide(ctx context.Context, region string) error {
 	if err != nil {
 		return err
 	}
-	_, err = applyList(region, t, nil)
+	mu.Lock()
+	defer mu.Unlock()
+	// Carry the user's own lines over the replacement, like AutoTick.
+	baseText, _ := readBase()
+	_, err = applyList(region, t, extrasLines(readLines(), baseText))
 	return err
 }
 
 // SetAuto switches the daily refresh of the current list (router: hosts_auto).
 func SetAuto(on bool) (StatusInfo, error) {
+	mu.Lock()
+	defer mu.Unlock()
 	if !on {
 		autoClear()
 		return Status(), nil
@@ -611,6 +650,11 @@ func Due(now time.Time) bool {
 
 var tickBusy atomic.Bool
 
+// mu serializes every hosts read-modify-write: Toggle/AddBlocks/
+// ReplaceGeoHide/SetAuto/AutoTick/Reset/FileSet otherwise lose
+// each other's edits.
+var mu sync.Mutex
+
 // AutoTick is the daily refresh itself (router: hosts_auto_tick): a fresh copy of
 // the list with the preset blocks and the user's own lines carried over. Any
 // failure keeps the previous list and is remembered in the auto state.
@@ -633,9 +677,6 @@ func AutoTick(ctx context.Context) {
 		app.Logf("Hosts: список %s в hosts заменён вручную — ежедневное обновление выключено", srcName(st.Src))
 		return
 	}
-	baseText, _ := readBase()
-	cur := readLines()
-	ex := extrasLines(cur, baseText)
 	t, err := fetchList(ctx, st.Src)
 	if err != nil {
 		st.Err = err.Error()
@@ -643,10 +684,23 @@ func AutoTick(ctx context.Context) {
 		app.Logf("Hosts: свежий список %s не скачался — остался прежний", srcName(st.Src))
 		return
 	}
+	// Re-read under the lock: the fetch took time and a manual edit
+	// meanwhile must not be overwritten by stale extras.
+	mu.Lock()
+	defer mu.Unlock()
+	baseText, _ := readBase()
+	cur := readLines()
+	ex := extrasLines(cur, baseText)
 	out := compose(t, enabledIDs(cur), ex)
-	_ = app.WriteText(basePath(), t)
 	if strings.Join(out, "\n") != strings.Join(trimTail(cur), "\n") {
 		if err := write(out); err != nil {
+			st.Err = err.Error()
+			autoPut(st)
+			return
+		}
+		// Base only after the live file: a diverged base resurrects
+		// removed lines as "extras" on the next tick.
+		if err := app.WriteText(basePath(), t); err != nil {
 			st.Err = err.Error()
 			autoPut(st)
 			return
@@ -666,6 +720,8 @@ func AutoTick(ctx context.Context) {
 
 // Reset returns the stock Windows hosts file and drops the list/auto state.
 func Reset() error {
+	mu.Lock()
+	defer mu.Unlock()
 	autoClear()
 	app.Remove(basePath())
 	return write(strings.Split(defaultHosts, "\n"))
@@ -688,6 +744,8 @@ func FileGet() (string, error) {
 }
 
 func FileSet(content string) error {
+	mu.Lock()
+	defer mu.Unlock()
 	if strings.TrimSpace(content) == "" {
 		return fmt.Errorf("пустой файл — сохранение отменено")
 	}

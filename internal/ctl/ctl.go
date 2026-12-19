@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -23,12 +24,15 @@ import (
 
 // Commands — the fixed set, nothing else is accepted.
 const (
-	CmdStatus    = "status"
-	CmdZapretOn  = "zapret_on"
-	CmdZapretOff = "zapret_off"
-	CmdVPNOn     = "vpn_on"
-	CmdVPNOff    = "vpn_off"
-	CmdShutdown  = "shutdown"
+	CmdStatus       = "status"
+	CmdPingOverlay  = "ping_overlay"
+	CmdPingPosition = "ping_position"
+	CmdAppIcon      = "app_icon"
+	CmdZapretOn     = "zapret_on"
+	CmdZapretOff    = "zapret_off"
+	CmdVPNOn        = "vpn_on"
+	CmdVPNOff       = "vpn_off"
+	CmdShutdown     = "shutdown"
 	// 1.3.10: the tray's «Автозапуск» checkbox.
 	CmdAutostartOn  = "autostart_on"
 	CmdAutostartOff = "autostart_off"
@@ -42,23 +46,36 @@ const PipeName = `\\.\pipe\ZapretManagerCtl`
 // of the production name (1.3.11).
 var pipeName = PipeName
 
+// ProtocolVersion is the ctl wire version. Requests without it
+// (v=0, older companions) are accepted; a newer major version is
+// rejected honestly instead of being half-understood.
+const ProtocolVersion = 1
+
 type Request struct {
-	Cmd string `json:"cmd"`
+	Cmd     string `json:"cmd"`
+	Version int    `json:"v,omitempty"`
 }
 
 type Response struct {
-	OK     bool    `json:"ok"`
-	Error  string  `json:"error,omitempty"`
-	Status *Status `json:"status,omitempty"`
+	OK      bool    `json:"ok"`
+	Version int     `json:"v,omitempty"`
+	Error   string  `json:"error,omitempty"`
+	Status  *Status `json:"status,omitempty"`
 }
 
 // Status is what the tray shows: plain words, live facts.
 type Status struct {
-	Host       string `json:"host"` // "service" | "console"
-	ZapretName string `json:"zapret_name"`
-	ZapretOn   bool   `json:"zapret_on"`
-	VPNOn      bool   `json:"vpn_on"`
-	Label      string `json:"label"`
+	PingPosition *app.PingPosition `json:"ping_position,omitempty"`
+	TrayTheme    string            `json:"tray_theme,omitempty"`
+	TrayPalette  app.ThemePalette  `json:"tray_palette,omitempty"`
+	PingOverlay  app.PingOverlay   `json:"ping_overlay"`
+	VPNPing      int               `json:"vpn_ping,omitempty"`
+	AppIcon      string            `json:"app_icon,omitempty"`
+	Host         string            `json:"host"` // "service" | "console"
+	ZapretName   string            `json:"zapret_name"`
+	ZapretOn     bool              `json:"zapret_on"`
+	VPNOn        bool              `json:"vpn_on"`
+	Label        string            `json:"label"`
 	// Autostart is the host mode's boot state, read live from the
 	// system (1.3.10): the service's start type, or the tray host's
 	// logon Run entry. AutostartKnown=false means the fact could not
@@ -128,7 +145,8 @@ func statusFacts() Status {
 		st.ZapretName = "Zapret"
 		st.ZapretOn = s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)
 	}
-	st.VPNOn = routing.Load().VPN.Enabled && routing.EngineRunning()
+	cfg := routing.Load()
+	st.VPNOn = (!cfg.Standalone() || cfg.Astra.QUICVPN) && cfg.VPN.Enabled && routing.EngineRunning()
 	st.Label = st.ZapretName + onOff(st.ZapretOn) + " · VPN" + onOff(st.VPNOn)
 	return st
 }
@@ -206,6 +224,18 @@ func Execute(cmd string) (Status, error) {
 	switch cmd {
 	case CmdStatus:
 		return HostStatus(), nil
+	case CmdPingOverlay:
+		cfg := app.S().PingOverlay.Normalized()
+		delay := 0
+		if cfg.Enabled && cfg.VPNPanel {
+			delay = routing.OverlayVPNDelay()
+		}
+		return Status{PingOverlay: cfg, VPNPing: delay}, nil
+	case CmdPingPosition:
+		return Status{PingPosition: app.ReadPingPositionPreview()}, nil
+	case CmdAppIcon:
+		s := app.S()
+		return Status{AppIcon: s.AppIcon, TrayTheme: s.Theme, TrayPalette: s.ThemePalette}, nil
 	case CmdZapretOn, CmdZapretOff:
 		on := cmd == CmdZapretOn
 		s := app.S()
@@ -272,10 +302,54 @@ var (
 	actionDeadline = 25 * time.Second
 )
 
+// actionMu serializes mutating commands. Connections are served
+// concurrently (1.3.14), so without it zapret_on could race
+// zapret_off, a repeated command after an action-deadline timeout
+// could run beside the still-running first attempt, and shutdown
+// could interleave with an engine toggle. The lock is taken inside
+// the executor goroutine, so a timed-out action keeps holding it
+// until it actually finishes. Read-only commands never take it:
+// status must stay answerable while an action runs.
+var actionMu sync.Mutex
+
+func isMutating(cmd string) bool {
+	switch cmd {
+	case CmdZapretOn, CmdZapretOff, CmdVPNOn, CmdVPNOff,
+		CmdAutostartOn, CmdAutostartOff, CmdShutdown:
+		return true
+	}
+	return false
+}
+
+func isKnown(cmd string) bool {
+	switch cmd {
+	case CmdStatus, CmdPingOverlay, CmdPingPosition, CmdAppIcon:
+		return true
+	}
+	return isMutating(cmd)
+}
+
 // Handle is the pipe server's dispatch: request in, response out.
-func Handle(req Request) Response {
+// A panic in the executor must never take the host down with it:
+// it is recovered into an honest error response.
+func Handle(req Request) (resp Response) {
+	resp.Version = ProtocolVersion
+	defer func() {
+		if r := recover(); r != nil {
+			resp = Response{OK: false, Version: ProtocolVersion,
+				Error: fmt.Sprintf("ctl: internal error: %v", r)}
+		}
+	}()
+	if req.Version < 0 || req.Version > ProtocolVersion {
+		resp.Error = fmt.Sprintf("ctl: unsupported protocol version %d", req.Version)
+		return resp
+	}
+	if !isKnown(req.Cmd) {
+		resp.Error = "ctl: unknown command"
+		return resp
+	}
 	deadline := actionDeadline
-	if req.Cmd == CmdStatus {
+	if !isMutating(req.Cmd) {
 		deadline = statusDeadline
 	}
 	type result struct {
@@ -283,13 +357,24 @@ func Handle(req Request) Response {
 		err error
 	}
 	ch := make(chan result, 1)
+	fn := executeFn // capture before the goroutine: no shared-var read inside it
 	go func() {
-		st, err := executeFn(req.Cmd)
+		defer func() {
+			if r := recover(); r != nil {
+				ch <- result{err: fmt.Errorf("ctl: internal error: %v", r)}
+			}
+		}()
+		if isMutating(req.Cmd) {
+			actionMu.Lock()
+			defer actionMu.Unlock()
+		}
+		st, err := fn(req.Cmd)
 		ch <- result{st, err}
 	}()
 	select {
 	case r := <-ch:
-		resp := Response{OK: r.err == nil, Status: &r.st}
+		resp.OK = r.err == nil
+		resp.Status = &r.st
 		if r.err != nil {
 			resp.Error = r.err.Error()
 		}
@@ -297,9 +382,12 @@ func Handle(req Request) Response {
 	case <-time.After(deadline):
 		if req.Cmd == CmdStatus {
 			st := LightStatus()
-			return Response{OK: true, Status: &st}
+			resp.OK = true
+			resp.Status = &st
+			return resp
 		}
-		return Response{OK: false, Error: "команда выполняется слишком долго — проверьте результат в панели"}
+		resp.Error = "ctl: command timed out, result unknown"
+		return resp
 	}
 }
 
@@ -389,7 +477,7 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "zapret", Label: "Zapret", Enabled: false},
 			{ID: "vpn", Label: "VPN", Enabled: false},
 			{ID: "autostart", Label: "Автозапуск", Enabled: false},
-			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+			{ID: "shutdown", Label: "Выключить приложение", Enabled: false},
 		}
 	}
 	if st.Light {
@@ -403,7 +491,7 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 			{ID: "zapret", Label: st.ZapretName + onOff(st.ZapretOn), Checked: st.ZapretOn, Enabled: false},
 			{ID: "vpn", Label: "VPN" + onOff(st.VPNOn), Checked: st.VPNOn, Enabled: false},
 			{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: false},
-			{ID: "shutdown", Label: "Выключить всё", Enabled: false},
+			{ID: "shutdown", Label: "Выключить приложение", Enabled: false},
 		}
 	}
 	return []MenuItem{
@@ -414,6 +502,6 @@ func MenuModel(st Status, reachable bool, downNote string) []MenuItem {
 		// The checkbox carries the state; an unreadable state disables
 		// the item rather than showing a guessed check (1.3.10).
 		{ID: "autostart", Label: "Автозапуск", Checked: st.Autostart, Enabled: st.AutostartKnown},
-		{ID: "shutdown", Label: "Выключить всё", Enabled: true},
+		{ID: "shutdown", Label: "Выключить приложение", Enabled: true},
 	}
 }

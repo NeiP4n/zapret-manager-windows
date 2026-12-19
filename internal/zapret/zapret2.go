@@ -1,6 +1,7 @@
 package zapret
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,6 +156,9 @@ func GetStatus2() Status2 {
 }
 
 func build2Args() ([]string, error) {
+	if err := checkScope(); err != nil {
+		return nil, err
+	}
 	p := GetPorts2()
 	lua := filepath.Join(app.BinZapret2, "lua")
 	args := []string{}
@@ -188,7 +192,11 @@ func build2Args() ([]string, error) {
 	}
 	args = append(args, blobArgs()...)
 	n := 0
-	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
+	ipsetArg, err := foreignIpsetArg()
+	if err != nil {
+		return nil, err
+	}
+	var bodyArgs []string
 	bodyLines := Lines(Opt2Get())
 	if wsOn {
 		bodyLines = append([]string{youtubeWSProfile(wsMode)}, bodyLines...)
@@ -200,13 +208,30 @@ func build2Args() ([]string, error) {
 		}
 		t = strings.ReplaceAll(t, "<HOSTLIST_NOAUTO>", "--hostlist-exclude="+ExcludeList)
 		t = strings.ReplaceAll(t, "<HOSTLIST>", "--hostlist-exclude="+ExcludeList)
-		var fields []string
 		for _, f := range strings.Fields(t) {
-			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
+			bodyArgs = append(bodyArgs, absPathArg(strings.ReplaceAll(f, `"`, "")))
 			n++
 		}
-		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
+	// Traffic-mode scope (1.3.17): same shrink as the winws1 contour.
+	if err := applyScope(&bodyArgs); err != nil {
+		return nil, err
+	}
+	// The tunnel exclusion lands in EVERY section (1.3.17): inserted
+	// over the whole body stream, where the --new boundaries are
+	// visible — per line they are not.
+	if ipsetArg != "" {
+		bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	}
+	// Partial overlaps need negative selectors in both modes.
+	arg, ok, err := vpnHostlistExcludeArg()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
+	}
+	args = append(args, bodyArgs...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия Zapret2 пуста")
 	}
@@ -214,43 +239,79 @@ func build2Args() ([]string, error) {
 }
 
 func Restart2() error {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	return restart2Locked()
+}
+
+func restart2Locked() error {
+	if err := CheckSavedCompatibility(); err != nil {
+		return errors.Join(err, stopBothChecked())
+	}
 	if app.S().DirectAll { // «Всё напрямую» (П11)
-		osx.ProcStop(Proc2Name)
-		return nil
+		return stopRestartProcess(Proc2Name)
 	}
 	s := app.S()
 	SyncPorts2() // ports follow the strategy2 profiles, like in Zapret (П4)
 	if !Installed2() || !s.Zapret2Enabled {
-		osx.ProcStop(Proc2Name)
-		return nil
+		return stopRestartProcess(Proc2Name)
+	}
+	if err := checkLaunchPolicy(); err != nil {
+		stopErr := stopRestartProcess(Proc2Name)
+		if errors.Is(err, errScopeEmpty) || errors.Is(err, errDirectTrafficMode) {
+			return stopErr
+		}
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
 	}
 	args, err := build2Args()
 	if err != nil {
-		return err
+		stopErr := stopRestartProcess(Proc2Name)
+		if errors.Is(err, errScopeEmpty) {
+			// A scoped mode with no eligible destinations is a normal pause.
+			return stopErr
+		}
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
 	}
-	if err := osx.ProcStart(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}); err != nil {
-		return err
+	if err := startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: Proc2Name, Exe: Winws2Exe(), Args: args, Dir: app.BinZapret2, Restart: true}, true)); err != nil {
+		stopErr := stopRestartProcess(Proc2Name)
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
 	}
 	time.Sleep(700 * time.Millisecond)
 	if st := osx.ProcStatus(Proc2Name); !st.Running && !app.Dev {
-		return crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
+		err := crashErr("winws2", "zapret2", Proc2Name, Winws2Exe())
+		return errors.Join(err, stopRestartProcess(Proc2Name))
 	}
 	return nil
 }
 
 // SetEnabled2 starts/stops Zapret2. Zapret and Zapret2 can't run together unless expert mode.
 func SetEnabled2(on bool) error {
-	if on && app.S().DirectAll {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if !on {
+		app.Update(func(s *app.Settings) { s.Zapret2Enabled = false })
+		return osx.ProcStopChecked(Proc2Name)
+	}
+	s := app.S()
+	if s.DirectAll {
 		return app.ErrDirectAll
+	}
+	s.Zapret2Enabled = true
+	if err := savedCompatibility(s); err != nil {
+		return err
+	}
+	if err := checkLaunchPolicy(); err != nil {
+		stopOnPolicyFailure(err)
+		return err
 	}
 	if !Installed2() {
 		return fmt.Errorf("Zapret2 не установлен")
 	}
-	if on && app.S().ZapretEnabled && osx.ProcRunning(ProcName) && !app.S().Expert {
-		return fmt.Errorf("работает Zapret — он несовместим с Zapret2. Остановите Zapret или включите Expert mode")
-	}
-	app.Update(func(s *app.Settings) { s.Zapret2Enabled = on })
-	return Restart2()
+	app.Update(func(s *app.Settings) { s.Zapret2Enabled = true })
+	return restart2Locked()
 }
 
 func SetOpt2(content string) error {

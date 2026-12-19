@@ -4,11 +4,39 @@ ZM.page('dash', {
   title: 'Дашборд',
   async render() {
     const d = ZM.dash || await ZM.api('status');
+    this.vpnStatus = await ZM.api('vpn_status').catch(() => null);
     ZM.eventsCache = (await ZM.api('events', { n: 12 }).catch(() => ({ items: [] }))).items || [];
     whatsNewCheck();
     return this.html(d);
   },
-  live(d) { if (!document.querySelector('.zm-modal:not([hidden])')) document.getElementById('page').innerHTML = this.html(d); },
+  live(d) {
+    if (!document.querySelector('.zm-modal:not([hidden])')) {
+      const page=document.getElementById('page'), shutdown=page.querySelector('#shutdownBox');
+      const pending=shutdown?.querySelector('[data-act=shutdownYes]');
+      const focused=document.activeElement, restore=pending && shutdown.contains(focused);
+      const focusKey=!restore && focused && page.contains(focused) && focused.dataset?.act
+        ? focused.dataset.act : null;
+      const openDetails=[...page.querySelectorAll('details')].map(x=>x.open);
+      page.innerHTML=this.html(d);
+      [...page.querySelectorAll('details')].forEach((x,i)=>{ if(openDetails[i]) x.open=true; });
+      if(focusKey) page.querySelector(`[data-act="${focusKey}"]`)?.focus({preventScroll:true});
+      const replacement=page.querySelector('#shutdownBox');
+      if(pending&&replacement){
+        replacement.replaceWith(shutdown);
+        if(restore)focused.focus({preventScroll:true});
+      }
+    }
+    if (this.vpnPolling) return;
+    const navigation = ZM.navigationEpoch;
+    this.vpnPolling = true;
+    ZM.api('vpn_status').then(st => {
+      if (ZM.cur !== 'dash' || ZM.navigationEpoch !== navigation) return;
+      const changed = JSON.stringify(this.vpnStatus) !== JSON.stringify(st);
+      this.vpnStatus = st;
+      const box = document.getElementById('dashboardTrafficMode');
+      if (changed && box && !box.contains(document.activeElement)) box.innerHTML = vpnModeHTML(st);
+    }).catch(() => {}).finally(() => { this.vpnPolling = false; });
+  },
   html(d) {
     const s = d.sys, z = d.zapret;
     const mem = s.mem_total ? Math.round(s.mem_used * 100 / s.mem_total) : 0;
@@ -20,13 +48,12 @@ ZM.page('dash', {
     if (!d.internet) warn += notice('warn', 'Нет связи с интернетом (google.com:443 не отвечает).');
 
     const zr = z.installed
-      ? `${row('Состояние', stBadge(true, z.running, { off: z.enabled ? 'не запущен' : 'выключен' }))}
-         ${row('Версия', esc(z.version || '—'))}
+      ? `${row('Версия', esc(z.version || '—'))}
          ${row('Стратегия', `<b>${esc(z.strategy || '—')}</b>`)}
          ${z.flowseal ? row('Flowseal', esc(z.flowseal)) : ''}
          ${row('Процесс', procInfo(z.proc) || '—')}
          <div class="zm-actions">
-           ${z.running ? btn('zstop', 'Остановить') : btn('zstart', 'Запустить', 'pri')}
+           ${z.running ? btn('zstop', 'Остановить') : btn('zstart', 'Запустить', 'pri') + (z.enabled ? btn('zstop', 'Отключить автозапуск') : '')}
            ${btn('zrestart', 'Перезапустить')}
            <a class="btn" href="#zapret">Стратегии →</a>
          </div>`
@@ -43,7 +70,7 @@ ZM.page('dash', {
     const rtSub = !rt.installed ? 'движок не установлен' : rt.mode === 'off' ? 'выключено' : (rt.running ? 'работает: ' : 'остановлено: ') + ({ generated: 'Steer / Forkozz', mixomo: 'Mixomo' }[rt.mode] || rt.mode);
     const tiles = [
       t('zapret2', 'Zapret2', d.zapret2.installed ? (d.zapret2.running ? 'ok' : 'bad') : 'off', d.zapret2.installed ? (d.zapret2.running ? 'работает' : 'остановлен') : 'не установлен'),
-      t('doh', 'DNS over HTTPS', d.doh.installed ? (d.doh.running ? 'ok' : 'bad') : 'off', d.doh.installed ? esc(d.doh.current) + (d.doh.mode === 'windows' ? ' · Windows 11' : ' · свой прокси') : 'выключен'),
+      t('doh', 'DNS over HTTPS', dohStatusView(d.doh)[0], d.doh.installed && d.doh.mode === 'windows' ? esc(dohStatusView(d.doh)[1]) : d.doh.installed ? esc(d.doh.current) + ' · свой прокси' : 'выключен'),
       t('hosts', 'hosts', d.hosts_blocks ? 'ok' : 'off', d.hosts_blocks ? `включено блоков: ${d.hosts_blocks}` : 'блоки не добавлены'),
       t('tgproxy', 'TG WS Proxy', tgOn.length ? 'ok' : (d.tg || []).some(x => x.config.installed) ? 'bad' : 'off', tgOn.length ? tgOn.map(x => x.title.replace('TG WS Proxy ', '')).join(', ') : 'не запущен'),
       t('awg', 'AmneziaWG', awgOn.length ? 'ok' : (d.awg || []).length ? 'bad' : 'off', awgOn.length ? 'туннели: ' + awgOn.map(x => x.name).join(', ') : (d.awg || []).length ? 'туннели остановлены' : 'туннелей нет'),
@@ -52,27 +79,35 @@ ZM.page('dash', {
       t('system', 'QUIC в брандмауэре', d.quic_blocked ? 'warn' : 'off', d.quic_blocked ? 'UDP 443 заблокирован' : 'не блокируется'),
     ].join('');
 
-    return `${selfBanner()}${warn}${styleMeter(d)}
+    return `${selfBanner()}${warn ? `<div class="zm-notice-stack">${warn}</div>` : ''}${styleMeter(d)}
+    <div class="dashboard-layout">
+    ${card('Куда направлять трафик', `<p class="hint">Маршрут для трафика без отдельного правила.</p><div id="dashboardTrafficMode">${this.vpnStatus ? vpnModeHTML(this.vpnStatus) : '<p class="hint">Состояние VPN недоступно</p>'}</div>`, null, 'dashboard-traffic')}
+    <div class="dashboard-flow"><div class="dashboard-stack dashboard-stack-status">
     ${card('Всё напрямую', `
       ${tog('dall', 'Весь трафик — напрямую', 'Останавливает Zapret, Zapret2, маршрутизацию, прокси и туннели и возвращает обычный DNS. Настройки не сбрасываются: выключение режима вернёт всё как было (туннели AmneziaWG запустите вручную)', d.direct, 'direct')}
       ${d.direct ? notice('warn', 'Режим включён: обход блокировок полностью выключен, интернет работает как без Zapret Manager.') : ''}`)}
-    <div class="zm-cards c2">
       ${card('Zapret', zr, stBadge(z.installed, z.running))}
       ${card('Компьютер', `
-        ${row('Система', esc(s.os) + ' <span class="muted">' + esc(s.build) + '</span>')}
-        ${row('Имя', esc(s.host))}
+        ${row('Система', esc(s.os || '—') + ' <span class="muted">' + esc(s.build) + '</span>')}
+        ${row('Имя', esc(s.host || '—'))}
         ${row('Работает', dur(s.uptime))}
         ${row('IP', esc((s.ips || []).join(', ') || '—'))}
         ${row('Интернет', d.internet ? badge('ok', 'есть') : badge('bad', 'нет'))}
-        <div class="zm-row" style="display:block"><span class="lbl">Процессор ${s.cpu}%</span><div class="bar ${lvl(s.cpu)}"><i style="width:${s.cpu}%"></i></div></div>
-        <div class="zm-row" style="display:block"><span class="lbl">Память ${bytes(s.mem_used)} из ${bytes(s.mem_total)}</span><div class="bar ${lvl(mem)}"><i style="width:${mem}%"></i></div></div>`)}
-    </div>
-    ${card('Компоненты', `<div class="tiles">${tiles}</div>`)}
-    ${card('События', eventsHtml())}
+        ${typeof s.cpu === 'number' ? `<div class="zm-row" style="display:block"><span class="lbl">Процессор ${s.cpu}%</span><div class="bar ${lvl(s.cpu)}"><i style="width:${s.cpu}%"></i></div></div>` : row('Процессор', 'нет данных')}
+        ${s.mem_total ? `<div class="zm-row" style="display:block"><span class="lbl">Память ${bytes(s.mem_used)} из ${bytes(s.mem_total)}</span><div class="bar ${lvl(mem)}"><i style="width:${mem}%"></i></div></div>` : row('Память', 'нет данных')}`)}
+    </div><div class="dashboard-stack dashboard-stack-data">
+    ${card('Компоненты', `<div class="tiles">${tiles}</div>`, null, 'dashboard-components')}
+    ${card('События', eventsHtml(), null, 'dashboard-events-card')}
     ${card('Обновления', `<div id="vers">${ZM.versCache ? versTable(ZM.versCache) : '<p class="hint">Сравнить установленные версии с последними релизами на GitHub.</p>'}</div>`, btn('vers', 'Проверить', 'sm'))}
-    ${(d.host === 'service' || d.host === 'console') ? card('Выключение', `<div id="shutdownBox">${shutdownBoxHTML()}</div>`) : ''}`;
+    ${(d.host === 'service' || d.host === 'console') ? card('Выключение', `<div id="shutdownBox">${shutdownBoxHTML()}</div>`) : ''}</div></div><div class="dashboard-extras">${ZMMini.actions({ title: 'Быстрые переходы', optional: true, links: [
+      { href: '#zapret', label: 'Стратегии Zapret', sub: 'подбор и тест обхода' },
+      { href: '#vpn', label: 'VPN и подписки', sub: 'серверы и маршруты сайтов' },
+      { href: '#monitor', label: 'Пинг приложений', sub: 'задержка и маршруты программ' },
+      { href: '#system', label: 'Система и журналы', sub: 'служба, копии, логи' },
+    ] })}</div></div>`;
   },
   act: {
+    vpnMode(b) { return ZM.pages.vpn.act.vpnMode(b); },
     direct(b) { ZM.call('direct_set', { on: b.checked }, { title: b.checked ? 'Включение режима «Всё напрямую»' : 'Выключение режима «Всё напрямую»', mode: 'quiet', busy: b }); },
     shutdownAsk() {
       const c = document.getElementById('shutdownBox');
@@ -119,7 +154,7 @@ function shutdownBoxHTML() {
 function eventsHtml() {
   const ev = ZM.eventsCache || [];
   if (!ev.length) return '<p class="hint">Пока пусто. Здесь будут последние действия панели: установки, обновления, запуски и остановки компонентов.</p>';
-  return ev.map(e => `<div class="zm-row"><span class="lbl">${when(e.ts)}</span><span>${esc(e.text)}</span></div>`).join('');
+  return `<div class="dashboard-events">${ev.map(e => `<div class="dashboard-event"><span class="dashboard-event-time">${when(e.ts)}</span><span class="dashboard-event-text">${esc(e.text)}</span></div>`).join('')}</div>`;
 }
 
 // «Что нового» (П11): once after a self-update, show the release notes.

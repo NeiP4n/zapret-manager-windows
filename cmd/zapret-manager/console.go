@@ -57,7 +57,14 @@ func resolveHostMode(explicit string, f svcFacts) string {
 	return "console"
 }
 
-func hostMode() string { return resolveHostMode(app.S().HostMode, gatherSvcFacts()) }
+func hostMode() string { return resolveHostModeLazy(app.S().HostMode, gatherSvcFacts) }
+
+func resolveHostModeLazy(explicit string, facts func() svcFacts) string {
+	if explicit == "console" || explicit == "service" {
+		return explicit
+	}
+	return resolveHostMode(explicit, facts())
+}
 
 // ---- the launch fork (§3.2 / §11.8) ----
 
@@ -186,7 +193,9 @@ func panelUp() bool {
 			return true
 		}
 	}
-	resp, err := http.Get(web.BaseURL() + "/byetube.pac")
+	// The fallback is also used on the tray's message thread.
+	// An unresponsive panel must not block shell recovery forever.
+	resp, err := (&http.Client{Timeout: 800 * time.Millisecond}).Get(web.BaseURL() + "/byetube.pac")
 	if err == nil {
 		resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
@@ -306,8 +315,12 @@ func runConsoleSession() error {
 			}
 		}
 	}()
+	started := time.Now()
 	if err := waitPanel(15 * time.Second); err == nil {
+		app.Logf("startup: HTTP-панель готова через %s", time.Since(started).Round(time.Millisecond))
 		osx.OpenURL(web.LoginURL())
+	} else {
+		app.Logf("startup: HTTP-панель не готова через %s: %v", time.Since(started).Round(time.Millisecond), err)
 	}
 	<-runDone
 	return runErr
@@ -344,15 +357,11 @@ func toServiceFromConsole() error {
 // service, restore its automatic start, start it, fix the shortcuts).
 func toServiceHelper(pidArg string) int {
 	pid, _ := strconv.Atoi(pidArg)
-	if pid > 0 {
-		deadline := time.Now().Add(60 * time.Second)
-		for osx.ProcessAlive(pid) && time.Now().Before(deadline) {
-			time.Sleep(200 * time.Millisecond)
-		}
-		if osx.ProcessAlive(pid) {
-			app.Logf("to-service-helper: консоль (pid %d) не завершилась за 60 секунд", pid)
-			return 1
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := waitHostExit(ctx, pid, osx.ProcessAlive, 200*time.Millisecond); err != nil {
+		app.Logf("to-service-helper: старый хост не завершился: %v", err)
+		return 1
 	}
 	if err := install(); err != nil {
 		app.Logf("to-service-helper: %v", err)
@@ -364,15 +373,9 @@ func toServiceHelper(pidArg string) int {
 
 // ---- console restart after a self-update ----
 
-// consoleRestartHelper is the detached second half of a self-update in
-// a foreground host (1.3.5). It waits for the old host process to exit —
-// 10 seconds of grace for the orderly path (the host was asked to exit
-// via app.RequestExit), then TerminateProcess by design: a host that
-// ignores the request must not veto its own update — the next boot
-// heals the system state a hard kill leaves behind (running.lock).
-// Once the old process is dead it raises a fresh windowless host from
-// the installed (already swapped-in) copy and records the outcome in
-// the update marker.
+// consoleRestartHelper waits for orderly shutdown before starting the new
+// host. A timeout is a failed update handoff, not permission to kill the
+// old process and interrupt its cleanup.
 func consoleRestartHelper(pidArg string) int {
 	fail := func(format string, a ...any) int {
 		msg := fmt.Sprintf(format, a...)
@@ -384,20 +387,10 @@ func consoleRestartHelper(pidArg string) int {
 	if pid <= 0 {
 		return fail("не задан pid старого хоста")
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for osx.ProcessAlive(pid) && time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
-	}
-	if osx.ProcessAlive(pid) {
-		app.Logf("console-restart-helper: хост (pid %d) не вышел за 10 секунд — завершаем принудительно", pid)
-		osx.KillPID(pid)
-		deadline = time.Now().Add(10 * time.Second)
-		for osx.ProcessAlive(pid) && time.Now().Before(deadline) {
-			time.Sleep(200 * time.Millisecond)
-		}
-		if osx.ProcessAlive(pid) {
-			return fail("старый процесс (pid %d) не завершился", pid)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := waitHostExit(ctx, pid, osx.ProcessAlive, 200*time.Millisecond); err != nil {
+		return fail("старый хост (pid %d) не завершился штатно: %v", pid, err)
 	}
 	if err := osx.SpawnDetached(app.ExePath(), nil); err != nil {
 		return fail("не удалось запустить новый хост: %v", err)

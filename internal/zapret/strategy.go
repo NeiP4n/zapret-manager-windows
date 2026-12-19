@@ -45,7 +45,8 @@ func mutate(fn func(body []string) ([]string, error)) error {
 		return ErrNotInstalled
 	}
 	snap := app.S()
-	custom, body := extractCustom(LoadBody())
+	oldBody := LoadBody()
+	custom, body := extractCustom(oldBody)
 	body, err := fn(body)
 	if err != nil {
 		return err
@@ -56,9 +57,18 @@ func mutate(fn func(body []string) ([]string, error)) error {
 		return err
 	}
 	if err := SaveBody(body); err != nil {
+		restoreSettings(snap)
 		return err
 	}
-	return Restart()
+	if err := Restart(); err != nil {
+		_ = SaveBody(oldBody)
+		restoreSettings(snap)
+		if rerr := Restart(); rerr != nil {
+			return fmt.Errorf("%v (rollback restart: %v)", err, rerr)
+		}
+		return err
+	}
+	return nil
 }
 
 // checkBody validates the FINAL body (after syncBlocks/insertCustom — the
@@ -89,7 +99,8 @@ func mutateRaw(fn func(body []string) ([]string, error)) error {
 		return ErrNotInstalled
 	}
 	snap := app.S()
-	body, err := fn(LoadBody())
+	oldBody := LoadBody()
+	body, err := fn(oldBody)
 	if err != nil {
 		return err
 	}
@@ -100,9 +111,18 @@ func mutateRaw(fn func(body []string) ([]string, error)) error {
 		return err
 	}
 	if err := SaveBody(body); err != nil {
+		restoreSettings(snap)
 		return err
 	}
-	return Restart()
+	if err := Restart(); err != nil {
+		_ = SaveBody(oldBody)
+		restoreSettings(snap)
+		if rerr := Restart(); rerr != nil {
+			return fmt.Errorf("%v (rollback restart: %v)", err, rerr)
+		}
+		return err
+	}
+	return nil
 }
 
 // ---------------- user block (#CustomStart…#CustomEnd) ----------------

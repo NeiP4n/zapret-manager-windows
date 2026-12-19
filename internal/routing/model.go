@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/astra"
 )
 
 const itdRaw = "https://raw.githubusercontent.com/itdoginfo/allow-domains/main"
@@ -150,6 +151,8 @@ type Mixomo struct {
 }
 
 type Config struct {
+	Astra      AstraSettings `json:"astra,omitzero"`
+	desktop    *astra.Desktop
 	Sections   []Section `json:"sections"`
 	Steer      Steer     `json:"steer"`
 	Mixomo     Mixomo    `json:"mixomo"`
@@ -174,10 +177,12 @@ type Config struct {
 	// goes when no bucket, section or Steer claims it. "" = not chosen
 	// (legacy behaviour: MATCH,DIRECT, Zapret left as the user set it);
 	// "vpn" | "direct" | "zapret" — the three plain-words options on
-	// the VPN page. Buckets and sections outrank the mode (they are
-	// explicit lists; the mode is only the fallthrough), and Generate
-	// honours "vpn" only while the VPN group really exists — the mode
-	// degrades to DIRECT rather than blackholing traffic.
+	// the VPN page. Direct overrides all managed routing and suppresses
+	// Zapret without changing saved preferences. In VPN/Zapret modes
+	// explicit buckets and sections precede the default. In supported
+	// managed policies, active Zapret destinations precede VPN; Direct
+	// exclusions still prevent their processing. Other protected VPN
+	// selectors reject traffic when the VPN group is unavailable.
 	TrafficMode string `json:"traffic_mode"`
 	// ForeignVPNOff turns the foreign-VPN peace off (1.3.6, решение №11):
 	// absent/false in old configs = peace ON (the right zero value, Р-6).
@@ -186,6 +191,11 @@ type Config struct {
 	// NOT persisted in the routing KV — Restart fills it from
 	// state/foreignvpn.json; tests construct it by hand.
 	Foreign *ForeignSnapshot `json:"-"`
+	// OwnEndpoints is the resolved IP set of the manager's own
+	// tunnel endpoints (1.3.18), filled by Restart next to Foreign:
+	// Generate puts it into tun.route-exclude-address so the tunnel
+	// transport never routes into the tunnel itself. NOT persisted.
+	OwnEndpoints []string `json:"-"`
 }
 
 var (
@@ -200,8 +210,17 @@ var (
 const TachyonCatalogID = "tachyon"
 
 func Load() Config {
-	c := Config{DNSMode: "fake-ip", ListsIv: "1d", CtrlPort: 9097, Steer: Steer{Tunnels: 2, I1: "quic"}}
-	kv.Load(&c)
+	c, _ := loadChecked()
+	return c
+}
+
+func loadChecked() (Config, error) {
+	defaults := Config{DNSMode: "fake-ip", ListsIv: "1d", CtrlPort: 9097, Steer: Steer{Tunnels: 2, I1: "quic"}}
+	c := defaults
+	err := kv.LoadChecked(&c)
+	if err != nil {
+		c = defaults
+	}
 	if c.CtrlPort == 0 {
 		c.CtrlPort = 9097
 	}
@@ -217,7 +236,7 @@ func Load() Config {
 	if !found {
 		c.Catalogs = append([]Catalog{{ID: TachyonCatalogID, Title: "Tachyon Lists", Enabled: false}}, c.Catalogs...)
 	}
-	return c
+	return c, err
 }
 
 func save(c Config) error { return kv.Save(&c) }

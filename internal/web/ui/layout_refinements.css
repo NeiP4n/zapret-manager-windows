@@ -1,0 +1,138 @@
+/* Keep related cards together; generic page packing must not split these groups. */
+#page[data-page="zapret"] .zapret-card-pair,
+#page:is([data-page="steer"], [data-page="mixomo"]) > .route-service-layout {
+  display:grid;
+  grid-column:1 / -1 !important;
+  grid-template-columns:minmax(0,1fr);
+  gap:var(--layout-gap,16px);
+  align-items:start;
+  min-width:0;
+}
+.zapret-card-pair > .zm-card,
+.route-service-layout > .zm-card {
+  min-width:0;
+  max-width:100%;
+  margin:0;
+}
+#page:is([data-page="steer"], [data-page="mixomo"]) .route-service-layout > .zm-card {
+  grid-column:auto !important;
+  width:100%;
+}
+#page:is([data-page="steer"], [data-page="mixomo"]) .route-service-layout .checks {
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,10.5rem),1fr));
+  gap:var(--space-sm,8px);
+}
+.route-service-layout .checks .chk,
+.zapret-card-pair :is(.field,.zm-row) {
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+#page:is([data-page="steer"], [data-page="mixomo"]) > .zm-card:has(:is(#exT,#mConf,#groups)) {
+  grid-column:1 / -1 !important;
+}
+
+/* Simple home: use the whole row for the usually longest route list. */
+#page[data-page="simple"] > .zm-simple-page {
+  grid-column:1 / -1 !important;
+}
+#page[data-page="simple"] .zm-simple-page > .zm-simple-lanes {
+  grid-template-columns:minmax(0,1fr) !important;
+  gap:var(--layout-gap,16px);
+}
+@container (min-width:44rem) {
+  #page[data-page="zapret"] .zapret-card-pair,
+  #page:is([data-page="steer"], [data-page="mixomo"]) > .route-service-layout {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  #page[data-page="simple"] .zm-simple-page > .zm-simple-lanes {
+    grid-template-columns:repeat(2,minmax(0,1fr)) !important;
+  }
+  #page[data-page="simple"] .zm-simple-page .zm-simple-lane[data-route-lane="vpn"] {
+    grid-column:1 / -1;
+  }
+}
+@container (min-width:58rem) {
+  #page:is([data-page="steer"], [data-page="mixomo"]) > .route-service-layout {
+    grid-template-columns:repeat(3,minmax(0,1fr));
+  }
+  #page:is([data-page="steer"], [data-page="mixomo"]) .route-service-layout > .zm-card:has(.checks) {
+    grid-column:span 2 !important;
+  }
+  #page[data-page="simple"] .zm-simple-page .zm-simple-lane[data-route-lane="vpn"]
+    :is(.zm-simple-lane-entries,.zm-route-category-body) {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  #page[data-page="simple"] .zm-simple-lane[data-route-lane="vpn"] .zm-simple-lane-entries
+    > :is(details[open], :only-child) {
+    grid-column:1 / -1;
+  }
+}
+
+/* Avoid a one-card partial row before a full-width routing group. */
+:root[data-block-layout] #page:is([data-page="steer"],[data-page="mixomo"]) > .zm-card:has(~ .route-service-layout) {
+  grid-column:1 / -1 !important;
+}
+
+
+/* Steer: settings and preview stack independently beside the service form. */
+#page[data-page="steer"] > .route-service-layout.steer-workspace {grid-template-columns:minmax(0,1fr);align-items:start}
+#page[data-page="steer"] > .steer-workspace > .zm-card:has(#stDom) {grid-column:1!important}
+#page[data-page="steer"] .steer-config-stack {display:grid;align-content:start;min-width:0;gap:var(--layout-gap,16px)}
+#page[data-page="steer"] .steer-config-stack > .zm-card {margin:0;min-width:0;max-width:100%}
+#page[data-page="steer"] .steer-config-stack :is(#exT,#exP) {min-width:0!important;flex-basis:10rem!important;max-width:100%}
+@container (min-width:44rem) {
+  #page[data-page="steer"] > .route-service-layout.steer-workspace {grid-template-columns:minmax(0,.95fr) minmax(0,1.05fr)}
+  #page[data-page="steer"] > .steer-workspace > .zm-card:has(#stDom) {grid-column:2!important}
+}
+
+
+/* One file drop/preview pattern for page and startup wallpapers. */
+.appearance-media-preview {
+  position:relative;
+  display:grid;
+  isolation:isolate;
+  place-items:center;
+  width:100%;
+  height:clamp(112px, 17vh, 156px);
+  margin:0 0 var(--space-sm, 8px);
+  padding:12px;
+  overflow:hidden;
+  border:1px dashed var(--line);
+  border-radius:var(--r, 12px);
+  background:var(--panel) center / cover no-repeat;
+  color:var(--text);
+  cursor:pointer;
+  font:inherit;
+  text-align:center;
+}
+.appearance-media-preview:is(:hover, :focus-visible, .is-drop) { border-color:var(--accent); }
+.appearance-media-preview:not([data-has-media="true"]):is(:hover, .is-drop) { background-color:var(--accent-bg); }
+.appearance-media-preview .appearance-media-placeholder { margin-bottom:2em; font-weight:600; }
+.appearance-media-preview[data-has-media="true"] .appearance-media-placeholder { display:none; }
+.appearance-media-preview .appearance-media-hint {
+  position:absolute; inset:auto 8px 8px; z-index:1; justify-self:center;
+  padding:4px 8px; border-radius:8px;
+  background:var(--panel); color:var(--text);
+  font-size:.86em; line-height:1.35;
+}
+.appearance-media-preview video {
+  position:absolute; inset:0; width:100%; height:100%;
+  object-fit:cover; pointer-events:none;
+}
+
+
+/* Keep the author link and its local appreciation control together. */
+.zm-author-actions { display:inline-flex; align-items:center; gap:3px; margin-inline-start:auto; }
+.zm-side-signature .zm-author-actions .zm-author-credit { margin-inline-start:0; }
+.zm-author-heart {
+  appearance:none; display:inline-grid; place-items:center; width:26px;height:26px;
+  padding:0;border:1px solid transparent;border-radius:6px;cursor:pointer;
+  background:transparent;color:var(--muted);
+  transition:background-color .15s ease,color .15s ease;
+}
+.zm-author-heart svg { width:14px;height:14px;display:block; }
+.zm-author-heart:hover { background:var(--hover);color:var(--text); }
+.zm-author-heart:focus-visible { outline:2px solid var(--focus,var(--accent)); outline-offset:2px; }
+.zm-author-heart[aria-pressed="true"] { color:#e65772; }
+.zm-author-heart[aria-pressed="true"] svg { fill:currentColor; }
+@media (prefers-reduced-motion:reduce) { .zm-author-heart { transition:none!important; } }

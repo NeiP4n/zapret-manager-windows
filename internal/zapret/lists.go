@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -17,6 +19,8 @@ var listFiles = map[string]string{
 	"user":    UserList,
 	"google":  GoogleList,
 }
+
+var listMu sync.Mutex
 
 var ListOrder = []string{"exclude", "user", "google"}
 
@@ -71,6 +75,8 @@ func ListGet(id string) (string, ListInfo, error) {
 
 // ListSet saves a list: trims lines, collapses runs of blank lines, restarts winws.
 func ListSet(id, content string) (ListInfo, error) {
+	listMu.Lock()
+	defer listMu.Unlock()
 	li, err := ListInfoOf(id)
 	if err != nil {
 		return li, err
@@ -97,7 +103,9 @@ func ListSet(id, content string) (ListInfo, error) {
 	if err := app.WriteText(li.Path, strings.Join(out, "\n")+"\n"); err != nil {
 		return li, err
 	}
-	_ = Restart()
+	if err := Restart(); err != nil {
+		return li, err
+	}
 	return ListInfoOf(id)
 }
 
@@ -114,15 +122,24 @@ func ListRestore(ctx context.Context, id string) (ListInfo, error) {
 	if err != nil || strings.TrimSpace(t) == "" {
 		return ListInfo{}, fmt.Errorf("не удалось скачать список исключений — текущий список не тронут")
 	}
+	listMu.Lock()
+	defer listMu.Unlock()
+	if Nochange(app.ReadText(p)) {
+		return ListInfo{}, fmt.Errorf("exclude list is protected by #nochange")
+	}
 	if err := app.WriteText(p, t); err != nil {
 		return ListInfo{}, err
 	}
-	_ = Restart()
+	if err := Restart(); err != nil {
+		return ListInfo{}, err
+	}
 	return ListInfoOf("exclude")
 }
 
 // ListNochange toggles the #nochange protection on a list or on the strategy ("strategy").
 func ListNochange(id string, on bool) error {
+	listMu.Lock()
+	defer listMu.Unlock()
 	if id == "strategy" {
 		return SetNochange(on)
 	}
@@ -160,8 +177,15 @@ func SetExclAuto(v string) error {
 }
 
 // ExclTick refreshes the exclusion list if it changed (zapret_excl_tick, run by the scheduler).
+var exclTickBusy atomic.Bool
+
 func ExclTick(ctx context.Context) {
+	if !exclTickBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer exclTickBusy.Store(false)
 	if !Installed() {
+
 		return
 	}
 	p := ListPath(ExcludeList)
@@ -173,14 +197,23 @@ func ExclTick(ctx context.Context) {
 	if err != nil || !strings.Contains(t, ".") || t == cur {
 		return
 	}
+	listMu.Lock()
+	defer listMu.Unlock()
+	if Nochange(app.ReadText(p)) {
+		return
+	}
 	if app.WriteText(p, t) == nil {
 		app.Logf("Список исключений Zapret обновлён по расписанию")
-		_ = Restart()
+		if err := Restart(); err != nil {
+			app.Logf("zapret list restart: %v", err)
+		}
 	}
 }
 
 // AddUserDomain appends a domain to the user hostlist (used by the domain test "add to list").
 func AddUserDomain(domains []string) error {
+	listMu.Lock()
+	defer listMu.Unlock()
 	p := ListPath(UserList)
 	cur := app.ReadText(p)
 	have := map[string]bool{}

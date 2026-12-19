@@ -5,6 +5,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,28 +34,46 @@ type obj = map[string]any
 
 var in = bufio.NewReader(os.Stdin)
 
+func rebindInput(input io.Reader) { in = bufio.NewReader(input) }
+
 func call(cmd string, args obj) (obj, error) {
-	b, _ := json.Marshal(args)
-	req, _ := http.NewRequest("POST", web.BaseURL()+"/api/"+cmd, bytes.NewReader(b))
+	return callContext(context.Background(), cmd, args)
+}
+
+func callContext(ctx context.Context, cmd string, args obj) (obj, error) {
+	b, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", web.BaseURL()+"/api/"+cmd, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("X-ZM", "1")
 	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: "zm_token", Value: web.Token()})
 	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("служба Zapret Manager не отвечает — запустите ZapretManager.exe")
+		return nil, fmt.Errorf("служба Zapret Manager не отвечает — запустите ZapretManager.exe: %w", err)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	var out obj
 	if err := json.Unmarshal(data, &out); err != nil {
 		var arr []any
-		if json.Unmarshal(data, &arr) == nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && json.Unmarshal(data, &arr) == nil {
 			return obj{"items": arr}, nil
 		}
 		return nil, err
 	}
 	if e, ok := out["error"].(string); ok && e != "" {
 		return out, fmt.Errorf("%s", e)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return out, fmt.Errorf("HTTP %d: запрос %s не выполнен", resp.StatusCode, cmd)
 	}
 	return out, nil
 }
@@ -159,8 +178,10 @@ func Status() error {
 }
 
 func Uninstall() error {
-	_, err := call("uninstall_all", nil)
-	return err
+	// The server allows 30 minutes plus a watchdog grace period.
+	ctx, cancel := context.WithTimeout(context.Background(), 32*time.Minute)
+	defer cancel()
+	return waitUninstallJob(ctx, callContext, 250*time.Millisecond)
 }
 
 func onoff(b bool, yes, no string) string {

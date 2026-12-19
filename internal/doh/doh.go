@@ -114,13 +114,21 @@ var presetMoved = []struct{ host, id string }{
 }
 
 func load() Config {
-	c := Config{Mode: "proxy", Provider: "cloudflare"}
-	kv.Load(&c)
+	c, _ := loadChecked()
+	return c
+}
+
+func loadChecked() (Config, error) {
+	defaults := Config{Mode: "proxy", Provider: "cloudflare"}
+	c := defaults
+	if err := kv.LoadChecked(&c); err != nil {
+		return defaults, err
+	}
 	if c.Mode == "" {
 		c.Mode = "proxy"
 	}
 	migrate(&c)
-	return c
+	return c, nil
 }
 
 // migrate brings older configs to the current catalog/model, like the router's
@@ -445,7 +453,10 @@ var (
 // BootCheck probes every effective bootstrap server for the active DoH host
 // (router: _doh_boot_live). Results are cached for 30 s — the panel polls status.
 func BootCheck(force bool) BootCheckInfo {
-	c := load()
+	c, err := loadChecked()
+	if err != nil || (!force && (!c.Enabled || c.Mode == "windows")) {
+		return BootCheckInfo{}
+	}
 	ref := effectiveRef(c)
 	host := urlHost(urlOfRef(ref))
 	src := "default"
@@ -533,50 +544,63 @@ func (c Config) bootstrapAuto(ref string) bool {
 const fwForceU, fwForceT = "ZM DoH Force UDP53", "ZM DoH Force TCP53"
 
 type StatusInfo struct {
-	Enabled    bool          `json:"installed"`
-	Provider   string        `json:"current"`
-	URL        string        `json:"url"`
-	CustomURL  string        `json:"custom_url"`
-	Mode       string        `json:"mode"`
-	Running    bool          `json:"running"`
-	Force      bool          `json:"force_dns"`
-	Bootstrap  string        `json:"bootstrap_custom"`
-	BootEff    []string      `json:"bootstrap"`
-	Providers  []Provider    `json:"providers"`
-	Own        []OwnServer   `json:"own"`
-	Failover   FailoverInfo  `json:"failover"`
-	BootCheck  BootCheckInfo `json:"boot_check"`
-	ClockSkew  int           `json:"clock_skew_sec"`
-	ClockBad   bool          `json:"clock_bad"`
-	Adapters   []Adapter     `json:"adapters"`
-	Stats      Stats         `json:"stats"`
-	Error      string        `json:"error,omitempty"`
-	Win11      bool          `json:"win11"`
-	HostsExtra bool          `json:"hosts_extra"`
+	NativeDNS         string        `json:"native_dns,omitempty"`
+	AdaptersReadError bool          `json:"adapters_read_error,omitempty"`
+	Enabled           bool          `json:"installed"`
+	Provider          string        `json:"current"`
+	URL               string        `json:"url"`
+	CustomURL         string        `json:"custom_url"`
+	Mode              string        `json:"mode"`
+	Running           bool          `json:"running"`
+	Force             bool          `json:"force_dns"`
+	Bootstrap         string        `json:"bootstrap_custom"`
+	BootEff           []string      `json:"bootstrap"`
+	Providers         []Provider    `json:"providers"`
+	Own               []OwnServer   `json:"own"`
+	Failover          FailoverInfo  `json:"failover"`
+	BootCheck         BootCheckInfo `json:"boot_check"`
+	ClockSkew         int           `json:"clock_skew_sec"`
+	ClockBad          bool          `json:"clock_bad"`
+	Adapters          []Adapter     `json:"adapters"`
+	Stats             Stats         `json:"stats"`
+	Error             string        `json:"error,omitempty"`
+	Win11             bool          `json:"win11"`
+	HostsExtra        bool          `json:"hosts_extra"`
 }
 
 func Status(withAdapters bool) StatusInfo {
+	isWin11 := win11()
 	mu.Lock()
-	c := load()
+	c, loadErr := loadChecked()
 	eff := effectiveRef(c)
 	st := StatusInfo{Enabled: c.Enabled, Provider: eff, URL: urlOfRef(eff), CustomURL: c.CustomURL, Mode: c.Mode,
 		Force: c.Force, Bootstrap: c.Bootstrap, BootEff: c.bootstrapFor(eff), Providers: Providers, Own: c.Own,
-		Failover: failoverInfo(c), Error: perr, Win11: win11()}
-	if proxy != nil {
+		Failover: failoverInfo(c), Error: perr, Win11: isWin11}
+	if loadErr != nil {
+		st.Error = "Не удалось прочитать настройки DoH"
+	}
+	if proxy != nil && c.Mode != "windows" {
 		st.Running = true
 		st.Stats = proxy.Stats()
 	}
-	if c.Enabled && c.Mode == "windows" {
-		st.Running = true
-	}
 	mu.Unlock()
-	st.BootCheck = BootCheck(false)
+	if loadErr == nil && c.Enabled && c.Mode != "windows" {
+		st.BootCheck = BootCheck(false)
+	}
 	if skew, known := ClockSkew(); known {
 		st.ClockSkew = int(skew.Seconds())
 		st.ClockBad = clockBad()
 	}
 	if withAdapters {
-		st.Adapters, _ = adapters()
+		var err error
+		st.Adapters, err = adapters()
+		st.AdaptersReadError = err != nil
+		if err != nil && st.Error == "" {
+			st.Error = "Не удалось прочитать сетевые адаптеры"
+		}
+	}
+	if c.Enabled && c.Mode == "windows" {
+		st.NativeDNS = nativeDNSStatus(c.NativeIPs, st.Adapters, !withAdapters, st.AdaptersReadError, app.S().DirectAll)
 	}
 	return st
 }
@@ -614,12 +638,9 @@ func adapters() ([]Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("не удалось прочитать сетевые адаптеры: %v %s", err, out)
 	}
-	var list []Adapter
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &list); err != nil {
-		var one Adapter
-		if json.Unmarshal([]byte(strings.TrimSpace(out)), &one) == nil {
-			list = []Adapter{one}
-		}
+	list, err := decodeAdapterSnapshot(out)
+	if err != nil {
+		return nil, err
 	}
 	var res []Adapter
 	for _, a := range list {
@@ -628,6 +649,27 @@ func adapters() ([]Adapter, error) {
 		}
 	}
 	return res, nil
+}
+
+func decodeAdapterSnapshot(out string) ([]Adapter, error) {
+	data := []byte(strings.TrimSpace(out))
+	var list []Adapter
+	if err := json.Unmarshal(data, &list); err != nil {
+		var one Adapter
+		if json.Unmarshal(data, &one) != nil {
+			return nil, fmt.Errorf("неверный ответ при чтении сетевых адаптеров")
+		}
+		list = []Adapter{one}
+	}
+	if list == nil {
+		return nil, fmt.Errorf("пустой ответ при чтении сетевых адаптеров")
+	}
+	for _, a := range list {
+		if a.Idx <= 0 || strings.TrimSpace(a.Name) == "" {
+			return nil, fmt.Errorf("неполная запись сетевого адаптера")
+		}
+	}
+	return list, nil
 }
 
 func setAdapterDNS(a Adapter, servers []string) error {
@@ -639,7 +681,7 @@ func setAdapterDNS(a Adapter, servers []string) error {
 	return err
 }
 
-func restoreAdapter(a Adapter) {
+func restoreAdapter(a Adapter) error {
 	var static []string
 	for _, s := range strings.FieldsFunc(a.Static4+","+a.Static6, func(r rune) bool { return r == ',' || r == ' ' }) {
 		if s != "" && s != "127.0.0.1" && s != "::1" {
@@ -654,7 +696,8 @@ func restoreAdapter(a Adapter) {
 		}
 		script = fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)", a.Idx, strings.Join(q, ","))
 	}
-	_, _ = osx.PS(nil, 30*time.Second, script)
+	_, err := osx.PS(nil, 30*time.Second, script)
+	return err
 }
 
 // applySystem points every active adapter at the target servers, remembering originals.
@@ -668,6 +711,7 @@ func applySystem(c *Config, servers []string) error {
 		known[s.GUID] = true
 	}
 	want := strings.Join(servers, ",")
+	var firstErr error
 	for _, a := range list {
 		if !known[a.GUID] {
 			c.Saved = append(c.Saved, Adapter{Idx: a.Idx, Name: a.Name, Desc: a.Desc, GUID: a.GUID, Static4: a.Static4, Static6: a.Static6})
@@ -676,27 +720,47 @@ func applySystem(c *Config, servers []string) error {
 		if a.Current != want {
 			if err := setAdapterDNS(a, servers); err != nil {
 				app.Logf("doh: set dns %s: %v", a.Name, err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 	}
 	osx.FlushDNS()
-	return nil
+	return firstErr
 }
 
-func restoreSystem(c *Config) {
+func restoreSystem(c *Config) error {
 	cur, _ := adapters()
 	idx := map[string]int{}
 	for _, a := range cur {
 		idx[a.GUID] = a.Idx
 	}
+	// Keep entries whose restore failed (or whose adapter is currently
+	// absent): clearing Saved unconditionally lost the original DNS
+	// forever and left the adapter pointing at a dead proxy. Never
+	// restore by a stale interface index — it may belong to a
+	// different (foreign) adapter now; GUID is the identity.
+	var keep []Adapter
+	var firstErr error
 	for _, s := range c.Saved {
-		if i, ok := idx[s.GUID]; ok {
-			s.Idx = i
+		i, ok := idx[s.GUID]
+		if !ok {
+			keep = append(keep, s)
+			continue
 		}
-		restoreAdapter(s)
+		s.Idx = i
+		if err := restoreAdapter(s); err != nil {
+			app.Logf("doh: restore dns %s: %v", s.Name, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			keep = append(keep, s)
+		}
 	}
-	c.Saved = nil
+	c.Saved = keep
 	osx.FlushDNS()
+	return firstErr
 }
 
 // ---------------- native Windows 11 DoH ----------------
@@ -839,12 +903,16 @@ func teardownLocked(c *Config) {
 		proxy = nil
 	}
 	nativeRemove(c)
-	restoreSystem(c)
-	applyForce(*c)
+	_ = restoreSystem(c)
+	// Teardown must always drop the Force firewall: Enabled stays
+	// saved for the next boot, so applyForce here would re-block
+	// plain DNS on adapters that were just restored to it.
+	osx.FirewallRemove(fwForceU)
+	osx.FirewallRemove(fwForceT)
 }
 
 // Apply brings the system to the saved configuration (called on change and at service start).
-func Apply() error {
+func Apply() (retErr error) {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
@@ -888,16 +956,11 @@ func Shutdown() {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
-	if !c.Enabled || c.Mode != "proxy" {
-		return
-	}
-	if proxy != nil {
-		proxy.Stop()
-		proxy = nil
-	}
-	restoreSystem(&c)
-	osx.FirewallRemove(fwForceU)
-	osx.FirewallRemove(fwForceT)
+	// Always tear down, whatever the saved config now says: native
+	// mode and a config flipped off after applying both left DNS
+	// behind under the old Enabled/proxy-only guard. Config itself
+	// (Enabled, Mode) is preserved for the next boot.
+	teardownLocked(&c)
 	save(c)
 }
 
@@ -918,11 +981,25 @@ func Watch() {
 	reapplyAdapters()
 }
 
+var reapplySystem = applySystem
+
 func reapplyAdapters() {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
-	_ = applySystem(&c, []string{"127.0.0.1", "::1"})
+	// Watch may have observed an older configuration before Disable acquired
+	// the lock. Never point adapters back to a stopped proxy.
+	if app.S().DirectAll || !c.Enabled || c.Mode != "proxy" {
+		return
+	}
+	if (c.Failover || c.Direct) && loadState().Mode == "direct" {
+		return
+	}
+	if proxy == nil {
+		// Never point adapters at a proxy that is not running.
+		return
+	}
+	_ = reapplySystem(&c, []string{"127.0.0.1", "::1"})
 	save(c)
 }
 

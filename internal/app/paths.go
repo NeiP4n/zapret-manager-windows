@@ -3,13 +3,18 @@
 package app
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
+
 	"path/filepath"
 	"runtime"
+	"sync"
+	"time"
 )
 
 // Version is overridable at build time: -ldflags "-X github.com/zapretmanager/zmwin/internal/app.Version=1.2.3"
-var Version = "1.3.16"
+var Version = "1.4.0-beta.1"
 
 const (
 	ServiceName = "ZapretManager"
@@ -69,13 +74,47 @@ func ReadText(p string) string {
 }
 
 // WriteFileAtomic writes via a temp file + rename so a crash never leaves a half-written config.
+var writeAtomicMu sync.Mutex
+
 func WriteFileAtomic(p string, data []byte) error {
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	tmp := p + ".zmtmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	writeAtomicMu.Lock()
+	defer writeAtomicMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	// Unique temp names: a fixed .zmtmp made concurrent writers to the
+	// same target overwrite and rename each other's temp file.
+	rb := make([]byte, 8)
+	if _, err := rand.Read(rb); err != nil {
+		return err
+	}
+	tmp := p + ".zmtmp-" + hex.EncodeToString(rb)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// Windows rename over a destination another process just replaced
+	// can transiently fail with access denied; retry briefly.
+	for i := 0; i < 50; i++ {
+		err = os.Rename(tmp, p)
+		if err == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return err
 }
 
 func WriteText(p, s string) error { return WriteFileAtomic(p, []byte(s)) }

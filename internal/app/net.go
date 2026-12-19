@@ -91,9 +91,12 @@ func Fetch(ctx context.Context, u string, timeout time.Duration) ([]byte, error)
 			if resp.StatusCode != 200 {
 				return ClassAnswered, fmt.Errorf("HTTP %d", resp.StatusCode)
 			}
-			b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20+1))
 			if err != nil {
 				return ClassTransport, &Fail{Next: true, Class: ClassTransport, Err: err}
+			}
+			if len(b) > 64<<20 {
+				return ClassAnswered, fmt.Errorf("ответ больше 64 МБ, обрезанная копия не принимается")
 			}
 			body = b
 			return ClassAnswered, nil
@@ -210,20 +213,26 @@ func downloadOnce(ctx context.Context, client *http.Client, u, dst string) error
 	if resp.StatusCode != 200 {
 		return &Fail{Class: ClassAnswered, Err: fmt.Errorf("HTTP %d", resp.StatusCode)}
 	}
-	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-	tmp := dst + ".part"
-	f, err := os.Create(tmp)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(dst), ".part-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	n, err := io.Copy(f, resp.Body)
-	_ = f.Close()
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
-		_ = os.Remove(tmp)
 		return &Fail{Next: true, Class: ClassTransport, Err: err}
 	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
-		_ = os.Remove(tmp)
 		return &Fail{Next: true, Class: ClassTransport, Err: fmt.Errorf("файл скачан не целиком")}
 	}
 	return os.Rename(tmp, dst)
@@ -323,18 +332,27 @@ func extractZipFile(f *zip.File, out string) error {
 		return err
 	}
 	defer rc.Close()
-	_ = os.MkdirAll(filepath.Dir(out), 0o755)
-	w, err := os.Create(out + ".zmtmp")
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return err
+	}
+	w, err := os.CreateTemp(filepath.Dir(out), ".zmtmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := w.Name()
+	defer os.Remove(tmp)
 	if _, err := io.Copy(w, rc); err != nil {
 		w.Close()
 		return err
 	}
-	w.Close()
-	_ = os.Remove(out)
-	return os.Rename(out+".zmtmp", out)
+	if err := w.Sync(); err != nil {
+		w.Close()
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, out)
 }
 
 // UnTarGz extracts a .tgz into dst (used for the metacubexd web UI).

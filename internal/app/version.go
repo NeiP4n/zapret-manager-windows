@@ -15,22 +15,79 @@ import (
 var ServiceMode bool
 
 // NewerVersion reports a > b for dotted versions ("1.10.0" > "1.9.3").
-// A leading "v" is ignored on both sides.
+// A leading "v" is ignored on both sides. A prerelease suffix makes a
+// version older than the same version without it: 1.4.0-beta.1 < 1.4.0.
 func NewerVersion(a, b string) bool {
-	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
-	for i := 0; i < len(pa) || i < len(pb); i++ {
+	pa, pb := parseVersion(a), parseVersion(b)
+	for i := 0; i < len(pa.core) || i < len(pb.core); i++ {
 		var x, y int
-		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
+		if i < len(pa.core) {
+			x, _ = strconv.Atoi(pa.core[i])
 		}
-		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
+		if i < len(pb.core) {
+			y, _ = strconv.Atoi(pb.core[i])
 		}
 		if x != y {
 			return x > y
 		}
 	}
-	return false
+	if pa.pre == "" && pb.pre == "" {
+		return false
+	}
+	if pa.pre == "" {
+		return true
+	}
+	if pb.pre == "" {
+		return false
+	}
+	return comparePrerelease(pa.pre, pb.pre) > 0
+}
+
+type versionParts struct {
+	core []string
+	pre  string
+}
+
+func parseVersion(v string) versionParts {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	v = strings.SplitN(v, "+", 2)[0]
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		return versionParts{core: strings.Split(v[:i], "."), pre: v[i+1:]}
+	}
+	return versionParts{core: strings.Split(v, ".")}
+}
+
+func comparePrerelease(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, ea := strconv.Atoi(pa[i])
+		nb, eb := strconv.Atoi(pb[i])
+		switch {
+		case ea == nil && eb == nil:
+			if na < nb {
+				return -1
+			}
+			return 1
+		case ea == nil:
+			return -1 // numeric identifiers sort before alphanumeric ones
+		case eb == nil:
+			return 1
+		case pa[i] < pb[i]:
+			return -1
+		default:
+			return 1
+		}
+	}
+	if len(pa) == len(pb) {
+		return 0
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	return 1
 }
 
 // ---- the installed-version record (state/installed_version.json) ----

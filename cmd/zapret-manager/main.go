@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/astra"
 	"github.com/zapretmanager/zmwin/internal/cli"
 	"github.com/zapretmanager/zmwin/internal/core"
 	"github.com/zapretmanager/zmwin/internal/osx"
@@ -34,9 +35,21 @@ import (
 )
 
 func main() {
-	cmd := ""
-	if len(os.Args) > 1 {
-		cmd = strings.ToLower(strings.TrimLeft(os.Args[1], "-/"))
+	cmd, ok := invocationCommand(argAt(1), consoleEntry)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "Неизвестная команда. Запустите с --help.")
+		os.Exit(2)
+	}
+	if consoleEntry != "" {
+		if code := companionControl(cmd, os.Args[min(len(os.Args), 2):]); code >= 0 {
+			os.Exit(code)
+		}
+	}
+	if cmd == "open-data-folder" {
+		if err := osx.OpenDataFolder(); err != nil {
+			app.Logf("open folder: %v", err)
+		}
+		return
 	}
 	if cmd == "restart-helper" {
 		os.Exit(restartHelper())
@@ -64,13 +77,39 @@ func main() {
 	// service) has already returned and never attaches.
 	if terminalCommand(cmd) {
 		terminalAttached = osx.AttachParentConsole()
+		if terminalAttached {
+			cli.BindStdin()
+		}
 	}
 	switch cmd {
+	case "astra-check", "check-release":
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "Проверка не принимает параметры")
+			os.Exit(2)
+		}
+		if cmd == "astra-check" {
+			if err := astra.Check(context.Background()); err != nil {
+				fmt.Fprintln(os.Stderr, "Ошибка локальной проверки ASTRA")
+				os.Exit(1)
+			}
+			fmt.Println("ASTRA Native", astra.Revision, "OK (localhost, TLS 1.3)")
+		} else {
+			if err := web.CheckReleasePair(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Println("Zapret Manager", app.Version, "+ zmc.exe OK (SHA-256, Windows x64)")
+		}
+		return
 	case "version":
 		fmt.Println("Zapret Manager for Windows", app.Version)
 		return
 	case "help", "h", "?":
-		fmt.Println(usage)
+		if consoleEntry != "" {
+			fmt.Println(companionUsage)
+		} else {
+			fmt.Println(usage)
+		}
 		return
 	}
 	// Fast path for a plain launch (1.3.5): a host already answers, or a
@@ -170,6 +209,8 @@ var usage = `Zapret Manager for Windows ` + app.Version + `
   (без аргументов)  установить/обновить и открыть панель
   open              открыть веб-панель
   menu              консольное меню
+  astra-check       проверить ASTRA локально без установки
+  check-release     проверить комплектный zmc.exe без установки
   status            состояние
   install|update    установить или обновить службу
   uninstall         удалить всё и вернуть систему как было
@@ -228,6 +269,9 @@ func runForeground() error {
 
 // install copies the exe into the data folder, registers the service and shortcuts.
 func install() error {
+	if err := app.InitializeUIMode(); err != nil {
+		return err
+	}
 	app.EnsureDirs()
 	self, err := os.Executable()
 	if err != nil {
@@ -249,9 +293,8 @@ func install() error {
 			fmt.Printf("==> Запущена версия %s, а установлена новее (%s) — копирование пропущено, чтобы не откатить обновление\n", app.Version, v)
 		} else {
 			fmt.Println("==> Копируем программу в", app.Base)
-			if osx.ServiceRunning() {
-				_ = osx.ServiceStop()
-				time.Sleep(time.Second)
+			if err := osx.ServiceStop(); err != nil {
+				return fmt.Errorf("не удалось остановить службу перед заменой файла: %w", err)
 			}
 			if err := copyFile(self, dst); err != nil {
 				return fmt.Errorf("не удалось скопировать: %v", err)
@@ -341,23 +384,31 @@ func createShortcuts(target string, withOpen bool) {
 	if withOpen {
 		args = "open"
 	}
+	iconLocation := target + ",0"
+	if !app.Dev {
+		if location, err := osx.ShortcutIconLocation(target, app.S().AppIcon); err == nil {
+			iconLocation = location
+		} else {
+			app.Logf("shortcut icon: %v", err)
+		}
+	}
 	ps := `$w=New-Object -ComObject WScript.Shell; foreach($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))){ ` +
 		`$s=$w.CreateShortcut((Join-Path $d 'Zapret Manager.lnk')); $s.TargetPath=` + osx.PSQuote(target) + `; $s.Arguments=` + osx.PSQuote(args) + `; ` +
-		`$s.WorkingDirectory=` + osx.PSQuote(app.Base) + `; $s.IconLocation=` + osx.PSQuote(target+",0") + `; $s.Description='Zapret Manager — обход DPI'; $s.Save() }`
+		`$s.WorkingDirectory=` + osx.PSQuote(app.Base) + `; $s.IconLocation=` + osx.PSQuote(iconLocation) + `; $s.Description='Zapret Manager — обход DPI'; $s.Save() }`
 	_, _ = osx.PS(nil, 30*time.Second, ps)
 }
 
 func waitPanel(d time.Duration) error {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(web.BaseURL() + "/byetube.pac")
-		if err == nil {
-			resp.Body.Close()
-			return nil
-		}
-		time.Sleep(400 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	client := &http.Client{
+		Timeout:       800 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return fmt.Errorf("панель не ответила на %s — смотрите %s", web.BaseURL(), app.P("logs", "manager.log"))
+	if err := waitPanelReady(ctx, client, web.BaseURL()+"/byetube.pac", 400*time.Millisecond); err != nil {
+		return fmt.Errorf("панель не ответила на %s — смотрите %s: %w", web.BaseURL(), app.P("logs", "manager.log"), err)
+	}
+	return nil
 }
 
 func launch() error {
@@ -429,15 +480,9 @@ func uninstall() error {
 		fmt.Println("Отменено")
 		return nil
 	}
-	if osx.ServiceRunning() {
-		if err := cli.Uninstall(); err == nil {
-			fmt.Println("Готово")
-			return nil
-		}
+	if err := cli.Uninstall(); err != nil {
+		return fmt.Errorf("удаление не подтверждено; автоматическое частичное удаление не выполнялось: %w", err)
 	}
-	_ = osx.TrayRunRemove()
-	_ = osx.ServiceRemove()
-	web.RemoveShortcut()
-	fmt.Println("Служба удалена. Папку", app.Base, "можно удалить вручную.")
+	fmt.Println("Фоновая задача очистки завершилась по отчёту приложения. Окончательное удаление службы и файлов не подтверждено.")
 	return nil
 }

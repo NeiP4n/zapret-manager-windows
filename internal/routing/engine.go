@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,13 +16,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/awg"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 const (
@@ -189,8 +193,23 @@ func convertCIDR(t string) string {
 
 // UpdateLists downloads every list in use (router: do_fk_lists / steer lists).
 func UpdateLists(ctx context.Context, say func(string, ...any), force bool) error {
+	_, err := updateLists(ctx, say, force)
+	return err
+}
+
+// updateLists reports whether the effective on-disk list data changed.
+// Scheduled refreshes must not bounce live engines for an empty or
+// byte-identical result.
+func updateLists(ctx context.Context, say func(string, ...any), force bool) (bool, error) {
+	listRefreshMu.Lock()
+	defer listRefreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	c := Load()
-	_ = os.MkdirAll(rulesDir(), 0o755)
+	if err := os.MkdirAll(rulesDir(), 0o755); err != nil {
+		return false, err
+	}
 	if force {
 		if err := FetchCatalogs(ctx, say); err != nil && say != nil {
 			say("!! %v", err)
@@ -199,6 +218,7 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 	}
 	var failed []string
 	downloaded := 0
+	changed := false
 	pendingSrc := map[string]string{}
 	// srcKey is the ListSrc key for a destination file: its base name minus
 	// the extension (and minus the ".ip" variant suffix), e.g. "sec1_ext0".
@@ -217,8 +237,8 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 		return app.Exists(dst) || app.Exists(dst+".ip")
 	}
 	noteFetch := func(u, dst string) {
-		sayList(say, "   · %s", u)
-		app.Logf("routing: качаем список %s", u)
+		sayList(say, "   · %s", maskSubURL(u))
+		app.Logf("routing: качаем список %s", maskSubURL(u))
 	}
 	fetch := func(u, dst string, conv func(string) string) {
 		if !force && app.Exists(dst) && cached(u, dst) {
@@ -231,7 +251,15 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 			app.Logf("routing: не скачался список %s: %v", u, err)
 			return
 		}
-		_ = app.WriteText(dst, conv(t))
+		data := conv(t)
+		old, readErr := os.ReadFile(dst)
+		if readErr != nil || string(old) != data {
+			if err := app.WriteText(dst, data); err != nil {
+				failed = append(failed, filepath.Base(dst))
+				return
+			}
+			changed = true
+		}
 		downloaded++
 		pendingSrc[srcKey(dst)] = u
 	}
@@ -250,13 +278,17 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 					failed = append(failed, filepath.Base(listFile(id)))
 					app.Logf("routing: не скачался список %s: %v", s.Domains, err)
 				} else {
-					downloaded++
-					pendingSrc[srcKey(listFile(id))] = s.Domains
-					if d := convertDomains(t); strings.TrimSpace(d) != "" {
-						_ = app.WriteText(listFile(id), d)
-					}
-					if n := convertCIDR(t); strings.TrimSpace(n) != "" {
-						_ = app.WriteText(subnetFile(id), n)
+					domains, subnets := convertDomains(t), convertCIDR(t)
+					didChange, err := replaceListFiles(
+						listCacheFile{path: listFile(id), data: domains, remove: strings.TrimSpace(domains) == ""},
+						listCacheFile{path: subnetFile(id), data: subnets, remove: strings.TrimSpace(subnets) == ""},
+					)
+					changed = changed || didChange
+					if err != nil {
+						failed = append(failed, fmt.Sprintf("%s: %v", id, err))
+					} else {
+						downloaded++
+						pendingSrc[srcKey(listFile(id))] = s.Domains
 					}
 				}
 			}
@@ -280,16 +312,22 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 			noteFetch(u, dst)
 			t, err := app.FetchText(ctx, u, 40*time.Second)
 			if err != nil {
-				failed = append(failed, u)
+				failed = append(failed, maskSubURL(u))
 				app.Logf("routing: не скачался список секции «%s»: %s: %v", s.Name, u, err)
 				continue
 			}
-			if strings.TrimSpace(convertCIDR(t)) != "" && strings.TrimSpace(convertDomains(t)) == "" {
-				_ = app.WriteText(dst+".ip", convertCIDR(t))
-				app.Remove(dst)
-			} else {
-				_ = app.WriteText(dst, convertDomains(t))
-				app.Remove(dst + ".ip")
+			path, data, stale := dst, convertDomains(t), dst+".ip"
+			if strings.TrimSpace(convertCIDR(t)) != "" && strings.TrimSpace(data) == "" {
+				path, data, stale = dst+".ip", convertCIDR(t), dst
+			}
+			didChange, err := replaceListFiles(
+				listCacheFile{path: path, data: data},
+				listCacheFile{path: stale, remove: true},
+			)
+			changed = changed || didChange
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", filepath.Base(path), err))
+				continue
 			}
 			downloaded++
 			pendingSrc[srcKey(dst)] = u
@@ -316,12 +354,15 @@ func UpdateLists(ctx context.Context, say func(string, ...any), force bool) erro
 	if downloaded > 0 && len(failed) == 0 {
 		c.ListsAt = time.Now().Unix()
 	}
-	_ = save(c)
+	saveErr := save(c)
 	mu.Unlock()
-	if len(failed) > 0 {
-		return fmt.Errorf("не скачались: %s", strings.Join(failed, ", "))
+	if saveErr != nil {
+		saveErr = fmt.Errorf("не удалось сохранить метаданные списков: %w", saveErr)
 	}
-	return nil
+	if len(failed) > 0 {
+		return changed, errors.Join(fmt.Errorf("не обновились списки: %s", strings.Join(failed, ", ")), saveErr, ctx.Err())
+	}
+	return changed, errors.Join(saveErr, ctx.Err())
 }
 
 // ---------------- WARP accounts for Steer / "warp" sections ----------------
@@ -412,6 +453,12 @@ func groupName(s Section, used map[string]bool) string {
 	return n
 }
 
+// fakeIPRange is the pool mihomo hands out in fake-ip DNS mode. It is
+// also a winws exclusion (exclude.go): packets addressed to the pool
+// are on their way INTO the TUN — a leg that never leaves the machine —
+// and desyncing them poisons the tunnel's payload (1.3.17).
+const fakeIPRange = "198.18.0.1/16"
+
 func dnsBlock(c Config) M {
 	mode := c.DNSMode
 	if mode != "redir-host" {
@@ -419,13 +466,13 @@ func dnsBlock(c Config) M {
 	}
 	ns := []string{"https://1.1.1.1/dns-query", "https://dns.google/dns-query", "https://common.dot.dns.yandex.net/dns-query"}
 	return M{
-		"enable": true, "ipv6": !app.S().DisableIPv6, "enhanced-mode": mode, "fake-ip-range": "198.18.0.1/16",
+		"enable": true, "ipv6": !app.S().DisableIPv6, "enhanced-mode": mode, "fake-ip-range": fakeIPRange,
 		"fake-ip-filter": []string{"*.lan", "*.local", "*.localdomain", "+.msftconnecttest.com", "+.msftncsi.com",
 			"time.windows.com", "+.ntp.org", "+.pool.ntp.org", "stun.*.*", "stun.*.*.*", "+.stun.*.*", "localhost.ptlogin2.qq.com"},
 		"default-nameserver":      []string{"77.88.8.8", "1.1.1.1", "8.8.8.8"},
 		"nameserver":              ns,
 		"proxy-server-nameserver": ns,
-		"respect-rules":           false,
+		"respect-rules":           true, // 1.3.18: mihomo's own DNS obeys the routing rules — in «Только VPN» the public DoH no longer leaks past the tunnel (and under winws filters)
 	}
 }
 
@@ -444,9 +491,30 @@ func baseConfig(c Config) M {
 	return m
 }
 
+// sortedUnique returns the list sorted and deduplicated.
+func sortedUnique(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Generate compiles Forkozz sections + Steer into a mihomo config.
 func Generate(c Config) (M, error) {
+	c = c.effectiveDesktop()
 	m := baseConfig(c)
+	// Direct is an explicit override of every managed traffic bucket.
+	// Keep the stored lists; do not generate their VPN/Forkozz routes.
+	if c.TrafficMode == TrafficModeDirect {
+		m["rules"] = []string{"MATCH,DIRECT"}
+		return m, nil
+	}
 	var proxies []M
 	providers := M{}
 	ruleProv := M{}
@@ -509,43 +577,61 @@ func Generate(c Config) (M, error) {
 			rules = append(rules, "PROCESS-NAME,"+exe+",DIRECT")
 			procRules = true
 		}
-		if len(c.Foreign.Endpoints) > 0 {
-			if tun, ok := m["tun"].(M); ok {
-				tun["route-exclude-address"] = append([]string{}, c.Foreign.Endpoints...)
-			}
+	}
+	// Route exclusions for the TUN: the foreign ends (the peace
+	// above) plus the manager's OWN node IPs (1.3.18) — the tunnel's
+	// transport must reach its servers over the physical interface,
+	// never through the tunnel itself. Until 1.3.18 only the foreign
+	// ends were listed. Own endpoints arrive pre-resolved by Restart
+	// as plain IPs (the form the winws ipset file needs); mihomo
+	// parses route-exclude-address entries with netip.ParsePrefix
+	// and rejects a plain IP, failing the whole config test so the
+	// engine never starts (1.3.19). routePrefixes normalizes every
+	// entry for this field at write time.
+	var routeExclude []string
+	if !c.ForeignVPNOff && c.Foreign != nil {
+		routeExclude = append(routeExclude, c.Foreign.Endpoints...)
+	}
+	routeExclude = append(routeExclude, c.OwnEndpoints...)
+	if len(routeExclude) > 0 {
+		if tun, ok := m["tun"].(M); ok {
+			tun["route-exclude-address"] = sortedUnique(routePrefixes(routeExclude))
 		}
 	}
 
 	// VPN page (1.3.0): subscription proxies/groups join the same config,
 	// and the three plain-words buckets become rules right here — after
-	// the global exclusions, before sections and Steer (first match wins,
-	// priority «Через VPN» > «Через Zapret» > «Напрямую»).
+	// the global exclusions, before sections and Steer (first match wins).
+	// In a supported managed policy the explicit Zapret destinations
+	// go DIRECT ahead of VPN; Direct still excludes them from winws.
+	// Preserve the old ordering for non-Zapret destinations and programs.
 	vpnGroupLive := false
 	if c.VPN.Enabled {
 		pxs, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
 		vpnGroupLive = len(grps) > 0
 		proxies = append(proxies, pxs...)
 		groups = append(groups, grps...)
+	}
+	{
 		bk := c.activeBuckets() // switched-off entries give no rules (1.3.13)
-		targets := []struct {
-			list   string
-			target string
-			on     bool
-		}{
-			{bk.VPN, vpnGroup, len(grps) > 0}, // no group → no rule (mihomo -t)
-			{bk.Zapret, "DIRECT", true},
-			{bk.Direct, "DIRECT", true},
-		}
-		hasProc := false
-		for _, t := range targets {
-			if !t.on {
-				continue
+		zapretRules, zapretProc := bucketRules(bk.Zapret, "DIRECT")
+		if prioritizeZapretBucket(c) {
+			var late []string
+			for _, rule := range zapretRules {
+				if strings.HasPrefix(rule, "PROCESS-NAME,") {
+					late = append(late, rule) // winws cannot select by process
+				} else {
+					rules = append(rules, rule)
+				}
 			}
-			r, hp := bucketRules(t.list, t.target)
-			rules = append(rules, r...)
-			hasProc = hasProc || hp
+			zapretRules = late
 		}
-		procRules = procRules || hasProc
+		vpnRules, vpnProc := bucketRules(bk.VPN, protectedVPNTarget(vpnGroupLive))
+		directRules, directProc := bucketRules(bk.Direct, "DIRECT")
+		rules = append(rules, vpnRules...)
+		rules = append(rules, directRules...)
+		rules = append(rules, zapretRules...)
+		procRules = procRules || vpnProc || directProc || zapretProc
 	}
 	if procRules {
 		// PROCESS-NAME rules are inert while find-process-mode is off
@@ -692,15 +778,14 @@ func Generate(c Config) (M, error) {
 		svcRules(c.Steer.Services, "WARP")
 		custom(c.Steer.Domains, "", "WARP")
 	}
-	// The traffic mode (1.3.9) is the fallthrough: everything the
-	// exclusions, buckets, sections and Steer did not claim. "vpn"
-	// points MATCH at the VPN group — but only while that group
-	// really exists; with no servers the honest fallthrough is
-	// DIRECT, never a dangling group name (mihomo -t would fail)
-	// and never a blackhole.
+	// The VPN default remains protected even when the group disappears.
+	// REJECT is a built-in target, not a dangling proxy group.
 	matchTarget := "DIRECT"
-	if c.TrafficMode == TrafficModeVPN && vpnGroupLive {
-		matchTarget = vpnGroup
+	if c.TrafficMode == TrafficModeVPN {
+		matchTarget = protectedVPNTarget(vpnGroupLive)
+	}
+	if err := addDesktop(c, m, &proxies, &rules, matchTarget, vpnGroupLive); err != nil {
+		return nil, err
 	}
 	rules = append(rules, "MATCH,"+matchTarget)
 	if len(proxies) > 0 {
@@ -790,6 +875,9 @@ func MixomoTemplate(c Config) M {
 type Mode string
 
 func (c Config) mode() string {
+	if c.TrafficMode == TrafficModeDirect {
+		return "off"
+	}
 	if c.Mixomo.Enabled {
 		return "mixomo"
 	}
@@ -801,41 +889,233 @@ func (c Config) mode() string {
 			return "generated"
 		}
 	}
-	if c.VPN.Enabled && vpnGoodNodes(c) > 0 {
+	if c.astraEnabled() || requiresVPNPolicy(c) || (c.VPN.Enabled && vpnGoodNodes(c) > 0) {
 		return "generated"
 	}
 	return "off"
 }
 
-// Restart regenerates the config and (re)starts mihomo, or stops it when nothing is enabled.
+// Routing policy updates serialize with each other. Invalidate the
+// winws gate before writing; only release it after a complete apply.
+var routingApplyMu sync.Mutex
+
+// The file on disk may belong to a failed or cancelled apply. Only a
+// successful launch acknowledges a generated configuration, under routingApplyMu.
+var launchedConfig [sha256.Size]byte
+var errRoutingPending = errors.New("политика маршрутизации Zapret обновляется")
+var sealRoutingPolicy = zapret.SealRoutingPolicy
+
 func Restart() error {
-	// Foreign-VPN detection snapshot (1.3.6, Р-4): taken on every apply
-	// path, before anything else — in "off" mode the status and the
-	// winws ipset-exclude file still need it (Р-0). Generate consumes
-	// it via Config.Foreign below.
-	snap := RefreshForeign()
-	if app.S().DirectAll { // «Всё напрямую» (П11)
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	return restartLocked()
+}
+
+func routingContext(parent ...context.Context) context.Context {
+	if len(parent) > 0 && parent[0] != nil {
+		return parent[0]
+	}
+	return context.Background()
+}
+
+func restartLocked(parent ...context.Context) error {
+	ctx := routingContext(parent...)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return restartWithSnapshot(RefreshForeign(), true, true, ctx)
+}
+
+// A refresh can reapply policy without resurrecting a stopped mihomo.
+// All callers hold routingApplyMu; the applied snapshot is advanced
+// only after actual policy publication and routing apply succeed.
+func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr error) {
+	return restartWithSnapshot(snap, startMihomo, true)
+}
+
+func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart bool, parent ...context.Context) (retErr error) {
+	ctx := routingContext(parent...)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	policyWasHealthy := zapret.RoutingPolicyHealthy()
+	if app.S().DirectAll {
 		stopEngine()
 		return nil
 	}
+	var policyErr, constraintErr error
+	var appliedNodes []string
+	var appliedEndpoints []string
+	var direct bool
+	var scopedStartRequired bool
+	var policyFilesChanged bool
+	var quiesced, startedMihomo, pinsNeeded bool
+	var pinConfig Config
+	defer func() {
+		// Once the update has touched the policy, cancellation is a failed
+		// publication. Never reopen the Zapret gate or leave a new engine
+		// running on behalf of an abandoned request.
+		if err := ctx.Err(); err != nil {
+			retErr = errors.Join(retErr, err)
+			if startedMihomo {
+				retErr = errors.Join(retErr, osx.ProcStopChecked(procName))
+			}
+		} else if pinsNeeded && !app.Dev {
+			go applyPins(pinConfig)
+		}
+		if retErr != nil || policyErr != nil || constraintErr != nil {
+			zapret.SetRoutingPolicyError(errors.Join(retErr, policyErr, constraintErr))
+			retErr = errors.Join(retErr, policyErr)
+			return
+		}
+		// Shared policy remains valid when an individual contour
+		// fails to start. Manual restart can recover independently.
+		foreignApplied = snap
+		foreignAppliedAt = time.Now()
+		foreignAppliedNodes = appliedNodes
+		foreignAppliedIPs = append([]string(nil), appliedEndpoints...)
+		zapret.SetRoutingPolicyError(nil)
+		if direct {
+			return // both contours were stopped before policy publication
+		}
+		if scopedStartRequired {
+			st := app.S()
+			if (st.ZapretEnabled && !zapret.Installed()) || (st.Zapret2Enabled && !zapret.Installed2()) {
+				retErr = fmt.Errorf("выбранный обработчик Zapret не установлен — scope не применён")
+				return
+			}
+		}
+		if forceEngineRestart || policyFilesChanged || !policyWasHealthy || quiesced {
+			retErr = restartZapretEngines()
+		}
+	}()
+
 	mu.Lock()
 	c := Load()
 	mu.Unlock()
+	c = c.effectiveDesktop()
 	c.Foreign = &snap
+	direct = c.TrafficMode == TrafficModeDirect
+	var endpoints []string
+	var dnsErr error
+	if !direct {
+		appliedNodes = ownNodeEndpoints(c)
+		sort.Strings(appliedNodes)
+		endpoints, dnsErr = resolvedOwnEndpoints(c, ctx)
+		appliedEndpoints = endpoints
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.OwnEndpoints = endpoints
+	domains, ips := zapretScopeContent(c)
+	scopedStartRequired = c.TrafficMode == TrafficModeVPN && len(domains)+len(ips) != 0
+	scoped := c.Standalone() || c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect
+	expected := zapret.RoutingPolicyFiles{
+		Scoped:      scoped,
+		HostExclude: bucketHostExcludeContent(c),
+		IPExclude:   tunnelPolicyContent(c, snap, endpoints),
+	}
+	if scoped {
+		expected.ScopeHost = joinScopeLines(domains)
+		expected.ScopeIP = joinScopeLines(ips)
+	}
+	// Do not tear down live packet processing for an unchanged policy.
+	// On a changed or unverified policy, close the gate before writing.
+	quiesced = dnsErr != nil || !zapret.RoutingPolicyMatches(expected)
+	if quiesced {
+		if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+			return err
+		}
+	}
+	scopeChanged, scopeErr := writeScopeChecked(c)
+	hostChanged, hostErr := writeBucketHostExclude(c)
+	var ipErr error
+	ipChanged := false
+	if dnsErr == nil {
+		ipChanged, ipErr = writeResolvedTunnelExclude(c, snap, endpoints)
+	}
+	policyFilesChanged = scopeChanged || hostChanged || ipChanged
+	policyErr = errors.Join(scopeErr, hostErr, ipErr, dnsErr)
+	// An unchanged, verified publication is still used by the running
+	// supervisor. Replacing its generation would invalidate its saved
+	// launch arguments on the next watchdog restart.
+	if policyErr == nil && (quiesced || policyFilesChanged) {
+		policyErr = sealRoutingPolicy(expected)
+	}
+	if !direct && !c.Standalone() {
+		if constraint := zapretPolicyConstraint(c); constraint != nil {
+			if app.S().ZapretEnabled || app.S().Zapret2Enabled {
+				policyErr = errors.Join(policyErr, constraint)
+			} else {
+				constraintErr = constraint
+			}
+		}
+		if err := zapret.CheckSavedCompatibility(); err != nil {
+			policyErr = errors.Join(policyErr, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mode := c.mode()
-	if mode == "off" || !Installed() {
+	if direct {
+		if err := osx.ProcStopChecked(procName); err != nil {
+			return err
+		}
+		sweepStrays()
+		stopDesktop()
+		return nil
+	}
+	if requiresVPNPolicy(c) && (mode != "generated" || !Installed() || !startMihomo) {
+		return fmt.Errorf("защищённая VPN-маршрутизация не применена: нужен работающий управляемый Mihomo; Zapret остановлен")
+	}
+	if mode == "off" || !Installed() || !startMihomo {
 		stopEngine()
 		return nil
 	}
+	finishDesktop, err := prepareDesktop(&c)
+	if err != nil {
+		return err
+	}
+	defer func() { finishDesktop(retErr == nil) }()
 	conf := genConf()
+	configUnchanged := false
+	var genBytes []byte
+	candidate := ""
+	var digest [sha256.Size]byte
 	if mode == "generated" {
 		m, err := Generate(c)
 		if err != nil {
 			return err
 		}
 		b, _ := json.MarshalIndent(m, "", "  ")
-		if err := app.WriteFileAtomic(conf, b); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Foreign VPN endpoints are re-resolved periodically. If DNS still
+		// returns the same addresses, the generated config is byte-for-byte
+		// identical; restarting Mihomo in that case briefly tears down its
+		// TUN and interrupts long-running game connections for no benefit.
+		digest = sha256.Sum256(b)
+		if old, err := os.ReadFile(conf); err == nil && bytes.Equal(old, b) && digest == launchedConfig && osx.ProcRunning(procName) {
+			configUnchanged = true
+		} else {
+			// Validate a candidate first: publishing an invalid
+			// config left it on disk for the watchdog to restart
+			// into, while the live process kept the old one.
+			genBytes = b
+			candidate = conf + ".candidate"
+			if err := app.WriteFileAtomic(candidate, b); err != nil {
+				return err
+			}
+			defer os.Remove(candidate)
 		}
 	} else {
 		conf = MixomoConf()
@@ -847,20 +1127,95 @@ func Restart() error {
 	if UIInstalled() {
 		args = append(args, "-ext-ui", uiDir())
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	testConf := conf
+	if candidate != "" {
+		testConf = candidate
+	}
 	if !app.Dev {
-		if out, err := osx.Run(nil, 30*time.Second, exe(), "-t", "-d", Dir(), "-f", conf); err != nil {
+		if out, err := osx.Run(ctx, 30*time.Second, exe(), "-t", "-d", Dir(), "-f", testConf); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("mihomo отклонил конфигурацию: %s", lastLines(out, 4))
 		}
+	}
+	if candidate != "" {
+		if err := app.WriteFileAtomic(conf, genBytes); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if configUnchanged && !forceEngineRestart {
+		pinConfig, pinsNeeded = c, true
+		return nil
 	}
 	// No second instance: a stray from an earlier race would keep the
 	// controller port and the TUN, and the new process would start
 	// deaf (1.3.12). ProcStart stops the tracked one itself.
 	sweepStrays()
-	if err := osx.ProcStart(osx.ProcSpec{Name: procName, Exe: exe(), Args: args, Dir: Dir(), Restart: true}); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	go applyPins(c)
-	return nil
+	// The initial launch may wait for the process supervisor's lifecycle
+	// lock. Recheck the request there, but do not bind later watchdog
+	// restarts of a successfully launched process to the request lifetime.
+	initialLaunch := true
+	if err := osx.ProcStart(osx.ProcSpec{Name: procName, Exe: exe(), Args: args, Dir: Dir(), Restart: true,
+		OnRelaunch: func(state osx.ProcState) {
+			if !app.Dev && mode == "generated" {
+				go applyPinsForProcess(Load().effectiveDesktop(), state)
+			}
+		},
+		BeforeLaunch: func() error {
+			if initialLaunch {
+				initialLaunch = false
+				return ctx.Err()
+			}
+			return nil
+		},
+	}); err != nil {
+		return err
+	}
+	startedMihomo = true
+	if !app.Dev {
+		// Spawn success is not readiness: a process that dies on a
+		// busy controller port or wintun left traffic direct while
+		// Restart reported success.
+		ready := false
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var v struct {
+				Version string `json:"version"`
+			}
+			if api("GET", "/version", nil, &v) == nil && (c.desktop == nil || c.desktop.ExitReady(ctx)) {
+				ready = true
+				break
+			}
+			if !osx.ProcRunning(procName) {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if !ready {
+			stopEngine()
+			startedMihomo = false
+			if c.desktop != nil {
+				return fmt.Errorf("Mihomo или локальный выход ASTRA не подтвердил готовность за 10 с — движок остановлен")
+			}
+			return fmt.Errorf("mihomo запустился, но контроллер не ответил за 10 с — движок остановлен")
+		}
+	}
+	launchedConfig = digest
+	pinConfig, pinsNeeded = c, true
+	return ctx.Err()
 }
 
 // strayPids lists processes running our mihomo exe; killPid terminates
@@ -893,6 +1248,7 @@ func sweepStrays() {
 // this host happens to track.
 func stopEngine() {
 	osx.ProcStop(procName)
+	stopDesktop()
 	sweepStrays()
 }
 
@@ -904,13 +1260,15 @@ func lastLines(s string, n int) string {
 	return strings.Join(ls, " / ")
 }
 
-func Stop() { stopEngine() }
+func Stop() {
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	stopEngine()
+}
 
 func Boot() {
-	if Installed() && Load().mode() != "off" {
-		if err := Restart(); err != nil {
-			app.Logf("routing: %v", err)
-		}
+	if err := Restart(); err != nil {
+		app.Logf("routing: %v", err)
 	}
 }
 
@@ -951,33 +1309,84 @@ type ctrlTransportError struct{ err error }
 func (e *ctrlTransportError) Error() string { return e.err.Error() }
 func (e *ctrlTransportError) Unwrap() error { return e.err }
 
+// ctrlStatusError is a controller call the mihomo API answered with
+// a non-2xx status. Typed (1.3.18) so callers can classify: the
+// readiness poll retries server errors while the controller warms
+// up, but a 401/403 or another client error will not heal by
+// waiting. The message format is the one doCtrl always produced.
+type ctrlStatusError struct {
+	code int
+	body string
+}
+
+func (e *ctrlStatusError) Error() string {
+	return fmt.Sprintf("mihomo: %d %s", e.code, e.body)
+}
+
+// Reuse a bounded pool across controller calls. Creating a transport per
+// request leaves idle loopback connections and goroutines behind.
+var controllerHTTP = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		MaxConnsPerHost:       8,
+		MaxIdleConnsPerHost:   4,
+		MaxIdleConns:          8,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 0,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// Long-running delay probes must not occupy the connections used for control
+// writes such as selecting a VPN node.
+var probeHTTP = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil, MaxConnsPerHost: 4, MaxIdleConnsPerHost: 4,
+		IdleConnTimeout: 30 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 // doCtrl performs one controller call with an explicit client timeout.
 // A transport failure comes back as *ctrlTransportError (unwrapped by
 // apiCtx into the usual «mihomo не отвечает»); an HTTP error status is
-// a plain formatted error, exactly as before.
-func doCtrl(ctx context.Context, timeout time.Duration, method, path string, body any, out any) error {
+// a *ctrlStatusError carrying the same message as before.
+func doCtrl(ctx context.Context, timeout time.Duration, method, path string, body any, out any) (retErr error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	c := Load()
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", c.CtrlPort, path), rd)
+	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", c.CtrlPort, path), rd)
+	if err != nil {
+		return &ctrlTransportError{err}
+	}
 	req.Header.Set("Authorization", "Bearer "+c.Secret)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}).Do(req)
+	client := controllerHTTP
+	if strings.Contains(path, "/delay?") {
+		client = probeHTTP
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return &ctrlTransportError{err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("mihomo: %d %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return &ctrlStatusError{code: resp.StatusCode, body: strings.TrimSpace(string(b))}
 	}
 	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out); err != nil {
+			return err
+		}
 	}
-	return nil
+	// Drain a bounded remainder so normal responses can reuse the connection.
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return err
 }
 
 // apiCtx is api() with a caller context and the short per-call budget:
@@ -988,7 +1397,7 @@ func apiCtx(ctx context.Context, method, path string, body any, out any) error {
 	err := doCtrl(ctx, ctrlTimeout, method, path, body, out)
 	var te *ctrlTransportError
 	if errors.As(err, &te) {
-		return fmt.Errorf("mihomo не отвечает: %v", te.err)
+		return fmt.Errorf("mihomo не отвечает: %w", te.err)
 	}
 	return err
 }
@@ -1007,23 +1416,21 @@ type Group struct {
 	Nodes []Node `json:"nodes"`
 }
 
-// Groups lists selectable groups with their nodes and last delays (mixomo_proxies / forkop servers).
-func Groups() ([]Group, error) {
-	var r struct {
-		Proxies map[string]struct {
-			Name    string   `json:"name"`
-			Type    string   `json:"type"`
-			Now     string   `json:"now"`
-			All     []string `json:"all"`
-			Alive   bool     `json:"alive"`
-			History []struct {
-				Delay int `json:"delay"`
-			} `json:"history"`
-		} `json:"proxies"`
-	}
-	if err := api("GET", "/proxies", nil, &r); err != nil {
-		return nil, err
-	}
+// proxiesReply is the /proxies payload shape parseGroups reads.
+type proxiesReply struct {
+	Proxies map[string]struct {
+		Name    string   `json:"name"`
+		Type    string   `json:"type"`
+		Now     string   `json:"now"`
+		All     []string `json:"all"`
+		Alive   bool     `json:"alive"`
+		History []struct {
+			Delay int `json:"delay"`
+		} `json:"history"`
+	} `json:"proxies"`
+}
+
+func parseGroups(r proxiesReply) []Group {
 	var out []Group
 	for _, p := range r.Proxies {
 		if p.Type != "Selector" && p.Type != "URLTest" && p.Type != "Fallback" {
@@ -1044,7 +1451,27 @@ func Groups() ([]Group, error) {
 		out = append(out, g)
 	}
 	sortGroups(out)
-	return out, nil
+	return out
+}
+
+// Groups lists selectable groups with their nodes and last delays (mixomo_proxies / forkop servers).
+func Groups() ([]Group, error) {
+	var r proxiesReply
+	if err := api("GET", "/proxies", nil, &r); err != nil {
+		return nil, err
+	}
+	return parseGroups(r), nil
+}
+
+// groupsCtx is Groups over doCtrl with the caller's context, for
+// the readiness poll (1.3.18): unlike api() it keeps the error
+// types (transport vs status) the poll classifies retries on.
+func groupsCtx(ctx context.Context) ([]Group, error) {
+	var r proxiesReply
+	if err := doCtrl(ctx, ctrlTimeout, "GET", "/proxies", nil, &r); err != nil {
+		return nil, err
+	}
+	return parseGroups(r), nil
 }
 
 func sortGroups(g []Group) {
@@ -1056,16 +1483,38 @@ func sortGroups(g []Group) {
 }
 
 func Select(group, node string) error {
-	return api("PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
+	return SelectContext(context.Background(), group, node)
+}
+
+func SelectContext(ctx context.Context, group, node string) (retErr error) {
+	if group == vpnGroup && strings.EqualFold(node, "DIRECT") {
+		return fmt.Errorf("DIRECT запрещён для защищённого VPN selector")
+	}
+	if group == vpnGroup {
+		return VPNSelectContext(ctx, node)
+	}
+	return apiCtx(ctx, "PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
 }
 
 func selectCtx(ctx context.Context, group, node string) error {
+	if group == vpnGroup && strings.EqualFold(node, "DIRECT") {
+		return fmt.Errorf("DIRECT запрещён для защищённого VPN selector")
+	}
 	return apiCtx(ctx, "PUT", "/proxies/"+url.PathEscape(group), M{"name": node}, nil)
 }
 
 func TestDelay(group string) (map[string]int, error) {
+	return TestDelayContext(context.Background(), group)
+}
+func TestDelayContext(ctx context.Context, group string) (map[string]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out := map[string]int{}
-	err := doCtrl(context.Background(), delayBudget, "GET", "/group/"+url.PathEscape(group)+"/delay?url="+url.QueryEscape("https://www.gstatic.com/generate_204")+"&timeout=4000", nil, &out)
+	err := doCtrl(ctx, delayBudget, "GET", "/group/"+url.PathEscape(group)+"/delay?url="+url.QueryEscape("https://www.gstatic.com/generate_204")+"&timeout=4000", nil, &out)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err == nil {
 		return out, nil
 	}
@@ -1079,13 +1528,57 @@ func TestDelay(group string) (map[string]int, error) {
 			var v struct {
 				Version string `json:"version"`
 			}
-			if api("GET", "/version", nil, &v) == nil {
+			if apiCtx(ctx, "GET", "/version", nil, &v) == nil {
 				return nil, fmt.Errorf("проверка серверов заняла слишком много времени — попробуйте ещё раз")
 			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 		return nil, fmt.Errorf("mihomo не отвечает: %v", te.err)
 	}
 	return nil, err
+}
+
+// ---------------- controller readiness (status) ----------------
+
+var (
+	readyMu       sync.Mutex
+	readyAt       time.Time
+	readyOK       bool
+	readyPID      int
+	readyRestarts int
+	readyPort     int
+)
+
+// readyCacheTTL bounds how often the status path probes the
+// controller: the panel polls status every few seconds, and a hung
+// engine must not stall every poll for a full controller timeout.
+const readyCacheTTL = 5 * time.Second
+
+// ctrlReady reports whether the controller actually answers — the
+// honest «engine works» signal for the VPN page badge. The mihomo
+// process can be alive while its controller is still warming up or
+// hung: the badge said «работает» while ping said «не запущен»
+// (2026-12-06).
+func ctrlReady() bool {
+	if !engineProcRunning() {
+		return false
+	}
+	state := osx.ProcStatus(procName)
+	port := Load().CtrlPort
+	readyMu.Lock()
+	defer readyMu.Unlock()
+	if readyPID == state.PID && readyRestarts == state.Restarts && readyPort == port && time.Since(readyAt) < readyCacheTTL {
+		return readyOK
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	readyOK = api("GET", "/version", nil, &v) == nil
+	readyPID, readyRestarts, readyPort = state.PID, state.Restarts, port
+	readyAt = time.Now()
+	return readyOK
 }
 
 func isTimeoutErr(err error) bool {
@@ -1123,10 +1616,24 @@ var pinsBudget = 12 * time.Second
 // budget is logged, not treated as an engine failure — Restart has already
 // succeeded by the time applyPins runs (it is a goroutine).
 func applyPins(c Config) {
+	applyPinsForProcess(c, osx.ProcState{})
+}
+
+func applyPinsForProcess(c Config, state osx.ProcState) {
+	current := func() bool {
+		if !state.Managed {
+			return true
+		}
+		p := osx.ProcStatus(procName)
+		return p.Running && p.PID == state.PID && p.Restarts == state.Restarts
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), pinsBudget)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	for {
+		if !current() {
+			return
+		}
 		var v struct {
 			Version string `json:"version"`
 		}
@@ -1149,14 +1656,10 @@ func applyPins(c Config) {
 		used["WARP"] = true
 	}
 	pin := func(group, node string) {
-		err := selectCtx(ctx, group, node)
-		if err != nil {
-			select {
-			case <-time.After(500 * time.Millisecond):
-			case <-ctx.Done():
-			}
-			err = selectCtx(ctx, group, node)
+		if !current() {
+			return
 		}
+		err := selectCtx(ctx, group, node)
 		if err != nil {
 			app.Logf("routing: пин %s → %s не применён: %v", group, node, err)
 		}
@@ -1170,14 +1673,11 @@ func applyPins(c Config) {
 			pin(g, s.Pinned)
 		}
 	}
-	if c.VPN.Enabled {
-		// The stored VPN selection wins over mihomo's store-selected
-		// leftovers; with no selection, auto is pinned explicitly.
-		if cfg := activeCfg(c, collectVPN(c)); cfg != "" {
-			pin(vpnGroup, cfg)
-		} else {
-			pin(vpnGroup, vpnAutoGroup)
-		}
+	if !current() {
+		return
+	}
+	if err := restoreVPNPin(ctx, c); err != nil {
+		app.Logf("routing: восстановление VPN-пина не подтверждено: %v", err)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -154,7 +155,7 @@ function FindProxyForURL(url, host) {
 	return b.String()
 }
 
-func start(c Config) error {
+func start(c Config) (retErr error) {
 	if app.S().DirectAll { // «Всё напрямую» (П11): config keeps Enabled, nothing runs
 		osx.ProcStop(procName)
 		setPAC(&c, false)
@@ -184,21 +185,51 @@ func setPAC(c *Config, on bool) {
 		`$k='Registry::HKEY_USERS\'+$_.PSChildName+'\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; ` +
 		`if(Test-Path $k){ $v=(Get-ItemProperty $k -EA SilentlyContinue).AutoConfigURL; $o[$_.PSChildName]=[string]$v; `
 	if on {
-		script += `if($v -ne ` + osx.PSQuote(url) + `){ Set-ItemProperty $k -Name AutoConfigURL -Value ` + osx.PSQuote(url) + ` } } }; ConvertTo-Json $o -Compress`
-		out, _ := osx.PS(nil, 30*time.Second, script)
+		// Capture first, persist PrevPAC, only then write: a crash
+		// between registry write and save lost the original PAC.
+		script += `} }; ConvertTo-Json $o -Compress`
+		out, err := osx.PS(nil, 30*time.Second, script)
+		if err != nil {
+			app.Logf("byetube: capture PAC failed, not applying: %v", err)
+			return
+		}
+		// Merge every time: a user who signs in after the first capture
+		// also gets our PAC written, and must be restored on shutdown.
+		captured := map[string]string{}
+		_ = jsonInto(out, &captured)
 		if c.PrevPAC == nil {
 			c.PrevPAC = map[string]string{}
-			_ = jsonInto(out, &c.PrevPAC)
-			for k, v := range c.PrevPAC {
+		}
+		for k, v := range captured {
+			if _, ok := c.PrevPAC[k]; !ok {
 				if v == url {
-					c.PrevPAC[k] = ""
+					v = ""
 				}
+				c.PrevPAC[k] = v
 			}
-			_ = kv.Save(c)
+		}
+		if err := kv.Save(c); err != nil {
+			app.Logf("byetube: save PrevPAC failed, not applying PAC: %v", err)
+			return
+		}
+		write := `$o=@{}; Get-ChildItem Registry::HKEY_USERS | ?{ $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | %{ ` +
+			`$k='Registry::HKEY_USERS\'+$_.PSChildName+'\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; ` +
+			`if(Test-Path $k){ $v=(Get-ItemProperty $k -EA SilentlyContinue).AutoConfigURL; ` +
+			`if($v -ne ` + osx.PSQuote(url) + `){ Set-ItemProperty $k -Name AutoConfigURL -Value ` + osx.PSQuote(url) + ` } } }`
+		if _, err := osx.PS(nil, 30*time.Second, write); err != nil {
+			app.Logf("byetube: apply PAC failed: %v", err)
 		}
 		return
 	}
 	if c.PrevPAC == nil {
+		// Heal fallback: no saved originals (crash in the apply
+		// window) — still remove our own PAC wherever it sits.
+		script := `Get-ChildItem Registry::HKEY_USERS | ?{ $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | %{ ` +
+			`$k='Registry::HKEY_USERS\'+$_.PSChildName+'\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; ` +
+			`if((Test-Path $k) -and (Get-ItemProperty $k -EA SilentlyContinue).AutoConfigURL -eq ` + osx.PSQuote(url) + `){ Remove-ItemProperty $k -Name AutoConfigURL -EA SilentlyContinue } }`
+		if _, err := osx.PS(nil, 30*time.Second, script); err != nil {
+			app.Logf("byetube: remove stray PAC failed: %v", err)
+		}
 		return
 	}
 	var rs []string
@@ -210,7 +241,12 @@ func setPAC(c *Config, on bool) {
 			rs = append(rs, fmt.Sprintf("Set-ItemProperty %s -Name AutoConfigURL -Value %s -EA SilentlyContinue", osx.PSQuote(k), osx.PSQuote(v)))
 		}
 	}
-	_, _ = osx.PS(nil, 30*time.Second, strings.Join(rs, "; "))
+	if _, err := osx.PS(nil, 30*time.Second, strings.Join(rs, "; ")); err != nil {
+		// Keep PrevPAC: clearing it here lost the original PAC
+		// forever while the registry still pointed at ours.
+		app.Logf("byetube: restore PAC failed, keeping saved originals: %v", err)
+		return
+	}
 	c.PrevPAC = nil
 	_ = kv.Save(c)
 }
@@ -327,21 +363,28 @@ func Configure(in Config) error {
 	return start(c)
 }
 
+// Boot retains best-effort service initialization outside restore jobs.
 func Boot() {
+	if err := BootChecked(); err != nil {
+		app.Logf("byetube: %v", err)
+	}
+}
+
+// BootChecked reports a failed process start to the appearance transaction.
+func BootChecked() error {
 	mu.Lock()
 	defer mu.Unlock()
 	if c := load(); c.Enabled && Installed() {
-		if err := start(c); err != nil {
-			app.Logf("byetube: %v", err)
-		}
+		return start(c)
 	}
+	return nil
 }
 
 func Shutdown() {
 	mu.Lock()
 	defer mu.Unlock()
 	c := load()
-	if c.PAC {
+	if c.PAC || c.PrevPAC != nil {
 		setPAC(&c, false)
 	}
 }
@@ -378,12 +421,22 @@ func checkVia(ctx context.Context, proxy, host string) bool {
 	}
 	defer resp.Body.Close()
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
-	return err == nil
+	// A block page (403/404) with a readable body is not success.
+	return err == nil && resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 
 // RunTest starts each candidate in a temporary ciadpi on its own port (the main instance is not
 // touched) and checks the YouTube test domains through it.
+var testBusy atomic.Bool
+
 func RunTest(j *app.Job, extra []string) error {
+	if !testBusy.CompareAndSwap(false, true) {
+		return fmt.Errorf("тест стратегий уже идёт")
+	}
+	defer testBusy.Store(false)
+	if len(extra) > 20 {
+		extra = extra[:20]
+	}
 	if !app.Exists(exe()) && !app.Dev {
 		return fmt.Errorf("ByeDPI не установлен")
 	}

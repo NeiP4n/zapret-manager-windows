@@ -80,6 +80,32 @@ func TestUpdateListsCacheDiscipline(t *testing.T) {
 	}
 }
 
+func TestUpdateListsReportsOnlyEffectiveChanges(t *testing.T) {
+	p133Base(t)
+	var hits atomic.Int32
+	srv := countingServer(t, &hits, nil)
+	defer srv.Close()
+	sec := Section{ID: "changed", Name: "Изменения", Enabled: true, Mode: "links", ListURLs: srv.URL + "/list.txt"}
+	if err := save(Config{Sections: []Section{sec}, CtrlPort: 19097, Secret: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := updateLists(context.Background(), nil, false)
+	if err != nil || !changed {
+		t.Fatalf("first refresh changed=%v err=%v", changed, err)
+	}
+	changed, err = updateLists(context.Background(), nil, true)
+	if err != nil || changed {
+		t.Fatalf("identical scheduled refresh changed=%v err=%v", changed, err)
+	}
+	if err := save(Config{CtrlPort: 19097, Secret: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = updateLists(context.Background(), nil, true)
+	if err != nil || changed {
+		t.Fatalf("empty scheduled refresh changed=%v err=%v", changed, err)
+	}
+}
+
 // A force pass re-fetches enabled catalogs: the catalog JSON is requested
 // again and the item's list is downloaded from the catalog-provided URL.
 func TestUpdateListsForceRefetchesCatalog(t *testing.T) {

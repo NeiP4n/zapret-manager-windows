@@ -25,7 +25,13 @@ type Proxy struct {
 	Bootstrap []string // plain-DNS IPs used once to resolve the DoH host
 	NoPlain   bool     // force mode: never send plain DNS (port 53 is firewalled)
 
+	// A proxy instance is single-use; the caller constructs a new one
+	// when changing provider. Serialize startup and shutdown.
+	lifeMu  sync.Mutex
 	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	conns   map[net.Conn]struct{}
 	udp     []net.PacketConn
 	tcp     []net.Listener
 	client  *http.Client
@@ -52,6 +58,15 @@ type cacheEntry struct {
 var ipDoH = []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://9.9.9.9/dns-query"}
 
 func (p *Proxy) Start(listen []string) error {
+	p.lifeMu.Lock()
+	defer p.lifeMu.Unlock()
+	p.mu.Lock()
+	if p.stopped || p.ctx != nil {
+		p.mu.Unlock()
+		return fmt.Errorf("экземпляр прокси уже использован")
+	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	p.conns = make(map[net.Conn]struct{})
 	p.cache = map[string]cacheEntry{}
 	p.client = &http.Client{
 		Timeout: 8 * time.Second,
@@ -64,6 +79,7 @@ func (p *Proxy) Start(listen []string) error {
 			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 	}
+	p.mu.Unlock()
 	var errs []string
 	for _, addr := range listen {
 		pc, err := net.ListenPacket("udp", addr)
@@ -83,6 +99,7 @@ func (p *Proxy) Start(listen []string) error {
 		go p.serveTCP(ln)
 	}
 	if len(p.udp) == 0 {
+		p.stopLocked()
 		return fmt.Errorf("не удалось занять порт 53: %v (порт занят другой программой — например, «Общий доступ к интернету» Windows)", errs)
 	}
 	go p.janitor()
@@ -90,18 +107,59 @@ func (p *Proxy) Start(listen []string) error {
 }
 
 func (p *Proxy) Stop() {
+	p.lifeMu.Lock()
+	defer p.lifeMu.Unlock()
+	p.stopLocked()
+}
+
+// lifeMu is held. Mark stopped before closing listeners so an Accept
+// racing with Stop cannot register a connection after the snapshot.
+func (p *Proxy) stopLocked() {
 	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return
+	}
 	p.stopped = true
+	if p.cancel != nil {
+		p.cancel()
+	}
+	conns := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		conns = append(conns, c)
+	}
+	p.conns = nil
+	client := p.client
 	p.mu.Unlock()
 	for _, c := range p.udp {
-		c.Close()
+		_ = c.Close()
 	}
 	for _, l := range p.tcp {
-		l.Close()
+		_ = l.Close()
 	}
-	if p.client != nil {
-		p.client.CloseIdleConnections()
+	for _, c := range conns {
+		_ = c.Close()
 	}
+	if client != nil {
+		client.CloseIdleConnections()
+	}
+}
+
+func (p *Proxy) registerTCP(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return false
+	}
+	p.conns[c] = struct{}{}
+	return true
+}
+
+func (p *Proxy) unregisterTCP(c net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c)
+	p.mu.Unlock()
+	_ = c.Close()
 }
 
 func (p *Proxy) Stats() Stats {
@@ -111,20 +169,21 @@ func (p *Proxy) Stats() Stats {
 }
 
 func (p *Proxy) janitor() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 	for {
-		time.Sleep(time.Minute)
-		p.mu.Lock()
-		if p.stopped {
-			p.mu.Unlock()
+		select {
+		case <-p.ctx.Done():
 			return
-		}
-		now := time.Now()
-		for k, v := range p.cache {
-			if now.After(v.exp) {
-				delete(p.cache, k)
+		case now := <-ticker.C:
+			p.mu.Lock()
+			for k, v := range p.cache {
+				if now.After(v.exp) {
+					delete(p.cache, k)
+				}
 			}
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
 	}
 }
 
@@ -155,8 +214,12 @@ func (p *Proxy) serveTCP(ln net.Listener) {
 		if err != nil {
 			return
 		}
+		if !p.registerTCP(c) {
+			_ = c.Close()
+			return
+		}
 		go func(c net.Conn) {
-			defer c.Close()
+			defer p.unregisterTCP(c)
 			for {
 				_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 				var l uint16
@@ -189,6 +252,10 @@ func (p *Proxy) handle(q []byte) []byte {
 	id := binary.BigEndian.Uint16(q)
 	key := string(q[2:])
 	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return nil
+	}
 	p.stats.Queries++
 	if e, ok := p.cache[key]; ok && time.Now().Before(e.exp) {
 		p.stats.CacheHit++
@@ -222,11 +289,24 @@ func (p *Proxy) handle(q []byte) []byte {
 }
 
 func (p *Proxy) exchange(wire []byte) ([]byte, error) {
-	return p.exchangeCtx(context.Background(), wire)
+	p.mu.Lock()
+	ctx := p.ctx
+	stopped := p.stopped
+	p.mu.Unlock()
+	if stopped {
+		return nil, context.Canceled
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.exchangeCtx(ctx, wire)
 }
 
 func (p *Proxy) exchangeCtx(ctx context.Context, wire []byte) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, "POST", p.URL, bytes.NewReader(wire))
+	req, err := http.NewRequestWithContext(ctx, "POST", p.URL, bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := p.client.Do(req)
@@ -322,9 +402,14 @@ func dohLookup(ctx context.Context, server, host string) []string {
 	wire, _ := m.Pack()
 	c, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(c, "POST", server, bytes.NewReader(wire))
+	req, err := http.NewRequestWithContext(c, "POST", server, bytes.NewReader(wire))
+	if err != nil {
+		return nil
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -351,6 +436,7 @@ func Query(ctx context.Context, dohURL, name string, bootstrap []string) ([]stri
 	}
 	p := &Proxy{URL: dohURL, Bootstrap: bootstrap}
 	p.client = &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{DialContext: p.dialDoH, ForceAttemptHTTP2: true}}
+	defer p.client.CloseIdleConnections()
 	_ = u
 	n, err := dnsmessage.NewName(name + ".")
 	if err != nil {

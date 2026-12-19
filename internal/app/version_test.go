@@ -24,6 +24,17 @@ func TestNewerVersion(t *testing.T) {
 		{"1.0.0", "1.0.0", false},
 		{"abc", "1.0.0", false}, // garbage parses as 0
 		{"1.0.0", "abc", true},
+		// prerelease: beta is newer than the previous release, but older than the final one
+		{"1.4.0-beta.1", "1.3.24", true},
+		{"1.3.24", "1.4.0-beta.1", false},
+		{"1.4.0", "1.4.0-beta.1", true},
+		{"1.4.0-beta.1", "1.4.0", false},
+		{"1.4.0-beta.2", "1.4.0-beta.1", true},
+		{"1.4.0-beta.10", "1.4.0-beta.2", true},
+		{"1.4.0-beta.1", "1.4.0-beta", true},
+		{"1.4.0-rc.1", "1.4.0-beta.2", true},
+		{"v1.4.0-beta.1", "v1.4.0-beta.1", false},
+		{"1.4.0-beta.1", "1.4.0-beta.1", false},
 	}
 	for _, c := range cases {
 		if got := NewerVersion(c.a, c.b); got != c.want {

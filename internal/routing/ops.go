@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -13,14 +14,17 @@ import (
 
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/osx"
+	"github.com/zapretmanager/zmwin/internal/zapret"
 )
 
 type StatusInfo struct {
+	Error     string        `json:"error,omitempty"`
 	Installed bool          `json:"installed"`
 	UI        bool          `json:"ui"`
 	UIURL     string        `json:"ui_url,omitempty"`
 	Mode      string        `json:"mode"`
 	Running   bool          `json:"running"`
+	Ready     bool          `json:"ready"`
 	Proc      osx.ProcState `json:"proc"`
 	Config    Config        `json:"config"`
 	Services  []Service     `json:"services"`
@@ -40,13 +44,23 @@ type StatusInfo struct {
 func EngineRunning() bool { return osx.ProcStatus(procName).Running }
 
 func Status() StatusInfo {
-	MaybeRefreshForeign() // page-open detection point (Р-4), throttled
-	c := Load()
+	c, loadErr := loadChecked()
+	if c.Standalone() {
+		c.VPN.Enabled = c.VPN.Enabled && c.Astra.QUICVPN
+		c.TrafficMode = soloMode
+	}
 	st := StatusInfo{Installed: Installed(), UI: UIInstalled(), Mode: c.mode(), Proc: osx.ProcStatus(procName),
 		Config: c, Services: allServices(), Warp: len(loadWarp()), Log: osx.TailLog(procName, 12), ListsAt: c.ListsAt,
 		Foreign: LoadForeignSnapshot(), ForeignOff: c.ForeignVPNOff}
 	st.Running = st.Proc.Running
 	st.Config.Secret = ""
+	if loadErr != nil {
+		st.Error = "Не удалось прочитать настройки маршрутизации"
+		return st
+	}
+	if st.Running {
+		st.Ready = statusControllerReady(st.Proc)
+	}
 	if st.UI {
 		st.UIURL = fmt.Sprintf("http://127.0.0.1:%d/ui/#/setup?hostname=127.0.0.1&port=%d&secret=%s", c.CtrlPort, c.CtrlPort, c.Secret)
 	}
@@ -54,15 +68,112 @@ func Status() StatusInfo {
 }
 
 // apply saves config, refreshes missing lists and restarts the engine.
-func apply(ctx context.Context, c Config, say func(string, ...any)) error {
+func apply(ctx context.Context, c Config, say func(string, ...any), bucketsOnly ...bool) error {
+	return applyWithRuleExpectation(ctx, c, say, nil, bucketsOnly...)
+}
+
+func applyWithRuleExpectation(ctx context.Context, c Config, say func(string, ...any), expected *VPNRuleExpectation, bucketsOnly ...bool) error {
+	return applyWithPreparation(ctx, c, say, expected, nil, bucketsOnly...)
+}
+
+type routingPreparation func(context.Context, Config) (Config, error)
+
+func applyWithPreparation(ctx context.Context, c Config, say func(string, ...any), expected *VPNRuleExpectation, prepare routingPreparation, bucketsOnly ...bool) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	routingApplyMu.Lock()
+	defer routingApplyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fastBuckets := len(bucketsOnly) > 0 && bucketsOnly[0]
 	mu.Lock()
+	previous := Load()
+	if fastBuckets {
+		c = withRouteLists(previous, c.VPN)
+		if err := checkNewProcessRules(previous, c); err != nil {
+			mu.Unlock()
+			return err
+		}
+	}
+	mu.Unlock()
+	if prepare != nil {
+		var err error
+		c, err = prepare(ctx, previous)
+		if err != nil {
+			return err
+		}
+	}
+	if expected == nil && reflect.DeepEqual(previous, c) && EngineRunning() && zapret.RoutingPolicyHealthy() {
+		return nil
+	}
+	if fastBuckets {
+		if expected != nil && !expected.matches(previous.VPN.Buckets, previous.VPN.BucketsOff) {
+			return fmt.Errorf("правила изменились; обновите список и повторите")
+		}
+		if err := bucketDNSPrecheck(ctx, previous, c); err != nil {
+			return err
+		}
+	}
+	// Bucket edits do not change service catalogs. The policy publisher checks
+	// the resulting files and closes the packet gate before publishing changes.
+	// Avoid stopping healthy engines before that comparison can be made.
+	if !fastBuckets && prepare == nil {
+		if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+			return err
+		}
+	}
+	mu.Lock()
+	if err := ctx.Err(); err != nil {
+		mu.Unlock()
+		return err
+	}
+
+	if prepare != nil && !reflect.DeepEqual(previous, Load()) {
+		mu.Unlock()
+		return fmt.Errorf("настройки маршрутизации изменились при проверке VPN; повторите")
+	}
+	// Do not write a stale whole Config for a bucket-only edit. Keep
+	// concurrent settings and compare exactly under the same lock as save.
+	if fastBuckets {
+		latest := Load()
+		if expected != nil && !expected.matches(latest.VPN.Buckets, latest.VPN.BucketsOff) {
+			mu.Unlock()
+			return fmt.Errorf("правила изменились; обновите список и повторите")
+		}
+		c = withRouteLists(latest, c.VPN)
+		if err := checkNewProcessRules(latest, c); err != nil {
+			mu.Unlock()
+			return err
+		}
+	}
+
 	err := save(c)
 	mu.Unlock()
 	if err != nil {
+		// Prepared edits were checked without quiescing; a failed write
+		// does not invalidate the already published runtime.
+		if prepare == nil {
+			zapret.SetRoutingPolicyError(err)
+		}
 		return err
 	}
+	// The desired configuration is now saved. If cancellation prevents
+	// publication, keep the old packet policy from being treated as applied.
+	defer func() {
+		if retErr != nil && ctx.Err() != nil && zapret.RoutingPolicyHealthy() {
+			zapret.SetRoutingPolicyError(retErr)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fastBuckets {
+		return restartWithSnapshot(RefreshForeign(), true, false, ctx)
+	}
 	if !Installed() {
-		return nil
+		return restartLocked(ctx)
 	}
 	if say == nil {
 		say = func(string, ...any) {}
@@ -70,7 +181,10 @@ func apply(ctx context.Context, c Config, say func(string, ...any)) error {
 	if err := UpdateLists(ctx, say, false); err != nil {
 		say("!! %v", err)
 	}
-	return Restart()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return restartLocked(ctx)
 }
 
 // ---------------- Forkozz sections ----------------
@@ -343,10 +457,12 @@ func SetSubscription(ctx context.Context, u string) error {
 // ---------------- explain ----------------
 
 type Explain struct {
-	Target  string `json:"target"`
-	Program string `json:"program,omitempty"`
-	Route   string `json:"route"`
-	Reason  string `json:"reason"`
+	Target  string   `json:"target"`
+	Program string   `json:"program,omitempty"`
+	Route   string   `json:"route"`
+	Reason  string   `json:"reason"`
+	Matches []string `json:"matches,omitempty"`
+	Winner  string   `json:"winner,omitempty"`
 }
 
 func fileHas(path, domain string) bool {
@@ -403,6 +519,9 @@ func matchCustom(list, domain string, ip net.IP) bool {
 // does: only the basename ever reaches a PROCESS-NAME rule.
 func bucketBase(p string) string {
 	p = strings.TrimSpace(p)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		p = p[1 : len(p)-1]
+	}
 	if i := max(strings.LastIndex(p, `\`), strings.LastIndex(p, "/")); i >= 0 {
 		p = p[i+1:]
 	}
@@ -453,23 +572,54 @@ func bucketHasProg(list, prog string) bool {
 func ExplainRoute(target string) Explain { return ExplainRouteProg(target, "") }
 
 // ExplainRouteProg mirrors Generate step for step (Р-7): global
-// exclusions → private ranges → foreign-VPN rules (B2) → buckets by
-// bucketEntry (the VPN bucket only when its group exists) → sections →
-// Steer → MATCH,DIRECT. The program is optional; sections and Steer
+// exclusions → private ranges → foreign-VPN rules (B2) → priority
+// Zapret destinations → remaining buckets by bucketEntry →
+// sections → Steer → default. Direct mode overrides all these routes. The program is optional; sections and Steer
 // judge by address only, so a program-only query answers honestly that
 // the rest depends on the destination.
 func ExplainRouteProg(target, program string) Explain {
-	c := Load()
+	return explainRouteConfig(Load(), LoadForeignSnapshot(), target, program)
+}
+
+// ExplainRoutePreview calculates both results from the same saved profile and
+// detector snapshot. The proposed lists only replace fields in a local copy.
+func ExplainRoutePreview(target, program string, draft *VPNRuleExpectation) (Explain, *Explain, error) {
+	target, program = strings.TrimSpace(target), strings.TrimSpace(program)
+	if len(target) > 254 || len(program) > 160 || (target == "" && program == "") ||
+		strings.ContainsAny(target, "/\\@?#,\r\n") || strings.ContainsAny(program, "/\\@:#,\r\n") ||
+		(target != "" && net.ParseIP(target) == nil && !domRx.MatchString(strings.ToLower(target))) ||
+		(program != "" && !strings.HasSuffix(strings.ToLower(program), ".exe")) {
+		return Explain{}, nil, fmt.Errorf("введите сайт, IP или имя приложения .exe")
+	}
+	c, snap := Load(), LoadForeignSnapshot()
+	current := explainRouteConfig(c, snap, target, program)
+	if draft == nil {
+		return current, nil, nil
+	}
+	c.VPN.Buckets, _ = validateBuckets(draft.Buckets)
+	c.VPN.BucketsOff = validateBucketsOff(c.VPN.Buckets, draft.Off)
+	preview := explainRouteConfig(c, snap, target, program)
+	return current, &preview, nil
+}
+
+func explainRouteConfig(c Config, snap ForeignSnapshot, target, program string) Explain {
+	c = c.effectiveDesktop()
 	t := normDomain(target)
 	ip := net.ParseIP(t)
 	prog := bucketBase(program)
 	r := Explain{Target: t, Program: prog}
-	if c.mode() == "off" {
-		if c.TrafficMode == TrafficModeZapret {
-			r.Route, r.Reason = "Zapret", "выбран режим трафика «Только Zapret» — трафик идёт напрямую, а заблокированное открывает Zapret"
-			return r
+
+	bk := c.activeBuckets()
+	for _, lane := range []struct{ id, entries string }{
+		{"vpn", bk.VPN}, {"direct", bk.Direct}, {"zapret", bk.Zapret},
+	} {
+		if matchBucket(lane.entries, t, ip, prog) {
+			r.Matches = append(r.Matches, lane.id)
 		}
-		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
+	}
+
+	if c.TrafficMode == TrafficModeDirect {
+		r.Route, r.Reason = "напрямую", "режим «Напрямую» — все списки маршрутизации и Zapret временно не применяются"
 		return r
 	}
 	if c.mode() == "mixomo" {
@@ -484,8 +634,6 @@ func ExplainRouteProg(target, program string) Explain {
 		r.Route, r.Reason = "напрямую", "приватный диапазон — всегда напрямую"
 		return r
 	}
-	bk := c.activeBuckets() // switched-off entries explain nothing (1.3.13)
-	snap := LoadForeignSnapshot()
 	if prog != "" && !c.ForeignVPNOff {
 		for _, exe := range snap.Exes {
 			if strings.EqualFold(exe, prog) {
@@ -498,35 +646,53 @@ func ExplainRouteProg(target, program string) Explain {
 			}
 		}
 	}
-	vpnGroupLive := false
-	if c.VPN.Enabled {
-		// same priority as Generate: VPN bucket, then Zapret, then Direct;
-		// the VPN bucket exists only when its group does (len(grps) > 0)
-		_, grps, _ := vpnProxiesGroups(c, loadAllCaches(c))
-		vpnGroupLive = len(grps) > 0
-		if matchBucket(bk.VPN, t, ip, prog) {
-			if len(grps) > 0 {
-				r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
-			} else {
-				r.Route, r.Reason = "напрямую", "строка есть в списке «Через VPN», но серверов нет — правило сейчас не действует"
-			}
+	if prioritizeZapretBucket(c) && matchBucket(bk.Zapret, t, ip, "") {
+		if matchBucket(bk.Direct, t, ip, "") {
+			r.Winner = "direct"
+			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN — без Zapret"
+		} else {
+			r.Winner = "zapret"
+			r.Route, r.Reason = "Zapret", "список «Через Zapret» — приоритетный DIRECT; обработка при работающем движке и подходящей стратегии, не подтверждение прохождения пакетов"
+		}
+		return r
+	}
+	_, _, vpnGroupLive := vpnBucketSets(c)
+	if matchBucket(bk.VPN, t, ip, prog) {
+		r.Winner = "vpn"
+		if protectedVPNTarget(vpnGroupLive) == "REJECT" {
+			r.Route, r.Reason = "BLOCK", "список «Через VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации, без DIRECT fallback"
+		} else {
+			r.Route, r.Reason = "VPN", "список «Через VPN» на странице VPN"
+		}
+		return r
+	}
+	if matchBucket(bk.Direct, t, ip, prog) {
+		r.Winner = "direct"
+		r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN — без Zapret"
+		return r
+	}
+	if matchBucket(bk.Zapret, t, ip, prog) {
+		r.Winner = "zapret"
+		if prog != "" && bucketHasProg(bk.Zapret, prog) && !matchBucket(bk.Zapret, t, ip, "") {
+			r.Route, r.Reason = "напрямую", "список «Через Zapret»: PROCESS-NAME направляет программу напрямую, но winws не умеет выбирать её по имени"
 			return r
 		}
-		if matchBucket(bk.Zapret, t, ip, prog) {
-			r.Route, r.Reason = "Zapret", "список «Через Zapret» на странице VPN — напрямую, а Zapret обрабатывает трафик сам"
-			return r
-		}
-		if matchBucket(bk.Direct, t, ip, prog) {
-			r.Route, r.Reason = "напрямую", "список «Напрямую» на странице VPN"
-			return r
-		}
+		r.Route, r.Reason = "Zapret", "список «Через Zapret» — план: DIRECT с обработкой только при включённом движке и валидном непустом scope; не подтверждение прохождения пакетов"
+		return r
+	}
+	if c.mode() == "off" && c.TrafficMode == "" {
+		r.Route, r.Reason = "напрямую", "маршрутизация выключена"
+		return r
 	}
 	if t == "" {
+		if explainDesktop(c, prog, vpnGroupLive, &r) {
+			return r
+		}
 		switch {
-		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+		case c.TrafficMode == TrafficModeVPN && vpnGroupLive:
 			r.Route, r.Reason = "VPN", "программа не попала ни в один список; режим трафика «Только VPN» — остальной трафик идёт через VPN"
-		case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
-			r.Route, r.Reason = "напрямую", "программа не попала ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+		case c.TrafficMode == TrafficModeVPN:
+			r.Route, r.Reason = "BLOCK", "режим «Только VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации"
 		case c.TrafficMode == TrafficModeZapret:
 			r.Route, r.Reason = "Zapret", "программа не попала ни в один список; режим трафика «Только Zapret»"
 		case c.TrafficMode == TrafficModeDirect:
@@ -569,11 +735,14 @@ func ExplainRouteProg(target, program string) Explain {
 			return r
 		}
 	}
+	if explainDesktop(c, prog, vpnGroupLive, &r) {
+		return r
+	}
 	switch {
-	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled && vpnGroupLive:
+	case c.TrafficMode == TrafficModeVPN && vpnGroupLive:
 		r.Route, r.Reason = "VPN", "не попадает ни в один список; режим трафика «Только VPN» — всё остальное идёт через VPN"
-	case c.TrafficMode == TrafficModeVPN && c.VPN.Enabled:
-		r.Route, r.Reason = "напрямую", "не попадает ни в один список; режим «Только VPN» выбран, но серверов VPN сейчас нет — трафик идёт напрямую"
+	case c.TrafficMode == TrafficModeVPN:
+		r.Route, r.Reason = "BLOCK", "режим «Только VPN»: VPN выключен или серверов нет — REJECT в управляемой конфигурации"
 	case c.TrafficMode == TrafficModeZapret:
 		r.Route, r.Reason = "Zapret", "не попадает ни в один список; режим трафика «Только Zapret» — напрямую, а Zapret обрабатывает трафик сам"
 	case c.TrafficMode == TrafficModeDirect:
@@ -815,7 +984,7 @@ func Tick(ctx context.Context, now time.Time) {
 		due = false
 	}
 	if due && c.mode() == "generated" {
-		if UpdateLists(ctx, nil, true) == nil {
+		if changed, err := updateLists(ctx, nil, true); err == nil && changed {
 			_ = Restart()
 		}
 	}

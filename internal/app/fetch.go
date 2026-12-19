@@ -114,6 +114,7 @@ func PathClient(dial func(ctx context.Context, network, addr string) (net.Conn, 
 		TLSHandshakeTimeout:   PathTLSHandshakeTimeout,
 		ResponseHeaderTimeout: PathResponseHeaderTimeout,
 		MaxIdleConns:          2,
+		IdleConnTimeout:       30 * time.Second,
 	}
 	if dial != nil {
 		tr.DialContext = dial
@@ -166,8 +167,8 @@ func SOCKSPathClient(dial func(ctx context.Context, target string) (net.Conn, er
 
 // PathDeps are the providers for paths 2 and 3, wired by core.
 type PathDeps struct {
-	LookupIPs func(ctx context.Context, host string) []string                    // encrypted-DNS resolution; nil/empty = path 2 unavailable
-	SOCKSAddr func() string                                                      // local ByeDPI address; "" = path 3 unavailable
+	LookupIPs func(ctx context.Context, host string) []string                   // encrypted-DNS resolution; nil/empty = path 2 unavailable
+	SOCKSAddr func() string                                                     // local ByeDPI address; "" = path 3 unavailable
 	DialSOCKS func(ctx context.Context, proxy, target string) (net.Conn, error) // SOCKS5 dial through SOCKSAddr
 }
 

@@ -106,8 +106,8 @@ func TestGenerateVPN(t *testing.T) {
 	if iv < 0 || id < 0 || iz < 0 || ip < 0 || is < 0 {
 		t.Fatalf("bucket rules missing: %v", rules)
 	}
-	if !(iv < iz && iz < id && id < is) {
-		t.Fatalf("bucket order must be VPN > Zapret > Direct > sections: %v", rules)
+	if !(iz < iv && iv < id && id < ip && ip < is) {
+		t.Fatalf("Zapret destinations must precede VPN; process rules retain their order: %v", rules)
 	}
 	if m["find-process-mode"] != "always" {
 		t.Fatalf("find-process-mode = %v", m["find-process-mode"])
@@ -149,11 +149,10 @@ func TestExplainBuckets(t *testing.T) {
 		_ = save(Config{})
 		mu.Unlock()
 	}()
-	// No subscription nodes: the VPN group does not exist and Generate
-	// emits no rule for the VPN bucket — the mirror must say exactly
-	// that (Р-7), not promise "VPN".
-	if r := ExplainRoute("youtube.com"); r.Route != "напрямую" || !strings.Contains(r.Reason, "серверов нет") {
-		t.Errorf("youtube.com без серверов → %q (%s), want напрямую + «серверов нет»", r.Route, r.Reason)
+	// No subscription nodes: the protected selector must reject,
+	// not fall through to a lower-priority DIRECT or Zapret rule.
+	if r := ExplainRoute("youtube.com"); r.Route != "BLOCK" || !strings.Contains(r.Reason, "REJECT") {
+		t.Errorf("youtube.com без серверов → %q (%s), want BLOCK/REJECT", r.Route, r.Reason)
 	}
 	// With a live node the same bucket line routes to VPN.
 	c.VPN.Subs = []VPNSub{{ID: "vx", Name: "X", Enabled: true}}
@@ -440,9 +439,7 @@ func TestVPNAutoRunLastAutoOnTotalFailure(t *testing.T) {
 	}
 }
 
-// Traffic mode (1.3.9): "vpn" turns the fallthrough into MATCH,VPN —
-// but only while the VPN group really exists; without servers the
-// mode degrades to DIRECT instead of dangling.
+// VPN mode protects the default even when no servers remain.
 func TestGenerateTrafficMode(t *testing.T) {
 	if os.Getenv("ZM_BASE") == "" {
 		t.Skip("нужен ZM_BASE: тест пишет кэши подписок")
@@ -454,8 +451,8 @@ func TestGenerateTrafficMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules, _ := m["rules"].([]string)
-	if rules[len(rules)-1] != "MATCH,DIRECT" {
-		t.Fatalf("no servers: last rule = %q, want MATCH,DIRECT", rules[len(rules)-1])
+	if rules[len(rules)-1] != "MATCH,REJECT" {
+		t.Fatalf("no servers: last rule = %q, want MATCH,REJECT", rules[len(rules)-1])
 	}
 	if err := saveCache("v139", []ParsedNode{goodNode("🇳🇱 NL")}); err != nil {
 		t.Fatal(err)

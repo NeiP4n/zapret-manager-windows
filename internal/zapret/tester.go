@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -60,12 +61,15 @@ func customTestFile() string { return app.P("state", "custom_test.txt") }
 type Target struct{ Name, URL string }
 
 type RunResult struct {
-	Name  string            `json:"name"`
-	OK    int               `json:"ok"`
-	Total int               `json:"total"`
-	Fails []string          `json:"fails"`
-	Whys  map[string]string `json:"whys,omitempty"` // per-host failure cause for ip/dns fails only: host -> "ip"|"dns"
-	Ctrl  bool              `json:"control,omitempty"`
+	Name       string            `json:"name"`
+	OK         int               `json:"ok"`
+	Total      int               `json:"total"`
+	Fails      []string          `json:"fails"`
+	Whys       map[string]string `json:"whys,omitempty"` // per-host failure cause: DNS/connect, HTTP status, redirect, timeout, transport
+	Ctrl       bool              `json:"control,omitempty"`
+	Checked    int               `json:"checked"`
+	DurationMS int64             `json:"duration_ms"`
+	Error      string            `json:"error,omitempty"`
 }
 
 type TestResults struct {
@@ -75,7 +79,9 @@ type TestResults struct {
 	Extra   string      `json:"extra,omitempty"` // human-readable addons of the run: "ipid gv5"
 	Items   []RunResult `json:"items"`
 	Stopped bool        `json:"stopped"`
+	Error   string      `json:"error,omitempty"`
 	targets []Target
+	blocks  map[string]Block
 }
 
 func resultsPath(mode string) string { return filepath.Join(TestDir(), "results_"+mode+".json") }
@@ -89,10 +95,12 @@ func LoadResults(mode string) *TestResults {
 	return &r
 }
 
-func saveResults(r *TestResults) {
-	_ = os.MkdirAll(TestDir(), 0o755)
-	b, _ := json.MarshalIndent(r, "", " ")
-	_ = app.WriteFileAtomic(resultsPath(r.Mode), b)
+func saveResults(r *TestResults) error {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	return app.WriteFileAtomic(resultsPath(r.Mode), b)
 }
 
 func ClearResults(mode string) {
@@ -204,9 +212,34 @@ func classifyFail(err error) string {
 	return "dpi"
 }
 
-// checkURL mirrors `curl -sL --connect-timeout 4 --max-time 6 --range 0-65535`: any completed
-// HTTP response counts as reachable; DPI resets / handshake timeouts count as blocked.
-// On failure it also returns the cause bucket from classifyFail.
+// A strategy wins only for a complete 2xx response from the intended
+// endpoint. Do not follow a captive portal or a block-page redirect to
+// an unrelated origin. A same-host HTTP -> HTTPS upgrade is permitted.
+var strategyProbeTimeout = 6 * time.Second
+var errProbeRedirect = errors.New("небезопасное или циклическое перенаправление")
+
+func probeFailure(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "cancelled"
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, errProbeRedirect) {
+		return "redirect"
+	}
+	// Retain the DNS/connect buckets used by the IP/DNS verdict.
+	cause := classifyFail(err)
+	if cause == "dns" || cause == "ip" {
+		return cause
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return "timeout"
+	}
+	return cause
+}
+
 func checkURL(ctx context.Context, u string) (bool, string) {
 	tr := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
@@ -217,64 +250,182 @@ func checkURL(ctx context.Context, u string) (bool, string) {
 		Proxy:               nil,
 	}
 	defer tr.CloseIdleConnections()
-	cl := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+	cl := &http.Client{Transport: tr, Timeout: strategyProbeTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errProbeRedirect
+			}
+			first, prev := via[0].URL, via[len(via)-1].URL
+			if prev.Scheme == "https" && req.URL.Scheme != "https" {
+				return errProbeRedirect
+			}
+			sameOrigin := strings.EqualFold(first.Host, req.URL.Host) && first.Scheme == req.URL.Scheme
+			upgrade := first.Scheme == "http" && req.URL.Scheme == "https" &&
+				strings.EqualFold(first.Hostname(), req.URL.Hostname()) &&
+				(first.Port() == "" || first.Port() == "80") && (req.URL.Port() == "" || req.URL.Port() == "443")
+			if !sameOrigin && !upgrade {
+				return errProbeRedirect
+			}
+			return nil
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		return false, "dpi"
+		return false, probeFailure(ctx, err)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) curl/8.0")
 	req.Header.Set("Range", "bytes=0-65535")
 	resp, err := cl.Do(req)
 	if err != nil {
-		return false, classifyFail(err)
+		return false, probeFailure(ctx, err)
 	}
 	defer resp.Body.Close()
+	if ctx.Err() != nil {
+		return false, probeFailure(ctx, ctx.Err())
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, "redirect"
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Sprintf("http_%d", resp.StatusCode)
+	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+	if ctx.Err() != nil {
+		return false, probeFailure(ctx, ctx.Err())
+	}
 	if err == nil || err == io.EOF {
 		return true, ""
 	}
-	return false, "dpi"
+	return false, probeFailure(ctx, err)
 }
 
-// CheckAll fetches targets with limited parallelism. whys carries the cause
-// bucket for the ip/dns failures only (router: the detail file's whys field).
+// CheckAll fetches targets with limited parallelism. whys carries per-host causes.
 func CheckAll(ctx context.Context, ts []Target) (ok int, fails []string, whys map[string]string) {
+	r := measureTargets(ctx, ts)
+	return r.OK, r.Fails, r.Whys
+}
+
+func measureTargets(ctx context.Context, ts []Target) RunResult {
+	start := time.Now()
+	r := RunResult{Total: len(ts), Whys: map[string]string{}}
 	var mu sync.Mutex
 	sem := make(chan struct{}, testParallel)
 	var wg sync.WaitGroup
-	whys = map[string]string{}
+launch:
 	for _, t := range ts {
+		select {
+		case <-ctx.Done():
+			break launch
+		case sem <- struct{}{}:
+		}
 		if ctx.Err() != nil {
+			<-sem
 			break
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(t Target) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			good, why := checkURL(ctx, t.URL)
 			mu.Lock()
-			if good {
-				ok++
-			} else {
-				fails = append(fails, t.Name)
-				if why == "ip" || why == "dns" {
-					whys[t.Name] = why
-				}
+			defer mu.Unlock()
+			if ctx.Err() != nil {
+				return
 			}
-			mu.Unlock()
+			r.Checked++
+			if good {
+				r.OK++
+			} else {
+				r.Fails = append(r.Fails, t.Name)
+				r.Whys[t.Name] = why
+			}
 		}(t)
 	}
 	wg.Wait()
-	sort.Strings(fails)
-	return ok, fails, whys
+	sort.Strings(r.Fails)
+	r.DurationMS = time.Since(start).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		r.Error = err.Error()
+	}
+	return r
 }
+
+func waitTest(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return ctx.Err()
+	}
+}
+
+func probeCandidate(ctx context.Context, name string, targets []Target, prepare func() error, state func() osx.ProcState, wantRunning bool) RunResult {
+	r := RunResult{Name: name, Total: len(targets)}
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		r.Error = err.Error()
+		return r
+	}
+	if err := prepare(); err != nil {
+		r.Error = err.Error()
+		r.DurationMS = time.Since(start).Milliseconds()
+		return r
+	}
+	if err := ctx.Err(); err != nil {
+		r.Error = err.Error()
+		return r
+	}
+	before := state()
+	if before.Running != wantRunning {
+		r.Error = "состояние движка не соответствует проверяемому режиму"
+		return r
+	}
+	r = measureTargets(ctx, targets)
+	r.Name = name
+	r.DurationMS = time.Since(start).Milliseconds()
+	after := state()
+	if r.Error == "" && (after.Running != wantRunning || before.PID != after.PID || before.Restarts != after.Restarts) {
+		r.Error = "движок изменил состояние или перезапустился во время проверки"
+	}
+	// Older clients rank by OK. Do not expose a partial or invalid run as a winner.
+	if r.Error != "" {
+		r.OK = 0
+	}
+	return r
+}
+
+func applyTestCandidate(ctx context.Context, b Block) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := app.WriteText(bodyPath(), Join(b.Lines)+"\n"); err != nil {
+		return fmt.Errorf("не удалось записать стратегию %s: %w", b.Name, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := Restart(); err != nil {
+		return err
+	}
+	return waitTest(ctx, 600*time.Millisecond)
+}
+
+func testEngineState() osx.ProcState { return osx.ProcStatus(ProcName) }
+func testEngineRunning() bool        { return testEngineState().Running }
 
 // ipdnsVerdict reports whether a run's failures are dominated by ip/dns causes
 // (at least two such failures and at least half of all failures): the block is
 // at the address level and no strategy will open the sites.
 func ipdnsVerdict(whys map[string]string, fails int) bool {
-	return len(whys) >= 2 && len(whys)*2 >= fails
+	n := 0
+	for _, why := range whys {
+		if why == "ip" || why == "dns" {
+			n++
+		}
+	}
+	return n >= 2 && n*2 >= fails
 }
 
 const ipdnsVerdictLine = "Похоже на блокировку по IP/DNS — zapret тут не поможет: сайты не открываются по адресу или по DNS, а не из-за DPI"
@@ -285,10 +436,10 @@ const ipdnsVerdictLine = "Похоже на блокировку по IP/DNS —
 // the gvonly base pick. GvAll is the "gvall" meta-addon: the whole series, one
 // full run per gVideo variant (RunTestAll).
 type testExtra struct {
-	Ipid bool
-	Gv   int // 0 = no gVideo addon
+	Ipid  bool
+	Gv    int // 0 = no gVideo addon
 	GvAll bool
-	Base string // gvonly only: "none" (default) or a Yv strategy name
+	Base  string // gvonly only: "none" (default) or a Yv strategy name
 }
 
 var gvTokRx = regexp.MustCompile(`^gv([0-9]+)$`)
@@ -626,18 +777,133 @@ func candidates(ctx context.Context, mode string, x testExtra, j *app.Job) ([]Bl
 	return blocks, nil
 }
 
+// Keep the marker until body, settings and (for a live test) process
+// restoration all succeed. The old plain-text marker remains readable.
+type strategyTestBackup struct {
+	Version  int    `json:"version"`
+	Body     string `json:"body"`
+	PortsTCP string `json:"ports_tcp"`
+	PortsUDP string `json:"ports_udp"`
+	Enabled  bool   `json:"enabled"`
+}
+
+func strategyTestBackupPath() string { return app.P("state", "strategy_test.backup") }
+
+var strategyTestActive atomic.Bool
+
+func strategyRecoveryPending() bool {
+	if strategyTestActive.Load() {
+		return false
+	}
+	_, err := os.Stat(strategyTestBackupPath())
+	return !os.IsNotExist(err)
+}
+
+// The caller holds testMu. Do not open the launch gate for a pre-existing
+// marker, even briefly: the backup must first be durably created.
+func beginStrategyTest() error {
+	if strategyTestActive.Load() {
+		return fmt.Errorf("тест уже выполняется")
+	}
+	p := strategyTestBackupPath()
+	if _, err := os.Stat(p); err == nil {
+		return fmt.Errorf("предыдущий тест ещё не восстановлен")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	body, err := os.ReadFile(bodyPath())
+	if err != nil {
+		return fmt.Errorf("не удалось сохранить исходную стратегию: %w", err)
+	}
+	set := app.S()
+	b, err := json.Marshal(strategyTestBackup{Version: 1, Body: string(body), PortsTCP: set.PortsTCP, PortsUDP: set.PortsUDP, Enabled: set.ZapretEnabled})
+	if err != nil {
+		return err
+	}
+	if err := app.WriteFileAtomic(p, b); err != nil {
+		return err
+	}
+	strategyTestActive.Store(true)
+	return nil
+}
+func restoreStrategyTest(restart func() error) error {
+	p := strategyTestBackupPath()
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	var b strategyTestBackup
+	versioned := strings.HasPrefix(strings.TrimSpace(string(raw)), "{")
+	if versioned {
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return err
+		}
+		if b.Version != 1 {
+			return fmt.Errorf("неизвестная версия резервной копии теста")
+		}
+	} else {
+		b.Body = string(raw)
+	}
+	if err := app.WriteText(bodyPath(), b.Body); err != nil {
+		return err
+	}
+	if versioned {
+		if _, err := app.UpdateChecked(func(s *app.Settings) { s.PortsTCP, s.PortsUDP, s.ZapretEnabled = b.PortsTCP, b.PortsUDP, b.Enabled }); err != nil {
+			return err
+		}
+	}
+	if restart != nil {
+		if err := restart(); err != nil {
+			return err
+		}
+	}
+	return os.Remove(p)
+}
+func finishStrategyTest(j *app.Job, runErr *error, wasRunning bool) {
+	defer strategyTestActive.Store(false)
+	restoreRuntime := func() error {
+		// A test must not start a component that was previously stopped.
+		if !wasRunning {
+			return osx.ProcStopChecked(ProcName)
+		}
+		if err := Restart(); err != nil {
+			return err
+		}
+		if !testEngineRunning() && !app.S().DirectAll {
+			policyErr := checkLaunchPolicy()
+			if !errors.Is(policyErr, errScopeEmpty) && !errors.Is(policyErr, errDirectTrafficMode) {
+				return fmt.Errorf("исходный движок не запущен после восстановления")
+			}
+		}
+		return nil
+	}
+	if err := restoreStrategyTest(restoreRuntime); err != nil {
+		strategyTestActive.Store(false)
+		stopErr := osx.ProcStopChecked(ProcName)
+		*runErr = errors.Join(*runErr, fmt.Errorf("не удалось восстановить исходную стратегию (копия сохранена): %w", err), stopErr)
+		return
+	}
+	j.Say("==> Исходные настройки возвращены")
+}
+
 var testMu sync.Mutex
 
 // RunTest executes a test job; mode as in the router panel. extra carries the
 // addons selection for youtube/custom_yt ("", "-" or tokens — see
 // resolveExtra); results are saved under the addon key (testKey). Returns
 // results (also saved).
-func RunTest(j *app.Job, mode string, domains []string, extra string) (*TestResults, error) {
+func RunTest(j *app.Job, mode string, domains []string, extra string) (res *TestResults, runErr error) {
 	testMu.Lock()
 	defer testMu.Unlock()
 	ctx := j.Ctx()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !Installed() {
 		return nil, ErrNotInstalled
+	}
+	if err := checkLaunchPolicy(); err != nil {
+		return nil, err
 	}
 	x, err := resolveExtra(mode, extra)
 	if err != nil {
@@ -650,8 +916,29 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (*TestResu
 	if mode == "youtube" || mode == "custom_yt" {
 		key = testKey(mode, x)
 	}
-	res := &TestResults{Mode: key, At: time.Now().Unix(), Extra: extraLabel(x)}
-	defer saveResults(res)
+	res = &TestResults{Mode: key, At: time.Now().Unix(), Extra: extraLabel(x)}
+	defer func() {
+		if ctx.Err() != nil {
+			res.Stopped = true
+			if runErr == nil {
+				runErr = ctx.Err()
+			}
+		}
+		if runErr != nil {
+			res.Error = runErr.Error()
+		}
+		if err := saveResults(res); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("не удалось сохранить результаты теста: %w", err))
+		}
+		if runErr == nil && mode != "current" {
+			if best := BestOf(res); best != nil {
+				j.Say("==> Лучшая: %s → %d/%d", best.Name, best.OK, best.Total)
+				if ipdnsVerdict(best.Whys, len(best.Fails)) {
+					j.Say("==> %s", ipdnsVerdictLine)
+				}
+			}
+		}
+	}()
 
 	var targets []Target
 	switch mode {
@@ -676,43 +963,31 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (*TestResu
 	}
 	res.targets = targets
 
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if len(targets) == 0 {
+		return res, fmt.Errorf("нет адресов для проверки")
+	}
 	if mode == "current" {
-		AddGPDomains()
-		_ = RefreshExclude(ctx)
-		j.Say("==> Проверяем текущую стратегию, ничего не меняя")
-		if err := Restart(); err != nil {
-			return res, err
+		if !testEngineRunning() {
+			return res, fmt.Errorf("текущая стратегия не запущена")
 		}
-		time.Sleep(time.Second)
-		j.Say("==> Заблокированные сайты: %d", len(targets))
-		ok, fails, whys := CheckAll(ctx, targets)
-		res.Items = append(res.Items, RunResult{Name: "Заблокированные сайты", OK: ok, Total: len(targets), Fails: fails, Whys: whys})
-		j.Say("   результат: %d из %d", ok, len(targets))
-		if j.Stopped() {
-			res.Stopped = true
-			return res, nil
+		j.Say("==> Проверяем текущую стратегию без перезапуска")
+		for _, group := range []struct {
+			name    string
+			targets []Target
+		}{{"Заблокированные сайты", targets}, {"YouTube", YoutubeTargets()}} {
+			r := probeCandidate(ctx, group.name, group.targets, func() error { return nil }, testEngineState, true)
+			res.Items = append(res.Items, r)
+			j.Say("   %s: %d из %d; проверено %d; %d мс", r.Name, r.OK, r.Total, r.Checked, r.DurationMS)
+			if r.Error != "" {
+				return res, fmt.Errorf("проверка не завершена: %s", r.Error)
+			}
 		}
-		yt := YoutubeTargets()
-		j.Say("==> YouTube: %d адресов", len(yt))
-		ok, fails, whys = CheckAll(ctx, yt)
-		res.Items = append(res.Items, RunResult{Name: "YouTube", OK: ok, Total: len(yt), Fails: fails, Whys: whys})
-		j.Say("   результат: %d из %d", ok, len(yt))
-		j.Say("==> Готово")
 		return res, nil
 	}
 
-	backupBody := app.ReadText(bodyPath())
-	backupSet := app.S()
-	_ = app.WriteText(app.P("state", "strategy_test.backup"), backupBody)
-	restore := func() {
-		_ = app.WriteText(bodyPath(), backupBody)
-		app.Update(func(s *app.Settings) {
-			s.PortsTCP, s.PortsUDP, s.ZapretEnabled = backupSet.PortsTCP, backupSet.PortsUDP, backupSet.ZapretEnabled
-		})
-		_ = Restart()
-		app.Remove(app.P("state", "strategy_test.backup"))
-	}
-	defer restore()
 	AddGPDomains()
 	_ = RefreshExclude(ctx)
 
@@ -734,53 +1009,77 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (*TestResu
 		j.Say("==> Основа: %s — подбираем gVideo к ней по всем адресам YouTube", x.Base)
 	}
 
+	res.blocks = make(map[string]Block, len(blocks))
+	seen := map[string]bool{}
+	for _, b := range blocks {
+		if seen[b.Name] {
+			return res, fmt.Errorf("неоднозначное имя стратегии: %s", b.Name)
+		}
+		seen[b.Name] = true
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	wasRunning := testEngineRunning()
+	if err := beginStrategyTest(); err != nil {
+		return res, err
+	}
+	defer finishStrategyTest(j, &runErr, wasRunning)
 	j.Say("==> Контрольный тест: Zapret выключен")
-	osx.ProcStop(ProcName)
-	time.Sleep(500 * time.Millisecond)
-	ok, fails, whys := CheckAll(ctx, targets)
-	res.Items = append(res.Items, RunResult{Name: "Контрольный тест (Zapret выключен)", OK: ok, Total: len(targets), Fails: fails, Whys: whys, Ctrl: true})
-	j.Say("   результат: %d из %d", ok, len(targets))
-	if ipdnsVerdict(whys, len(fails)) {
+	if err := osx.ProcStopChecked(ProcName); err != nil {
+		return res, err
+	}
+	if err := waitTest(ctx, 500*time.Millisecond); err != nil {
+		return res, err
+	}
+	control := probeCandidate(ctx, "Контрольный тест (Zapret выключен)", targets, func() error { return nil }, testEngineState, false)
+	control.Ctrl = true
+	res.Items = append(res.Items, control)
+	j.Say("   результат: %d из %d; проверено %d; %d мс", control.OK, control.Total, control.Checked, control.DurationMS)
+	if control.Error != "" {
+		return res, fmt.Errorf("контрольный тест не завершён: %s", control.Error)
+	}
+	if ipdnsVerdict(control.Whys, len(control.Fails)) {
 		j.Say("==> %s", ipdnsVerdictLine)
 	}
-
-	app.Update(func(s *app.Settings) { s.ZapretEnabled = true })
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if _, err := app.UpdateChecked(func(s *app.Settings) { s.ZapretEnabled = true }); err != nil {
+		return res, err
+	}
+	completed := 0
 	for i, b := range blocks {
-		if j.Stopped() {
-			break
+		if err := ctx.Err(); err != nil {
+			return res, err
 		}
 		j.Say("==> [%d/%d] %s", i+1, len(blocks), b.Name)
-		_ = app.WriteText(bodyPath(), Join(b.Lines)+"\n")
-		if err := Restart(); err != nil {
-			j.Say("   !! winws не запустился: %v", err)
-			res.Items = append(res.Items, RunResult{Name: b.Name, OK: 0, Total: len(targets), Fails: []string{"winws не запустился"}})
-			continue
+		r := probeCandidate(ctx, b.Name, targets, func() error { return applyTestCandidate(ctx, b) }, testEngineState, true)
+		res.Items = append(res.Items, r)
+		if r.Error != "" {
+			j.Say("   !! %s", r.Error)
+		} else {
+			completed++
+			res.blocks[b.Name] = b
+			j.Say("   результат: %d из %d; проверено %d; %d мс", r.OK, r.Total, r.Checked, r.DurationMS)
 		}
-		time.Sleep(600 * time.Millisecond)
-		ok, fails, whys := CheckAll(ctx, targets)
-		res.Items = append(res.Items, RunResult{Name: b.Name, OK: ok, Total: len(targets), Fails: fails, Whys: whys})
-		j.Say("   результат: %d из %d", ok, len(targets))
-		saveResults(res)
+		if err := saveResults(res); err != nil {
+			return res, err
+		}
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 	}
-	if j.Stopped() {
-		res.Stopped = true
-		j.Say("==> Тест остановлен, возвращаем настройки")
-	} else {
-		j.Say("==> Тест завершён, возвращаем настройки")
+	if completed == 0 {
+		return res, fmt.Errorf("ни одну стратегию не удалось измерить")
 	}
+	j.Say("==> Тест завершён, возвращаем настройки")
 	sort.SliceStable(res.Items, func(a, b int) bool {
 		if res.Items[a].Ctrl != res.Items[b].Ctrl {
 			return res.Items[a].Ctrl
 		}
 		return res.Items[a].OK > res.Items[b].OK
 	})
-	if best := BestOf(res); best != nil {
-		j.Say("==> Лучшая: %s → %d/%d", best.Name, best.OK, best.Total)
-		if ipdnsVerdict(best.Whys, len(best.Fails)) {
-			j.Say("==> %s", ipdnsVerdictLine)
-		}
-	}
-	j.Say("==> Готово: настройки возвращены")
 	return res, nil
 }
 
@@ -815,6 +1114,9 @@ func RunTestAll(j *app.Job, mode string, domains []string, extra string) (*TestR
 			return r, err
 		}
 		last = r
+	}
+	if err := ctx.Err(); err != nil {
+		return last, err
 	}
 	return last, nil
 }
@@ -879,10 +1181,13 @@ func TestApply(key, name string) (string, error) {
 }
 
 func BestOf(r *TestResults) *RunResult {
+	if r == nil || r.Stopped || r.Error != "" {
+		return nil
+	}
 	var best *RunResult
 	for i := range r.Items {
 		it := &r.Items[i]
-		if it.Ctrl {
+		if it.Ctrl || it.Error != "" || it.Checked != it.Total || it.Total <= 0 || it.OK <= 0 || it.OK > it.Total {
 			continue
 		}
 		if best == nil || it.OK > best.OK {
@@ -894,13 +1199,14 @@ func BestOf(r *TestResults) *RunResult {
 
 // RecoverTest restores the strategy if the manager died mid-test (_test_recover).
 func RecoverTest() {
-	p := app.P("state", "strategy_test.backup")
-	if !app.Exists(p) || app.GetJob("strategy_test") != nil {
+	p := strategyTestBackupPath()
+	if !app.Exists(p) || strategyTestActive.Load() || app.GetJob("strategy_test") != nil {
 		return
 	}
-	_ = app.CopyFile(p, bodyPath())
-	app.Remove(p)
-	_ = Restart()
+	if err := restoreStrategyTest(nil); err != nil {
+		app.Logf("zapret: не удалось восстановить стратегию: %v", err)
+	}
+	// Recovery is data-only. routing.Boot publishes a fresh policy before launch.
 }
 
 // ---------------- custom strategies for the test (/root/custom_test.txt) ----------------
@@ -950,8 +1256,8 @@ type AutoLast struct {
 var autoKV = app.NewKV("autobest_last")
 var autoLogKV = app.NewKV("autobest_log")
 
-// autoLogMax is the autobest journal depth (router: ZA_LOG keeps the last 5).
-const autoLogMax = 5
+// autoLogMax is the autobest journal depth (last 20 runs).
+const autoLogMax = 20
 
 func AutoLastGet() *AutoLast {
 	var a AutoLast
@@ -1009,50 +1315,52 @@ func worstOf(a, b, c int) int {
 	return m
 }
 
-// findCandidate rebuilds the test candidates and returns the block with the
-// given result name (the autobest leader recheck re-runs it).
-func findCandidate(j *app.Job, mode, name string) *Block {
-	blocks, err := candidates(j.Ctx(), mode, testExtra{}, j)
-	if err != nil {
-		return nil
+// Recheck exactly the measured candidate, never a freshly downloaded
+// strategy with the same name. Abort on either incomplete measurement.
+func recheckLeader(j *app.Job, b Block, targets []Target) (oks [2]int, runErr error) {
+	testMu.Lock()
+	defer testMu.Unlock()
+	ctx := j.Ctx()
+	if err := ctx.Err(); err != nil {
+		return oks, err
 	}
-	for i := range blocks {
-		if blocks[i].Name == name {
-			return &blocks[i]
+	wasRunning := testEngineRunning()
+	if err := beginStrategyTest(); err != nil {
+		return oks, err
+	}
+	defer finishStrategyTest(j, &runErr, wasRunning)
+	if _, err := app.UpdateChecked(func(s *app.Settings) { s.ZapretEnabled = true }); err != nil {
+		return oks, err
+	}
+	for i := range oks {
+		r := probeCandidate(ctx, b.Name, targets, func() error { return applyTestCandidate(ctx, b) }, testEngineState, true)
+		if r.Error != "" || r.Checked != r.Total {
+			return oks, fmt.Errorf("перепроверка лидера не завершена: %s", r.Error)
 		}
+		oks[i] = r.OK
 	}
-	return nil
+	return oks, ctx.Err()
 }
 
-// recheckLeader applies one candidate block twice more and checks the targets
-// each time. The previous body and settings are restored afterwards, exactly
-// like RunTest restores them.
-func recheckLeader(j *app.Job, b *Block, targets []Target) ([2]int, bool) {
-	ctx := j.Ctx()
-	backupBody := app.ReadText(bodyPath())
-	backupSet := app.S()
-	defer func() {
-		_ = app.WriteText(bodyPath(), backupBody)
-		app.Update(func(s *app.Settings) {
-			s.PortsTCP, s.PortsUDP, s.ZapretEnabled = backupSet.PortsTCP, backupSet.PortsUDP, backupSet.ZapretEnabled
-		})
-		_ = Restart()
-	}()
-	app.Update(func(s *app.Settings) { s.ZapretEnabled = true })
-	var oks [2]int
-	for i := 0; i < 2; i++ {
-		if j.Stopped() {
-			return oks, false
-		}
-		_ = app.WriteText(bodyPath(), Join(b.Lines)+"\n")
-		if err := Restart(); err != nil {
-			return oks, false
-		}
-		time.Sleep(600 * time.Millisecond)
-		ok, _, _ := CheckAll(ctx, targets)
-		oks[i] = ok
+// verifiedLeaderScore never falls back to one lucky measurement.
+func verifiedLeaderScore(ctx context.Context, best RunResult, recheck func() ([2]int, error)) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	return oks, true
+	if best.Error != "" || best.Total <= 0 || best.Checked != best.Total || best.OK <= 0 || best.OK > best.Total {
+		return 0, fmt.Errorf("неполная оценка лидера")
+	}
+	oks, err := recheck()
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if oks[0] < 0 || oks[1] < 0 || oks[0] > best.Total || oks[1] > best.Total {
+		return 0, fmt.Errorf("неверная оценка перепроверки")
+	}
+	return worstOf(best.OK, oks[0], oks[1]), nil
 }
 
 // AutoBest runs the scheduled selection: test, compare with current, apply only if better.
@@ -1110,21 +1418,26 @@ func AutoBest(j *app.Job) error {
 	}
 	// Leader recheck ×2: the candidate's final score is the worst of the three
 	// runs, so a lucky one-off result cannot trigger a switch.
-	score := best.OK
-	if blk := findCandidate(j, mode, best.Name); blk != nil {
-		if oks, ok2 := recheckLeader(j, blk, res.targets); ok2 {
-			score = worstOf(best.OK, oks[0], oks[1])
-			j.Say("==> Перепроверка лидера %s: ещё %d и %d из %d — итоговая оценка (худший из трёх прогонов): %d", best.Name, oks[0], oks[1], len(res.targets), score)
-		} else {
-			j.Say("==> Перепроверка лидера %s не удалась — оценка по одному прогону: %d", best.Name, score)
-		}
-	} else {
-		j.Say("==> Перепроверка лидера %s не удалась — оценка по одному прогону: %d", best.Name, score)
+	blk, found := res.blocks[best.Name]
+	if !found {
+		last.Result = "error"
+		return fmt.Errorf("нет исходной стратегии для перепроверки лидера")
 	}
+	score, err := verifiedLeaderScore(j.Ctx(), *best, func() ([2]int, error) { return recheckLeader(j, blk, res.targets) })
+	if err != nil {
+		last.Result = "error"
+		return fmt.Errorf("перепроверка лидера не удалась — стратегия не изменена: %w", err)
+	}
+	j.Say("==> Перепроверка лидера %s: итоговая оценка (худший из трёх прогонов): %d", best.Name, score)
 	last.BestOK = score
 	j.Say("==> Проверяем текущую стратегию%s на тех же сайтах", map[bool]string{true: " (" + cur + ")"}[cur != ""])
 	ts := res.targets
-	cok, _, _ := CheckAll(j.Ctx(), ts)
+	current := probeCandidate(j.Ctx(), cur, ts, func() error { return nil }, testEngineState, true)
+	if current.Error != "" || current.Checked != current.Total {
+		last.Result = "error"
+		return fmt.Errorf("не удалось полностью проверить текущую стратегию: %s", current.Error)
+	}
+	cok := current.OK
 	last.CurOK = cok
 	j.Say("   текущая: %d/%d, лучшая из теста: %s — %d/%d (оценка %d)", cok, len(ts), best.Name, best.OK, best.Total, score)
 	if ipdnsVerdict(best.Whys, len(best.Fails)) {
@@ -1144,6 +1457,10 @@ func AutoBest(j *app.Job) error {
 		last.Result = "nochange"
 		return nil
 	}
+	if err := j.Ctx().Err(); err != nil {
+		last.Result = "error"
+		return err
+	}
 	j.Say("==> Применяем %s", best.Name)
 	var aerr error
 	if m := regexp.MustCompile(`^v([1-9]|10)$`).FindStringSubmatch(best.Name); m != nil {
@@ -1152,9 +1469,12 @@ func AutoBest(j *app.Job) error {
 		aerr = SetFlowseal(best.Name)
 	}
 	if aerr != nil {
-		j.Say("!! Не удалось применить %s — оставлена текущая", best.Name)
-		last.Result = "kept"
-		return nil
+		last.Result = "error"
+		return fmt.Errorf("не удалось применить %s: %w", best.Name, aerr)
+	}
+	if !testEngineRunning() {
+		last.Result = "error"
+		return fmt.Errorf("стратегия сохранена, но движок не запущен")
 	}
 	j.Say("==> Готово: стратегия %s применена", best.Name)
 	app.Logf("Автоподбор: применена стратегия %s (оценка %d/%d, было %d)", best.Name, score, best.Total, cok)

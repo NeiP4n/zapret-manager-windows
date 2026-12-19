@@ -135,7 +135,7 @@ func TestGenerateForeign(t *testing.T) {
 	}
 	tun, _ := m["tun"].(M)
 	excl, _ := tun["route-exclude-address"].([]string)
-	if len(excl) != 1 || excl[0] != "203.0.113.5" {
+	if len(excl) != 1 || excl[0] != "203.0.113.5/32" {
 		t.Fatalf("route-exclude-address = %v", tun["route-exclude-address"])
 	}
 
@@ -203,7 +203,7 @@ func TestExplainParity(t *testing.T) {
 		t.Errorf("foreign exe → %q (%s)", r.Route, r.Reason)
 	}
 	// a bucket program explains through its bucket
-	if r := ExplainRouteProg("", "telegram.exe"); r.Route != "Zapret" {
+	if r := ExplainRouteProg("", "telegram.exe"); r.Route != "напрямую" || !strings.Contains(r.Reason, "PROCESS-NAME") {
 		t.Errorf("telegram.exe → %q (%s)", r.Route, r.Reason)
 	}
 	// pair query: the bucket order decides (site in VPN bucket wins)

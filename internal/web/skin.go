@@ -23,7 +23,7 @@ func osxPS(script string) (string, error) { return osx.PS(nil, 15e9, script) }
 
 var (
 	skinRx = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
-	imgExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+	imgExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif"}
 )
 
 func skinDir(skin string) string { return app.P("skins", skin) }
@@ -52,6 +52,8 @@ func slotFile(skin, slot string) string {
 // falls back to the embedded default art, so the endpoint answers
 // on a clean install too.
 func skinHandler(w http.ResponseWriter, r *http.Request) {
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/skin/"), "/")
 	if len(parts) != 2 || !skinRx.MatchString(parts[0]) || !slotOK(parts[0], parts[1]) {
 		http.NotFound(w, r)
@@ -72,6 +74,8 @@ func skinHandler(w http.ResponseWriter, r *http.Request) {
 
 func registerSkin() {
 	reg("skin_list", func(ctx context.Context, a Args) (any, error) {
+		app.AppearanceMu.Lock()
+		defer app.AppearanceMu.Unlock()
 		skin := a.S("skin")
 		d, _ := skinDecl(skin)
 		slots := []M{}
@@ -80,9 +84,17 @@ func registerSkin() {
 			slots = append(slots, M{"id": s.ID, "label": s.Label, "kind": s.Kind})
 			have[s.ID] = slotArtPresent(skin, s.ID)
 		}
-		return M{"slots": slots, "have": have}, nil
+		snapshot, err := currentAppearanceLocked()
+		if err != nil {
+			return nil, err
+		}
+		return M{"slots": slots, "have": have, "appearance": appearanceMap(snapshot)}, nil
 	})
 	reg("skin_upload", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		skin, slot, data := a.S("skin"), a.S("slot"), a.S("data")
 		if !slotOK(skin, slot) {
 			return nil, fmt.Errorf("неизвестный слот")
@@ -93,72 +105,94 @@ func registerSkin() {
 		}
 		ext, ok := imgExt[data[5:i]]
 		if !ok {
-			return nil, fmt.Errorf("нужна картинка PNG, JPG, WEBP или GIF")
+			return nil, fmt.Errorf("нужна картинка PNG, JPG или GIF")
 		}
 		b, err := base64.StdEncoding.DecodeString(data[i+8:])
 		if err != nil || len(b) > 6<<20 {
 			return nil, fmt.Errorf("картинка повреждена или больше 6 МБ")
 		}
-		if old := slotFile(skin, slot); old != "" {
-			_ = os.Remove(old)
-		}
-		if err := app.WriteFileAtomic(filepath.Join(skinDir(skin), slot+ext), b); err != nil {
+		if err := mutateSlotExpected(skin, slot, slot+ext, b, expected); err != nil {
 			return nil, err
 		}
-		clearActiveStylePreset()
-		return nil, nil
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 	reg("skin_steam_import", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		d, err := steamSkinDecl(a.S("skin"))
 		if err != nil {
 			return nil, err
 		}
-		n, err := importSteamArt(d)
-		if err == nil && n > 0 {
-			clearActiveStylePreset()
+		n, err := importSteamArt(d, expected)
+		if err != nil {
+			return nil, err
 		}
-		return M{"imported": n}, err
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"imported": n, "appearance": snap}, nil
 	})
 	reg("skin_steam_cdn", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		d, err := steamSkinDecl(a.S("skin"))
 		if err != nil {
 			return nil, err
 		}
 		// official store art of the game, fetched on the user's PC only (never shipped in the repo)
 		base := "https://cdn.cloudflare.steamstatic.com/steam/apps/" + d.SteamAppID + "/"
-		n := 0
-		var last error
+		// Network I/O is outside the lock. Commit the entire prepared
+		// batch under the lock against the then-current appearance.
+		var art []preparedArt
 		for _, s := range d.Slots {
 			if s.SteamCDN == "" {
 				continue
 			}
 			b, err := app.Fetch(ctx, base+s.SteamCDN, 40e9)
-			if err != nil || len(b) < 1000 {
-				last = err
-				continue
+			if err != nil {
+				return nil, fmt.Errorf("не удалось скачать %s: %w", s.ID, err)
 			}
-			if old := slotFile(d.ID, s.ID); old != "" {
-				_ = os.Remove(old)
+			fn := s.ID + filepath.Ext(s.SteamCDN)
+			if err := validateSlotImage(fn, b); err != nil {
+				return nil, err
 			}
-			if app.WriteFileAtomic(filepath.Join(skinDir(d.ID), s.ID+filepath.Ext(s.SteamCDN)), b) == nil {
-				n++
-			}
+			art = append(art, preparedArt{slot: s.ID, name: fn, data: b})
 		}
-		if n == 0 {
-			return nil, fmt.Errorf("не удалось скачать арты из Steam: %v", last)
+		n, err := commitArtBatchExpected(d.ID, art, expected)
+		if err != nil {
+			return nil, err
 		}
-		clearActiveStylePreset()
-		return M{"imported": n}, nil
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"imported": n, "appearance": snap}, nil
 	})
 	reg("skin_remove", func(ctx context.Context, a Args) (any, error) {
+		expected := appearanceExpected(a)
+		if err := appearancePrecheck(expected); err != nil {
+			return nil, err
+		}
 		if !slotOK(a.S("skin"), a.S("slot")) {
 			return nil, fmt.Errorf("неизвестный слот")
 		}
-		if p := slotFile(a.S("skin"), a.S("slot")); p != "" {
-			_ = os.Remove(p)
+		if err := mutateSlotExpected(a.S("skin"), a.S("slot"), "", nil, expected); err != nil {
+			return nil, err
 		}
-		clearActiveStylePreset()
-		return nil, nil
+		snap, err := appearanceSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return M{"appearance": snap}, nil
 	})
 }
 
@@ -197,39 +231,80 @@ func steamRoots() []string {
 // Steam cache (both the old flat and the new per-app folder layout) into
 // the skin slots. Which file names belong to which slot is declaration
 // data (SkinSlotDecl.SteamCache), not code.
-func importSteamArt(d SkinDecl) (int, error) {
-	n := 0
+type preparedArt struct {
+	slot, name string
+	data       []byte
+}
+
+func commitArtBatch(skin string, art []preparedArt) (int, error) {
+	return commitArtBatchExpected(skin, art, "")
+}
+
+func commitArtBatchExpected(skin string, art []preparedArt, expected string) (int, error) {
+	if len(art) == 0 {
+		return 0, fmt.Errorf("арты не найдены")
+	}
+	app.AppearanceMu.Lock()
+	defer app.AppearanceMu.Unlock()
+	if err := checkExpectedRevisionLocked(expected, false); err != nil {
+		return 0, err
+	}
+	var changes []app.FileChange
+	for _, a := range art {
+		c, err := slotChanges(skin, a.slot, a.name, a.data)
+		if err != nil {
+			return 0, err
+		}
+		changes = append(changes, c...)
+	}
+	if err := commitAppearance(changes, "", "", nil); err != nil {
+		return 0, err
+	}
+	return len(art), nil
+}
+
+func importSteamArt(d SkinDecl, expected ...string) (int, error) {
+	token := ""
+	if len(expected) > 0 {
+		token = expected[0]
+	}
 	for _, root := range steamRoots() {
 		cache := filepath.Join(root, "appcache", "librarycache")
 		if !app.Exists(cache) {
 			continue
 		}
+		var art []preparedArt
 		for _, s := range d.Slots {
+			found := false
 			for _, name := range s.SteamCache {
 				cands := []string{filepath.Join(cache, d.SteamAppID+"_"+name), filepath.Join(cache, d.SteamAppID, name)}
 				if sub, _ := filepath.Glob(filepath.Join(cache, d.SteamAppID, "*", name)); len(sub) > 0 {
 					cands = append(cands, sub...)
 				}
-				found := false
 				for _, c := range cands {
-					if b, err := os.ReadFile(c); err == nil && len(b) > 0 {
-						if old := slotFile(d.ID, s.ID); old != "" {
-							_ = os.Remove(old)
-						}
-						_ = app.WriteFileAtomic(filepath.Join(skinDir(d.ID), s.ID+filepath.Ext(c)), b)
-						n++
-						found = true
-						break
+					b, err := regularFile(c)
+					if os.IsNotExist(err) {
+						continue
 					}
+					if err != nil {
+						return 0, err
+					}
+					fn := s.ID + filepath.Ext(c)
+					if err := validateSlotImage(fn, b); err != nil {
+						return 0, err
+					}
+					art = append(art, preparedArt{slot: s.ID, name: fn, data: b})
+					found = true
+					break
 				}
 				if found {
 					break
 				}
 			}
 		}
-		if n > 0 {
-			return n, nil
+		if len(art) > 0 {
+			return commitArtBatchExpected(d.ID, art, token)
 		}
 	}
-	return 0, fmt.Errorf("арты %s не найдены в кэше Steam — откройте игру в библиотеке Steam (чтобы он скачал обложки) или загрузите картинки вручную", d.Name)
+	return 0, fmt.Errorf("арты %s не найдены в кэше Steam — откройте игру в библиотеке Steam или загрузите картинки вручную", d.Name)
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
+	"github.com/zapretmanager/zmwin/internal/osx"
 )
 
 // WARP autofix (router: awgfix, _awf_*): a watched WARP tunnel that stops
@@ -424,6 +425,8 @@ func applyKeys(conf string, k *Keys) string {
 // the 3rd attempt), then every entry point is probed with a real tunnel start
 // and a handshake wait; if none works, the previous config is restored.
 func fixOne(j *app.Job, name string) error {
+	defer lockTunnel(name)()
+	wasRunning := osx.ServiceState(serviceName(name)) == "running"
 	fixRunning.Store(name)
 	defer fixRunning.Store("")
 	e, _ := fixGet(name)
@@ -472,7 +475,7 @@ func fixOne(j *app.Job, name string) error {
 			break
 		}
 		j.Say("==> Пробуем точку входа %s", ep)
-		if err := SaveConf(name, setConfField(base, "Endpoint", ep)); err != nil {
+		if err := saveConfLocked(name, setConfField(base, "Endpoint", ep)); err != nil {
 			j.Say("   !! %v", err)
 			continue
 		}
@@ -497,7 +500,13 @@ func fixOne(j *app.Job, name string) error {
 		}
 		j.Say("   нет рукопожатия")
 	}
-	_ = SaveConf(name, old) // restore the previous config, like the router does
+	if err := saveConfLocked(name, old); err != nil {
+		j.Say("   !! откат конфига не удался: %v", err)
+	} else if wasRunning && !j.Stopped() && osx.ServiceState(serviceName(name)) != "running" {
+		// saveConfLocked only restarts a running service; if the
+		// probe left it stopped, restore means starting it again.
+		_ = startLocked(name)
+	}
 	lim, _ := fixMinutes()
 	if tries >= fixMaxTries {
 		fixSay("%s: %d попытки не помогли — автопочинка для него остановлена до «Попробовать снова»", name, fixMaxTries)

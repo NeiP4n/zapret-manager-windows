@@ -1,0 +1,105 @@
+
+/* Control glyphs are independent of card density and never flex-shrink. */
+:root {
+  --zm-icon-sm: 20px;
+  --zm-icon: 22px;
+  --zm-icon-lg: 24px;
+}
+:root :is(.side-shortcuts, .zm-side-foot) :is(.btn, .zm-appearance-link) > svg {
+  inline-size: var(--zm-icon);
+  block-size: var(--zm-icon);
+  flex: none;
+  stroke-width: 1.9;
+}
+.zm-route-icon { display: inline-block; flex: none; vertical-align: middle; }
+#page .zm-simple-status > svg,
+#page .zm-simple-overview svg,
+#page .zm-simple-arrow > svg,
+#page .zm-simple-feature-page .zm-card > h3 .zm-route-icon {
+  inline-size: var(--zm-icon);
+  block-size: var(--zm-icon);
+}
+#page .zm-simple-lane-icon { inline-size: 34px; block-size: 34px; }
+#page .zm-simple-lane-icon > svg {
+  inline-size: var(--zm-icon-lg);
+  block-size: var(--zm-icon-lg);
+  stroke-width: 1.9;
+}
+#page .zm-simple-entry :is(.route-drag-handle,.route-rename,.dng,.zm-simple-entry-icon) > svg,
+#page :is(.zm-simple-actions,.zm-simple-undo,.zm-preset-info,.zm-preset-check) svg,
+#page .route-group-delete > svg,
+#page .ping-vpn-icon {
+  inline-size: var(--zm-icon-sm);
+  block-size: var(--zm-icon-sm);
+  flex: none;
+  stroke-width: 1.85;
+}
+#page .zm-simple-entry .zm-simple-entry-icon { inline-size: 20px; block-size: 24px; justify-self: center; }
+#page .layout-choices svg { inline-size: 49px; block-size: 33px; flex: none; }
+#page .arch-svg-node text { font-size: 15px; }
+#page .arch-svg-icon { stroke-width: 2.15; }
+#page .arch-svg-scroll > svg { max-inline-size: none; }
+
+/* Route actions use an equal square icon box, independently of text density.
+   Remove theme padding from icon-only buttons so the art stays centered. */
+#page .zm-simple-entry > :is(.route-rename,.dng,.route-drag-handle),
+#page .zm-category-header .zm-category-order-controls > .zm-category-move {
+  display:grid; place-items:center; box-sizing:border-box;
+  inline-size:28px; block-size:28px; min-inline-size:0; min-block-size:0;
+  padding:0; line-height:1; justify-self:center; align-self:center;
+}
+#page .zm-simple-entry > :is(.route-rename,.dng,.route-drag-handle) > svg,
+#page .zm-category-header .zm-category-order-controls > .zm-category-move > svg {
+  display:block; inline-size:20px; block-size:20px; stroke-width:2.1;
+  pointer-events:none; margin:0;
+}
+#page .zm-category-header .zm-category-order-controls {
+  grid-template-columns:none; grid-auto-columns:28px; gap:3px;
+  align-items:center;
+}
+#page .zm-simple-entry > :is(.route-rename,.dng) { border-radius:8px; }
+#page .zm-category-header .zm-category-order-controls > .zm-category-move:disabled {
+  opacity:.45; cursor:default;
+}
+
+@container (max-width:300px) {
+  #page .zm-route-category-body .zm-simple-entry > .route-rename {
+    grid-column:1 / 3; grid-row:2; justify-self:start;
+  }
+  #page .zm-route-category-body .zm-simple-entry > .dng {
+    grid-column:3; grid-row:2; justify-self:start;
+  }
+}
+
+/* Consistent glyph and text hierarchy outside the route list. */
+#page .zm-action-icon,.zm-appearance-gradient .zm-action-icon {
+  display:inline-grid; place-items:center; box-sizing:border-box;
+  min-inline-size:28px; min-block-size:28px; padding:0;
+  vertical-align:middle; line-height:1;
+}
+.zm-action-icon > svg,#burger > svg {
+  display:block; inline-size:20px; block-size:20px; stroke-width:2.1;
+  pointer-events:none; margin:auto;
+}
+#page :is(.zm-simple-count,.zm-category-count) {
+  font-size:14px; font-weight:650; line-height:1.2;
+  color:var(--text); font-variant-numeric:tabular-nums;
+}
+#page .monitor-head button {
+  display:flex; align-items:center; gap:4px; min-width:0;
+}
+#page .monitor-sort-icon > svg { display:block; width:16px; height:16px; stroke-width:2.1; }
+#page .monitor-sort-icon { display:block; flex:none; }
+#page .monitor-ms {
+  font-size:16px; font-weight:700; font-variant-numeric:tabular-nums;
+  line-height:1.2; white-space:nowrap;
+}
+#page .monitor-ms > small { font-size:11px; font-weight:500; color:var(--muted); }
+
+#page .zm-simple-lane > header { grid-template-columns:32px minmax(0,1fr) max-content; }
+#page .zm-simple-count { width:auto; }
+@container (min-width:301px) {
+  #page .zm-disclosure > summary.zm-category-header:has(.route-group-delete) {
+    grid-template-columns:minmax(0,1fr) max-content 94px;
+  }
+}

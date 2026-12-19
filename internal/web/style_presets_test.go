@@ -38,8 +38,8 @@ func TestStylePresetRoundTrip(t *testing.T) {
 
 	// Исходный вид: ULTRAKILL и два арта.
 	sysinfoSetTheme(t, "ultrakill")
-	bgA := []byte("fake-png-bg-A")
-	portraitA := []byte("fake-jpg-portrait-A")
+	bgA := fixtureArt(t, ".png", 1)
+	portraitA := fixtureArt(t, ".jpg", 2)
 	if err := app.WriteFileAtomic(filepath.Join(skinDir("ultrakill"), "bg.png"), bgA); err != nil {
 		t.Fatal(err)
 	}

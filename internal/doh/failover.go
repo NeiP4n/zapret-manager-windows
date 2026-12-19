@@ -429,16 +429,20 @@ func watchFailoverAt(now time.Time) {
 	}
 
 	// The proxy died on its own — restart it on the current server.
-	if !proxyUpFn() {
+	proxyDown := !proxyUpFn()
+	if proxyDown {
 		if applyFn(cur) {
-			st.Fails = 0
+			st.Fails, st.LFail = 0, 0
 			st.eventAt(now, fmt.Sprintf("прокси DoH остановился — запустили его снова, DNS идёт через %s", c.nameOfRef(cur)))
+			return
 		}
-		return
+		// A failed local restart is a failed health check, even if the
+		// upstream answers independently. Let the normal fallback run.
+		st.Okc = 0
 	}
 
 	// Return to the preferred server once it answers steadily (router: okc >= 2).
-	if cur != pref && c.Failover && !badSkipAt(st, pref, now) {
+	if !proxyDown && cur != pref && c.Failover && !badSkipAt(st, pref, now) {
 		if probeFn(pref) {
 			st.Okc++
 		} else {
@@ -457,7 +461,7 @@ func watchFailoverAt(now time.Time) {
 		}
 	}
 
-	if curAlive(c, &st, cur) {
+	if !proxyDown && curAlive(c, &st, cur) {
 		st.Fails = 0
 		if cur == pref && st.Since > 0 && now.Unix()-st.Since >= 3600 {
 			badClear(&st, pref)

@@ -27,6 +27,7 @@ evade ── ничего из internal (независимый модуль д�
 
 | Модуль | Ответственность | Ключевой контракт | Что можно менять свободно |
 |---|---|---|---|
+| `astra` | ASTRA Native, локальная проверка и встроенный транспорт Windows для TCP и UDP | `Native`, `Check`, `Revision`, `StartTransport`, `Desktop.Close` | `routing` управляет временем жизни транспорта и выходом Mihomo. `effectiveDesktop` вычисляет самостоятельный маршрут без перезаписи настроек VPN. `web` принимает подтверждение. |
 | `app` | пути (`%ProgramData%\ZapretManager`, `ZM_BASE`), `Settings`/`KV`, фоновые `Job`, загрузки, логи; резервные копии настроек `.zmb` (state\ + awg\*.conf, без токена) и журнал событий панели (300 последних) | `S()`, `Update()`, `ReloadSettings()`, `StartJob`, `P()`, `Base`, `Dev`, `CreateBackup`/`AutoBackup`/`ParseBackup`, `Event`/`Events`, `ErrDirectAll` | внутренности загрузок, формат KV, состав копии |
 | `osx` | единственный Windows-слой: процессы, служба, PowerShell, firewall, Job Object | `Run`, `PS`, `ProcStart/Stop`, `Service*`, `Elevate` | всё, что не меняет сигнатуры |
 | `zapret` | winws: установка, `BuildArgs`, стратегии, тестер, `RandomBody`/`ValidateBody`; тела v/Dv/YouTube/gVideo — из скачиваемых списков оригинала (StrV/StrDiscord/StrYoutube/StrGVideo), запечённые пресеты — офлайн-фолбэк; Flowseal — архив `files/Flowseal_str.zip` оригинала, репозиторий Flowseal — запасной источник | текст стратегии в формате роутера (`state\strategy.txt`); `ListsInfo` — подписи списков для страницы «Система» | пресеты, генератор, тестер |

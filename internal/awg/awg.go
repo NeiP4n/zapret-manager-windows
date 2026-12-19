@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -130,16 +131,17 @@ func RemoveClient(j *app.Job) error {
 // ---------------- tunnels ----------------
 
 type Tunnel struct {
-	Name      string `json:"name"`
-	Running   bool   `json:"running"`
-	Address   string `json:"address"`
-	Endpoint  string `json:"endpoint"`
-	Allowed   string `json:"allowed"`
-	FullRoute bool   `json:"full_route"`
-	Handshake int64  `json:"handshake"`
-	Obfs      bool   `json:"obfs"`
-	Warp      bool   `json:"warp"`
-	WarpPeer  bool   `json:"warp_peer"`
+	ConfigError string `json:"config_error,omitempty"`
+	Name        string `json:"name"`
+	Running     bool   `json:"running"`
+	Address     string `json:"address"`
+	Endpoint    string `json:"endpoint"`
+	Allowed     string `json:"allowed"`
+	FullRoute   bool   `json:"full_route"`
+	Handshake   int64  `json:"handshake"`
+	Obfs        bool   `json:"obfs"`
+	Warp        bool   `json:"warp"`
+	WarpPeer    bool   `json:"warp_peer"`
 }
 
 func field(conf, key string) string {
@@ -150,19 +152,35 @@ func field(conf, key string) string {
 	return ""
 }
 
-func Tunnels() []Tunnel {
+// Tunnels reads current handshakes for operations that require fresh state.
+func Tunnels() []Tunnel { return tunnels(handshake) }
+
+// StatusTunnels rate-limits the external handshake command used by the dashboard.
+func StatusTunnels() []Tunnel { return tunnels(statusHandshakes.get) }
+
+func tunnels(readHandshake func(string) int64) []Tunnel {
 	files, _ := filepath.Glob(filepath.Join(Dir(), "*.conf"))
 	sort.Strings(files)
 	var out []Tunnel
 	for _, f := range files {
 		name := strings.TrimSuffix(filepath.Base(f), ".conf")
-		c := app.ReadText(f)
+		raw, readErr := os.ReadFile(f)
+		c := string(raw)
 		t := Tunnel{Name: name, Address: field(c, "Address"), Endpoint: field(c, "Endpoint"), Allowed: field(c, "AllowedIPs"),
 			Obfs: field(c, "Jc") != "", Warp: name == WarpName, WarpPeer: field(c, "PublicKey") == WarpPeer}
+		if readErr != nil {
+			t.ConfigError = "Не удалось прочитать конфигурацию туннеля"
+		} else {
+			t.ConfigError = tunnelConfigError(c)
+		}
+		if t.ConfigError != "" {
+			// The filename and service state are independent of file contents.
+			t = Tunnel{Name: name, Warp: name == WarpName, ConfigError: t.ConfigError}
+		}
 		t.FullRoute = strings.Contains(t.Allowed, "0.0.0.0/0")
 		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devUp[name])
 		if t.Running {
-			t.Handshake = handshake(name)
+			t.Handshake = readHandshake(name)
 		}
 		out = append(out, t)
 	}
@@ -196,7 +214,23 @@ func GetConf(name string) (string, error) {
 }
 
 // SaveConf validates and stores a tunnel; a running tunnel is restarted with the new config.
+// Per-tunnel operation lock: manual edits, GenerateWarp and autofix
+// otherwise overwrite each other's config mid-probe.
+var tunnelMus sync.Map
+
+func lockTunnel(name string) func() {
+	m, _ := tunnelMus.LoadOrStore(name, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 func SaveConf(name, conf string) error {
+	defer lockTunnel(name)()
+	return saveConfLocked(name, conf)
+}
+
+func saveConfLocked(name, conf string) error {
 	if !nameRx.MatchString(name) {
 		return fmt.Errorf("имя туннеля: латиница, цифры, _ . - (до 32 символов)")
 	}
@@ -205,17 +239,70 @@ func SaveConf(name, conf string) error {
 		return fmt.Errorf("вставьте конфигурацию с секциями [Interface] (PrivateKey, Address) и [Peer] (PublicKey, Endpoint)")
 	}
 	_ = os.MkdirAll(Dir(), 0o700)
-	if err := os.WriteFile(confPath(name), []byte(strings.ReplaceAll(strings.TrimSpace(conf), "\n", "\r\n")+"\r\n"), 0o600); err != nil {
+	old, _ := os.ReadFile(confPath(name))
+	running := osx.ServiceState(serviceName(name)) == "running"
+	if err := writeConfAtomic(confPath(name), []byte(strings.ReplaceAll(strings.TrimSpace(conf), "\n", "\r\n")+"\r\n")); err != nil {
 		return err
 	}
-	if osx.ServiceState(serviceName(name)) == "running" {
-		_ = Stop(name)
-		return Start(name)
+	if running {
+		if err := stopLocked(name); err != nil {
+			return err
+		}
+		if err := startLocked(name); err != nil {
+			// Roll back: a failed restart must not leave the tunnel
+			// down on a config that never came up.
+			if len(old) > 0 {
+				_ = writeConfAtomic(confPath(name), old)
+				_ = startLocked(name)
+			}
+			return err
+		}
 	}
 	return nil
 }
 
+// writeConfAtomic replaces a tunnel config (contains the private
+// key) via temp+rename at 0600: a crash never leaves a truncated
+// config, and the secret never sits in a world-readable temp file.
+func writeConfAtomic(p string, data []byte) error {
+	rb := make([]byte, 8)
+	if _, err := rand.Read(rb); err != nil {
+		return err
+	}
+	tmp := p + ".zmtmp-" + hex.EncodeToString(rb)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	for i := 0; i < 50; i++ {
+		if err = os.Rename(tmp, p); err == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return err
+}
+
 func Start(name string) error {
+	defer lockTunnel(name)()
+	return startLocked(name)
+}
+
+func startLocked(name string) (retErr error) {
+	statusHandshakes.forget(name)
+	defer statusHandshakes.forget(name)
 	if app.S().DirectAll {
 		return app.ErrDirectAll
 	}
@@ -242,6 +329,13 @@ func Start(name string) error {
 }
 
 func Stop(name string) error {
+	defer lockTunnel(name)()
+	return stopLocked(name)
+}
+
+func stopLocked(name string) (retErr error) {
+	statusHandshakes.forget(name)
+	defer statusHandshakes.forget(name)
 	if app.Dev {
 		devUp[name] = false
 		return nil
@@ -283,10 +377,11 @@ func StopAllRunning() []string {
 }
 
 func Delete(name string) error {
+	defer lockTunnel(name)()
 	if !nameRx.MatchString(name) {
 		return fmt.Errorf("недопустимое имя")
 	}
-	_ = Stop(name)
+	_ = stopLocked(name)
 	app.Remove(confPath(name))
 	return nil
 }
@@ -534,6 +629,9 @@ func keysFromConf(c string) *Keys {
 // GenerateWarp creates/refreshes WARP.conf and (optionally) probes endpoints by bringing the
 // tunnel up and waiting for a handshake (_awg_try).
 func GenerateWarp(j *app.Job, o WarpOpts) error {
+	defer lockTunnel(WarpName)()
+	oldConf := app.ReadText(WarpConf())
+	wasRunning := osx.ServiceState(serviceName(WarpName)) == "running"
 	if o.I1 == "" {
 		o.I1 = "quic"
 	}
@@ -558,7 +656,10 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 	}
 	probe := len(eps) > 1 && ClientInstalled() && !app.Dev
 	for idx, ep := range eps {
-		if err := SaveConf(WarpName, warpConfText(k, ep, i1, i2, o.Full)); err != nil {
+		if j.Stopped() {
+			break
+		}
+		if err := saveConfLocked(WarpName, warpConfText(k, ep, i1, i2, o.Full)); err != nil {
 			return err
 		}
 		if !probe {
@@ -566,7 +667,7 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 			break
 		}
 		j.Say("==> [%d/%d] Пробуем %s", idx+1, len(eps), ep)
-		if err := Start(WarpName); err != nil {
+		if err := startLocked(WarpName); err != nil {
 			j.Say("   !! %v", err)
 			continue
 		}
@@ -583,10 +684,18 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 			return nil
 		}
 		j.Say("   нет рукопожатия")
-		_ = Stop(WarpName)
+		_ = stopLocked(WarpName)
 	}
 	if probe {
-		_ = SaveConf(WarpName, warpConfText(k, Endpoints[0], i1, i2, o.Full))
+		// Restore the previous config/state, not a fresh guess.
+		if oldConf != "" {
+			_ = saveConfLocked(WarpName, oldConf)
+			if wasRunning && osx.ServiceState(serviceName(WarpName)) != "running" {
+				_ = startLocked(WarpName)
+			}
+		} else {
+			_ = saveConfLocked(WarpName, warpConfText(k, Endpoints[0], i1, i2, o.Full))
+		}
 		return fmt.Errorf("ни одна точка входа WARP не ответила — провайдер, вероятно, блокирует WARP; попробуйте другой вариант маскировки I1")
 	}
 	return nil
@@ -603,6 +712,6 @@ type StatusInfo struct {
 }
 
 func Status() StatusInfo {
-	return StatusInfo{Client: ClientInstalled(), Tunnels: Tunnels(), Warp: app.Exists(WarpConf()),
+	return StatusInfo{Client: ClientInstalled(), Tunnels: StatusTunnels(), Warp: app.Exists(WarpConf()),
 		Endpoints: Endpoints, I1Kinds: I1Kinds, Dir: Dir(), Fix: FixStatus()}
 }

@@ -3,9 +3,11 @@
 package zapret
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -193,6 +195,9 @@ func validateArgs(args []string) error {
 func BuildArgs() ([]string, error) { return buildArgs(LoadBody()) }
 
 func buildArgs(body []string) ([]string, error) {
+	if err := checkScope(); err != nil {
+		return nil, err
+	}
 	s := app.S()
 	var args []string
 	if s.PortsTCP != "" {
@@ -208,24 +213,76 @@ func buildArgs(body []string) ([]string, error) {
 		args = append(args, "--wf-l3=ipv4")
 	}
 	n := 0
-	ipsetArg := foreignIpsetArg() // materialize before any validation (НБ1)
+	ipsetArg, err := foreignIpsetArg()
+	if err != nil {
+		return nil, err
+	}
+	var bodyArgs []string
 	for _, l := range body {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		t = placeholderRx.ReplaceAllString(t, "--hostlist="+UserList+" --hostlist-exclude="+ExcludeList)
-		var fields []string
-		for _, f := range strings.Fields(t) {
-			fields = append(fields, absPathArg(strings.ReplaceAll(f, `"`, "")))
+		for _, f := range splitStrategyArgs(t) {
+			if placeholderRx.MatchString(f) {
+				bodyArgs = append(bodyArgs, "--hostlist="+ListPath(UserList), "--hostlist-exclude="+ListPath(ExcludeList))
+				n += 2
+				continue
+			}
+			bodyArgs = append(bodyArgs, absPathArg(f))
 			n++
 		}
-		args = append(args, insertIpsetExclude(fields, ipsetArg)...)
 	}
+	// Traffic-mode scope (1.3.17): in the «Только VPN» / «Напрямую»
+	// modes the strategy first shrinks to the «Через Zapret» bucket.
+	if err := applyScope(&bodyArgs); err != nil {
+		return nil, err
+	}
+	// The tunnel exclusion lands in EVERY section (1.3.17), so it is
+	// inserted over the whole body stream, where section boundaries
+	// (the --new tokens) are visible — per line they are not.
+	if ipsetArg != "" {
+		bodyArgs = insertExcludeEverywhere(bodyArgs, ipsetArg)
+	}
+	// Partial overlaps need negative selectors in both modes.
+	arg, ok, err := vpnHostlistExcludeArg()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		bodyArgs = insertHostlistExcludeEverywhere(bodyArgs, arg)
+	}
+	args = append(args, bodyArgs...)
 	if n == 0 {
 		return nil, fmt.Errorf("стратегия пуста — выберите стратегию")
 	}
 	return args, nil
+}
+
+// splitStrategyArgs tokenizes one strategy line, honoring double quotes so
+// paths with spaces stay one argv entry (exec.Command needs no shell).
+func splitStrategyArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	quoted := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		switch {
+		case r == '"':
+			quoted = !quoted
+		case !quoted && (r == ' ' || r == '\t'):
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
 }
 
 func absPathArg(a string) string {
@@ -245,50 +302,90 @@ func absPathArg(a string) string {
 }
 
 // Restart applies the configuration: (re)start winws if enabled, otherwise stop it.
-func Restart() error {
+func Restart() (retErr error) {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	return restartLocked()
+}
+
+func restartLocked() error {
+	if err := CheckSavedCompatibility(); err != nil {
+		return errors.Join(err, stopBothChecked())
+	}
 	if app.S().DirectAll { // «Всё напрямую» (П11): settings stay, the process doesn't
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
 	}
 	if !Installed() {
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
 	}
 	SyncPorts() // router: _zp_sync inside zapret_restart — ports follow the strategy
 	if !app.S().ZapretEnabled {
-		osx.ProcStop(ProcName)
-		return nil
+		return stopRestartProcess(ProcName)
+	}
+	if err := checkLaunchPolicy(); err != nil {
+		stopErr := stopRestartProcess(ProcName)
+		if errors.Is(err, errScopeEmpty) || errors.Is(err, errDirectTrafficMode) {
+			return stopErr
+		}
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
 	}
 	args, err := BuildArgs()
 	if err != nil {
-		osx.ProcStop(ProcName)
-		return err
+		stopErr := stopRestartProcess(ProcName)
+		if errors.Is(err, errScopeEmpty) {
+			// A scoped mode with no eligible destinations is a normal pause.
+			return stopErr
+		}
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
 	}
 	if err := validateArgs(args); err != nil {
-		// Missing strategy files: the process is NOT touched — a running
-		// winws keeps its old (working) strategy, a stopped one stays stopped.
+		// Never keep the previous strategy after a failed apply.
+		stopErr := stopRestartProcess(ProcName)
 		app.Logf("winws не запущен: %v", err)
-		return err
+		return errors.Join(err, stopErr)
 	}
-	err = osx.ProcStart(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true})
+	err = startRoutingProcess(guardedRoutingSpec(osx.ProcSpec{Name: ProcName, Exe: WinwsExe(), Args: args, Dir: app.BinZapret, Restart: true}, false))
+	if err != nil {
+		stopErr := stopRestartProcess(ProcName)
+		stopOnPolicyFailure(err)
+		return errors.Join(err, stopErr)
+	}
 	if err == nil {
 		time.Sleep(700 * time.Millisecond)
 		if st := osx.ProcStatus(ProcName); !st.Running && !app.Dev {
-			return crashErr("winws", "zapret", ProcName, WinwsExe())
+			err := crashErr("winws", "zapret", ProcName, WinwsExe())
+			return errors.Join(err, stopRestartProcess(ProcName))
 		}
 	}
 	return err
 }
 
 func SetEnabled(on bool) error {
-	if on && app.S().DirectAll {
+	routingPolicyStartMu.Lock()
+	defer routingPolicyStartMu.Unlock()
+	if !on {
+		app.Update(func(s *app.Settings) { s.ZapretEnabled = false })
+		return osx.ProcStopChecked(ProcName)
+	}
+	s := app.S()
+	if s.DirectAll {
 		return app.ErrDirectAll
+	}
+	s.ZapretEnabled = true
+	if err := savedCompatibility(s); err != nil {
+		return err
+	}
+	if err := checkLaunchPolicy(); err != nil {
+		stopOnPolicyFailure(err)
+		return err
 	}
 	if !Installed() {
 		return ErrNotInstalled
 	}
-	app.Update(func(s *app.Settings) { s.ZapretEnabled = on })
-	return Restart()
+	app.Update(func(s *app.Settings) { s.ZapretEnabled = true })
+	return restartLocked()
 }
 
 // ---------------- status ----------------
@@ -374,7 +471,12 @@ var foreignServices = []string{"zapret", "zapret2", "winws", "GoodbyeDPI", "good
 func Conflicts() []Conflict {
 	var out []Conflict
 	ps := osx.Processes()
-	ours := map[int]bool{osx.ProcStatus(ProcName).PID: true, osx.ProcStatus(Proc2Name).PID: true}
+	ours := map[int]bool{}
+	for _, name := range []string{ProcName, Proc2Name} {
+		if st := osx.ProcStatus(name); st.Running && st.PID > 0 {
+			ours[st.PID] = true
+		}
+	}
 	for _, exe := range []string{"winws.exe", "winws2.exe", "goodbyedpi.exe"} {
 		var pids []int
 		for _, pid := range ps[exe] {
@@ -422,7 +524,9 @@ func FixConflicts() ([]string, error) {
 		return done, fmt.Errorf("остались: %s", left[0].Text)
 	}
 	if app.S().ZapretEnabled {
-		_ = Restart()
+		if err := Restart(); err != nil {
+			return done, err
+		}
 	}
 	return done, nil
 }
@@ -460,6 +564,9 @@ func Install(j *app.Job) error {
 		return fmt.Errorf("не удалось скачать архив — проверьте соединение с GitHub или смените зеркало в «Системе»")
 	}
 	defer os.Remove(zip)
+	if err := validateZapretZip(zip); err != nil {
+		return err
+	}
 
 	if Installed() {
 		j.Say("==> Останавливаем текущий Zapret")
@@ -511,6 +618,45 @@ func Install(j *app.Job) error {
 		return err
 	}
 	j.Say("==> Готово, Zapret установлен (%s)", ver)
+	return nil
+}
+
+// validateZapretZip reads every entry Install would extract (CRC check)
+// and requires winws.exe, before the running process is stopped or any
+// live file is overwritten: a truncated archive must not destroy a
+// working install.
+func validateZapretZip(path string) error {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	found := false
+	for _, f := range zr.File {
+		parts := strings.SplitN(f.Name, "/", 2)
+		if len(parts) < 2 {
+			continue
+		}
+		rel := parts[1]
+		if !strings.HasPrefix(rel, "binaries/windows-x86_64/") && !strings.HasPrefix(rel, "files/fake/") {
+			continue
+		}
+		if rel == "binaries/windows-x86_64/winws.exe" {
+			found = true
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(io.Discard, rc)
+		rc.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if !found {
+		return fmt.Errorf("zapret archive has no winws.exe")
+	}
 	return nil
 }
 

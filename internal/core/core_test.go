@@ -3,6 +3,7 @@ package core
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
 )
@@ -50,5 +51,19 @@ func TestSettleHostBooks(t *testing.T) {
 	settleHostBooks()
 	if app.Exists(marker) {
 		t.Fatal("служба не закрыла маркер обновления")
+	}
+}
+
+func TestWaitBootTimeout(t *testing.T) {
+	done := make(chan struct{})
+	if waitBoot(done, 10*time.Millisecond) {
+		t.Fatal("waitBoot reported finished boot on timeout")
+	}
+	close(done)
+	if !waitBoot(done, time.Second) {
+		t.Fatal("waitBoot missed finished boot")
+	}
+	if !waitBoot(nil, time.Second) {
+		t.Fatal("waitBoot(nil) must not block")
 	}
 }

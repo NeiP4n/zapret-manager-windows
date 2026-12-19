@@ -449,15 +449,15 @@ func TestTestApplyCustomYt(t *testing.T) {
 
 func TestAutoJournal(t *testing.T) {
 	p1aState(t)
-	for i := 1; i <= 7; i++ {
+	for i := 1; i <= autoLogMax+2; i++ {
 		pushAutoLog(AutoLast{At: int64(i), Mode: "v", Best: fmt.Sprintf("v%d", i), Result: "kept"})
 	}
 	log := AutoLogGet()
 	if len(log) != autoLogMax {
 		t.Fatalf("journal depth: %d", len(log))
 	}
-	if log[0].Best != "v7" || log[4].Best != "v3" {
-		t.Errorf("journal order: %s … %s", log[0].Best, log[4].Best)
+	if log[0].Best != fmt.Sprintf("v%d", autoLogMax+2) || log[autoLogMax-1].Best != "v3" {
+		t.Errorf("journal order: %s … %s", log[0].Best, log[autoLogMax-1].Best)
 	}
 	AutoLastClear()
 	if len(AutoLogGet()) != 0 {

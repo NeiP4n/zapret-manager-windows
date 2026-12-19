@@ -12,6 +12,16 @@ const TEST_MODES = [
   ['gvonly', 'gVideo', 'Подбор блока gVideo: отдельно на серверах googlevideo.com или поверх выбранной стратегии YouTube'],
 ];
 
+const ZAPRET_SECTIONS = [['str','Стратегии','Способы обхода'],['dg','Discord и игры','Discord и игры'],
+  ['lists','Списки','Списки сайтов'],['test','Тест и автоподбор','Проверка'],['edit','Редактор','Технические настройки']];
+function zapretSectionFooter(current) {
+  const i=ZAPRET_SECTIONS.findIndex(s=>s[0]===current), next=ZAPRET_SECTIONS[i+1];
+  return `<nav class="zm-section-footer" aria-label="Навигация по настройкам защиты">
+    <button class="btn sm" data-act="sectionTop">↑ К категориям</button>
+    <span class="muted">Раздел ${i+1} из ${ZAPRET_SECTIONS.length}</span>
+    ${next?`<button class="btn sm" data-act="sectionNext">Далее · ${esc(next[1])} ↓</button>`:''}</nav>`;
+}
+
 // tKeyFor builds the results key of a test run (backend: testKey) — results of
 // the youtube/custom_yt tests are stored per addon selection.
 function tKeyFor(mode, ipid, gv) {
@@ -24,6 +34,13 @@ function autoText(e) {
   return esc(t) + (e.best ? ` <span class="muted">(лучшая ${esc(e.best)} ${e.best_ok}/${e.total}, текущая ${e.cur_ok}${e.cur ? ', была ' + esc(e.cur) : ''})</span>` : '');
 }
 
+// Only add visual wrap points between complete comma-delimited entries. The
+// underlying string (including separators and spaces) stays intact when copied.
+function zapretPortDisplay(value) {
+  const entries = String(value || '—').match(/[^,]*,|[^,]+$/g) || ['—'];
+  return entries.map(port => '<span class="zapret-port-token">'+esc(port)+'</span>').join('<wbr>');
+}
+
 ZM.page('zapret', {
   title: 'Zapret',
   tab: 'str',
@@ -34,53 +51,129 @@ ZM.page('zapret', {
     head += conflictsBlock(z.conflicts);
     if (z.defender_blocked) head += defBlock('defallow');
     if (!z.installed) {
+      if (ZM.uiMode === 'simple') return head + card('Защита сайтов', `
+        <p>Zapret помогает открывать сайты, которые провайдер блокирует.</p>
+        <div class="zm-actions">${btn('install', 'Установить защиту', 'pri')}</div>`);
       return head + card('Zapret не установлен', `
         <p>Zapret — это <b>winws.exe</b> из проекта bol-van/zapret с драйвером WinDivert. Он меняет первые пакеты соединений так, что DPI провайдера не узнаёт заблокированный сайт. Устанавливается последняя версия с GitHub.</p>
         <div class="zm-actions">${btn('install', 'Установить', 'pri')}${btn('full', 'Установить и настроить (v7 + hosts + Gv1)')}</div>`);
     }
     head += card(`Zapret ${esc(z.version)}`, `
-      <div class="zm-cards c2" style="gap:6px 24px">
-        <div>${row('Стратегия', `<b>${esc(z.strategy || '—')}</b>`)}${row('Порты TCP', `<span class="mono">${esc(z.ports_tcp)}</span>`)}${row('Порты UDP', `<span class="mono">${esc(z.ports_udp)}</span>`)}</div>
-        <div>${row('Процесс', procInfo(z.proc) || '—')}${z.nochange ? row('Защита', badge('warn', '#nochange — панель не меняет стратегию')) : ''}${z.ts_warning ? row('', '<span class="hint">В стратегии есть fooling=ts — если сайты не открываются, попробуйте другую</span>') : ''}</div>
+      <div class="zapret-status-fields zapret-status-summary">
+        <dl class="zapret-status-meta">
+          <div><dt>Стратегия</dt><dd><b>${esc(z.strategy || '—')}</b></dd></div>
+          <div><dt>Процесс</dt><dd>${procInfo(z.proc) || '—'}</dd></div>
+        </dl>
+        <dl class="zapret-status-ports">
+          <div><dt>Порты TCP</dt><dd class="mono zapret-port-value">${zapretPortDisplay(z.ports_tcp)}</dd></div>
+          <div><dt>Порты UDP</dt><dd class="mono zapret-port-value">${zapretPortDisplay(z.ports_udp)}</dd></div>
+        </dl>
+        ${(z.nochange || z.ts_warning) ? `<div class="zapret-status-note">
+          ${z.nochange ? badge('warn', '#nochange — панель не меняет стратегию') : ''}
+          ${z.ts_warning ? '<span>В стратегии есть fooling=ts — если сайты не открываются, попробуйте другую</span>' : ''}
+        </div>` : ''}
+      </div>
+
+      <div class="zapret-health-strip" aria-label="Состояние дополнений Zapret">
+        ${badge(z.running ? 'ok' : 'off', z.running ? 'winws работает' : 'winws остановлен')}
+        ${badge(z.quic_yt ? 'ok' : 'off', 'QUIC для YouTube ' + (z.quic_yt ? 'включён' : 'выключен'))}
+        ${badge(z.ipv6 ? 'ok' : 'off', 'IPv6 ' + (z.ipv6 ? 'обрабатывается' : 'не обрабатывается'))}
+        ${badge(z.rkn_on ? 'ok' : 'off', 'Списки РКН ' + (z.rkn_on ? 'включены' + (z.rkn_count ? ' · ' + z.rkn_count + ' доменов' : '') : 'выключены'))}
+        ${badge(z.wssize ? 'ok' : 'off', '--wssize 1:6 ' + (z.wssize ? 'включён' : 'выключен'))}
+        ${z.flowseal ? badge('ok', 'Flowseal: ' + z.flowseal) : ''}
       </div>
       <div class="zm-actions">
-        ${z.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}
-        ${btn('restart', 'Перезапустить')}${btn('install', 'Обновить')}${btn('full', 'Переустановить и настроить')}
+        ${ZM.uiMode !== 'simple' ? (z.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri') + (z.enabled ? btn('stop', 'Отключить автозапуск') : '')) + btn('restart', 'Перезапустить') : ''}
+        ${btn('install', 'Обновить')}${btn('full', 'Переустановить и настроить')}
         ${btn('log', 'Журнал winws')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}
       </div>`, stBadge(true, z.running, { off: z.enabled ? 'не запущен' : 'выключен' }));
-    head += tabs('zapret', [['str', 'Стратегии'], ['dg', 'Discord и игры'], ['lists', 'Списки'], ['test', 'Тест и автоподбор'], ['edit', 'Редактор']], this.tab);
-    return head + await this['tab_' + this.tab](z);
+    if (ZM.uiMode === 'simple') return this.renderSimple(z, head);
+    head += tabs('zapret', ZAPRET_SECTIONS.map(s=>[s[0],s[1]]), this.tab);
+    return head + await this['tab_' + this.tab](z) + zapretSectionFooter(this.tab);
+  },
+
+  async renderSimple(z, head) {
+    const flowseal = await ZM.api('strategy_list', { kind: 'flowseal', peek: true }).catch(() => ({ items: [] }));
+    const currentV = Number(((z.strategy || '').match(/(?:^|\s)v(10|[1-9])(?=\s|$)/i) || [])[1]) || 0;
+    const variants = Array.from({ length: 10 }, (_, i) => [i + 1, `Встроенный v${i + 1}`]);
+    const extra = await this['tab_' + this.tab](z);
+    return `<div class="zm-simple-feature-page zapret-overview">
+      <div class="zapret-summary-stack">
+      ${head}
+      </div>
+      <div class="zapret-controls-stack">
+      ${card(`${ZMRoutePresets.icon('shield')}Защита сайтов`, `
+        <p class="hint">${z.running ? 'Защита работает.' : 'Защита сейчас выключена.'} Изменение применится сразу.</p>
+        <div class="zm-simple-feature-actions">${z.running ? btn('stop', 'Выключить защиту') : btn('start', 'Включить защиту', 'pri') + (z.enabled ? btn('stop', 'Отключить автозапуск') : '')}${btn('restart', 'Перезапустить')}</div>`, stBadge(true, z.running, { off: z.enabled ? 'не запущена' : 'выключена' }))}
+      ${card(`${ZMRoutePresets.icon('globe')}Выбрать способ обхода`, `
+        <p class="hint">Встроенный вариант задаёт базовые параметры обработки. Профиль Flowseal — готовый набор из отдельного источника, который может менять несколько блоков. Результат зависит от сети.</p>
+        <label class="field"><span>Встроенный базовый вариант</span>${sel('simpleZapretVariant', [[0, 'Выберите встроенный вариант'], ...variants], currentV, 'simpleZapretVariant')}</label>
+        ${flowseal.items && flowseal.items.length ? `<label class="field"><span>Готовый профиль Flowseal</span>${sel('simpleFlowseal', flowseal.items, z.flowseal, 'simpleFlowseal')}</label>` : ''}
+        ${tog('simple-quic', 'Помочь с видео в браузере', 'Некоторые браузеры используют особый режим передачи видео.', z.quic_yt, 'quic')}`)}
+      </div>
+      <details class="zm-simple-more" data-simple-advanced ${this.simpleAdvancedOpen ? 'open' : ''}>
+        <summary>Другие настройки защиты</summary>
+        <div class="zm-simple-more-body">${tabs('zapret', ZAPRET_SECTIONS.map(s=>[s[0],s[2]]), this.tab)}${extra}${zapretSectionFooter(this.tab)}</div>
+      </details>
+    </div>`;
+  },
+  mounted(el) {
+    const more = el.querySelector('[data-simple-advanced]');
+    if (more) more.addEventListener('toggle', () => { this.simpleAdvancedOpen = more.open; });
+    const custom = el.querySelector('#custom');
+    if (custom) {
+      const sync = () => {
+        const lines = String(custom.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const strategies = lines.filter(s => s.startsWith('#')).length;
+        const meta = el.querySelector('#customMeta');
+        if (meta) meta.textContent = lines.length
+          ? `Стратегий: ${strategies} · строк с параметрами: ${lines.length - strategies}`
+          : 'Формат: строка #Название, затем параметры winws по одному в строке.';
+        custom.style.height = 'auto';
+        const min = 180, max = Math.min(460, Math.round((window.innerHeight || 800) * 0.52));
+        custom.style.height = Math.max(min, Math.min(max, custom.scrollHeight || min)) + 'px';
+      };
+      custom.addEventListener('input', sync);
+      sync();
+    }
   },
 
   async tab_str(z) {
     const [fs, yt] = await Promise.all([ZM.api('strategy_list', { kind: 'flowseal', peek: true }), ZM.api('strategy_list', { kind: 'youtube', peek: true })]);
-    const cur = (z.strategy || '').split(' ');
+    const cur = (z.strategy || '').trim().split(/\s+/);
     const vbtns = Array.from({ length: 10 }, (_, i) => `v${i + 1}`).map(v =>
       `<button class="btn ${cur.includes(v) ? 'on' : ''}" data-act="setv" data-id="${v.slice(1)}">${v}</button>`).join('');
     const fsItems = fs.items || [], ytItems = yt.items || [];
     const curYv = cur.find(x => /^Yv\d+$/.test(x)) || '';
-    return `<div class="zm-cards c2">
-      ${card('Встроенные стратегии v1–v10', `<p class="hint">Основной профиль для всех сайтов, кроме исключений. Блоки YouTube, Discord, игр и QUIC сохраняются при смене стратегии.</p><div class="grid-btns">${vbtns}</div>`)}
-      ${card('Стратегии Flowseal', fsItems.length
-        ? `<p class="hint">Готовые наборы из zapret-discord-youtube (Windows-проект Flowseal) — профили для Discord, YouTube, сайтов и игр.</p>
-           <div class="zm-row">${sel('fsSel', fsItems, z.flowseal)}${btn('setfs', 'Применить', 'pri')}</div>`
-        : `<p class="hint">Список ещё не загружен.</p>`, btn('fsload', fsItems.length ? 'Обновить' : 'Загрузить', 'sm'))}
+    return `<div class="zapret-str-layout">
+      <div class="zapret-str-stack zapret-str-primary">
+      ${card('Встроенные стратегии v1–v10', `<p class="hint">Базовая обработка v1–v10. Блоки YouTube, Discord, игр и QUIC настраиваются отдельно и сохраняются при смене базового варианта.</p><div class="grid-btns">${vbtns}</div>`)}
       ${card('YouTube', `
         <p class="hint">Отдельный профиль для YouTube и Google (список zapret-hosts-google). Сейчас: <b>${esc(curYv || (z.yv_off ? 'выключен' : '—'))}</b></p>
         ${ytItems.length ? `<div class="zm-row">${sel('ytSel', [['off', 'Выключить'], ...ytItems], curYv)}${btn('setyt', 'Применить', 'pri')}</div>` : '<p class="hint">Список YouTube-стратегий не загружен.</p>'}
         ${tog('quic', 'QUIC для YouTube (UDP 443)', 'Браузеры часто грузят видео по QUIC — этот блок обходит блокировку и для него', z.quic_yt, 'quic')}`,
         btn('ytload', ytItems.length ? 'Обновить' : 'Загрузить', 'sm'))}
+      ${ZMMini.status({ title: 'QUIC для YouTube', value: z.quic_yt ? 'включён' : 'выключен', sub: 'UDP 443, видео в браузере', state: z.quic_yt ? 'ok' : 'off', optional: true })}
+      </div>
+      <div class="zapret-str-stack zapret-str-secondary">
+      ${card('Стратегии Flowseal', fsItems.length
+        ? `<p class="hint">Готовые наборы из zapret-discord-youtube (Windows-проект Flowseal) — профили для Discord, YouTube, сайтов и игр.</p>
+           <div class="zm-row">${sel('fsSel', fsItems, z.flowseal)}${btn('setfs', 'Применить', 'pri')}</div>`
+        : `<p class="hint">Список ещё не загружен.</p>`, btn('fsload', fsItems.length ? 'Обновить' : 'Загрузить', 'sm'))}
+      ${ZMMini.status({ title: 'Профиль Flowseal', value: z.flowseal || 'не применён', sub: fsItems.length ? 'профилей доступно: ' + fsItems.length : 'список профилей не загружен', state: z.flowseal ? 'ok' : 'off', optional: true })}
+      ${ZMMini.hint({ title: 'Когда брать Flowseal', text: 'Если встроенные v1–v10 не открывают Discord или YouTube: готовый профиль меняет сразу несколько блоков обработки.', size: 's', optional: true })}
       ${card('Дополнения', `
         ${tog('rkn', `Списки РКН${z.rkn_count ? ` (${z.rkn_count} доменов)` : ''}`, z.rkn_fits ? 'Основной профиль работает только по своему списку и большому списку РКН (zapret4rocket), а не «всё, кроме исключений»' : 'Подходит только для стратегий v1–v10', z.rkn_on, 'rkn')}
         ${tog('wss', 'Блок --wssize 1:6', 'Отдельный профиль, уменьшающий TCP-окно — помогает на части провайдеров', z.wssize, 'wss')}
         ${tog('v6', 'IPv6', 'Обрабатывать и IPv6-трафик (включайте, только если IPv6 у вас работает)', z.ipv6, 'ipv6')}`)}
+      </div>
     </div>`;
   },
 
   async tab_dg() {
     const [d, g] = await Promise.all([ZM.api('discord_status'), ZM.api('game_status')]);
     const dv = d.available.map(x => [x, x]);
-    return `<div class="zm-cards c2">
+    return `<div class="zapret-card-pair">
       ${card('Discord', `
         <p class="hint">Голос (UDP, STUN) и медиа-серверы discord.media. Сейчас: <b>${esc(d.current || (d.active ? 'включено' : 'выключено'))}</b></p>
         <div class="zm-row">${sel('dvSel', [['off', 'Выключить'], ...dv], d.current)}${btn('setdv', 'Применить', 'pri')}</div>
@@ -144,19 +237,24 @@ ZM.page('zapret', {
       <div class="zm-actions">${st.running ? btn('tstop', 'Остановить тест', 'dng') : btn('tstart', 'Запустить тест', 'pri')}
         ${this.tmode === 'domain' ? btn('tadd', 'Добавить домены в свой список') : ''}${btn('tclear', 'Очистить результаты')}</div>
       <hr class="zm-sep">${table}`)}
-    <div class="zm-cards c2">
+    <div class="zapret-card-pair">
     ${card('Автоподбор по расписанию', `
       <p class="hint">Раз в сутки тест подбирает лучшую стратегию. Лидер перепроверяется ещё дважды, итоговая оценка — худший из трёх прогонов; стратегия применяется, только если она заметно лучше текущей (не меньше 2 сайтов или 5%), иначе в выводе остаётся рекомендация.</p>
-      <div class="zm-row"><span class="lbl">Время</span><input type="time" id="abTime" value="${esc(a.time || '04:00')}">
+      <div class="zm-row"><span class="lbl">Времена</span><input type="text" id="abTimes" value="${esc(a.times || a.time || '04:00')}" placeholder="04:00, 12:00, 20:00" style="min-width:190px">
         ${sel('abMode', [['v_flowseal', 'v + Flowseal'], ['v', 'v1–v10'], ['flowseal', 'Flowseal']], a.mode)}</div>
-      <div class="zm-actions">${btn('abOn', a.time ? 'Сохранить' : 'Включить', 'pri')}${a.time ? btn('abOff', 'Выключить') : ''}${btn('abRun', 'Запустить сейчас')}</div>
-      ${row('Сейчас', a.time ? badge('ok', 'каждый день в ' + a.time) : badge('off', 'выключен'))}
-      ${last ? row('Последний запуск', `${when(last.at)} — ${autoText(last)}`) : ''}
-      ${(last ? (a.log || []).slice(1) : (a.log || [])).length ? `<hr class="zm-sep"><p class="hint">Журнал автоподбора (последние 5)</p>${(last ? (a.log || []).slice(1) : (a.log || [])).map(e => row(when(e.at), autoText(e))).join('')}` : ''}`)}
+      <div class="zm-row"><span class="lbl">Интервал</span>${sel('abInterval', [['0','без интервала'],['1','каждый час'],['2','каждые 2 ч'],['3','каждые 3 ч'],['4','каждые 4 ч'],['6','каждые 6 ч'],['8','каждые 8 ч'],['12','каждые 12 ч']], String(a.interval_h || 0))}
+        <span class="hint">от первого времени</span></div>
+      <div class="zm-row"><span class="lbl">Дни</span>${[['1','Пн'],['2','Вт'],['3','Ср'],['4','Чт'],['5','Пт'],['6','Сб'],['7','Вс']].map(([d,t])=>'<label class="chk"><input type="checkbox" class="abDay" value="'+d+'" '+((!a.days || String(a.days).split(',').includes(d))?'checked':'')+'> '+t+'</label>').join('')}</div>
+      <div class="zm-actions">${btn('abOn', (a.times||a.time) ? 'Сохранить' : 'Включить', 'pri')}${(a.times||a.time) ? btn('abOff', 'Выключить') : ''}${btn('abRun', 'Запустить сейчас')}</div>
+      ${row('Расписание', (a.slots&&a.slots.length) ? badge('ok', a.slots.join(', ')) : badge('off', 'выключен'))}
+      ${a.next ? row('Следующий запуск', when(a.next)) : ''}
+      ${last ? row('Последний прогон', `${when(last.at)} — ${autoText(last)}`) : ''}
+      ${(last ? (a.log || []).slice(1) : (a.log || [])).length ? `<hr class="zm-sep"><p class="hint">Журнал автоподбора (последние 20)</p>${(last ? (a.log || []).slice(1) : (a.log || [])).map(e => row(when(e.at), autoText(e))).join('')}` : ''}`, null, 'schedule-card')}
     ${card('Свои стратегии для теста', `
       <p class="hint">Каждая начинается со строки <span class="mono">#Название</span>, далее параметры winws по одному в строке. Пути можно писать как на роутере (/opt/zapret/files/fake/…).</p>
-      <textarea class="mono" id="custom" placeholder="#my1&#10;--filter-tcp=443&#10;--dpi-desync=fake,multisplit">${esc(st.custom || '')}</textarea>
-      <div class="zm-actions">${btn('csave', 'Сохранить', 'pri')}</div>`)}
+      <textarea class="mono" id="custom" aria-label="Свои стратегии для теста" placeholder="#my1&#10;--filter-tcp=443&#10;--dpi-desync=fake,multisplit">${esc(st.custom || '')}</textarea>
+      <div class="custom-strategies-meta" id="customMeta" role="status" aria-live="polite"></div>
+      <div class="zm-actions">${btn('csave', 'Сохранить', 'pri')}</div>`, null, 'custom-strategies-card')}
     </div>`;
   },
 
@@ -164,10 +262,10 @@ ZM.page('zapret', {
     const r = await ZM.api('nfqws_opt_get');
     const p = await ZM.api('ports_get');
     this.pinfo = p;
-    return `<div class="zm-cards c2">
+    return `<div class="zapret-card-pair">
     ${card('Текущая стратегия', `
       <p class="hint">Блок NFQWS_OPT в том же формате, что на роутере: профили разделяются <span class="mono">--new</span>, строки <span class="mono">#…</span> — названия и маркеры. Можно вставить целиком блок из /etc/config/zapret — пути переведутся автоматически.</p>
-      <textarea class="mono" id="opt" style="min-height:380px">${esc(r.content)}</textarea>
+      <textarea class="mono" id="opt" aria-label="Текущая стратегия Zapret" style="min-height:380px">${esc(r.content)}</textarea>
       <div class="zm-actions">${btn('osave', 'Сохранить и перезапустить', 'pri')}${btn('export', 'Экспорт для роутера')}
         <label class="chk right"><input type="checkbox" data-chg="snc" ${z.nochange ? 'checked' : ''}> Не изменять стратегию (#nochange)</label></div>`)}
     ${card('Порты перехвата', `
@@ -197,7 +295,18 @@ ZM.page('zapret', {
   },
 
   act: {
-    tab(b) { this.tab = b.dataset.tab; ZM.refresh(); },
+    tab(b) { ZM.selectSectionTab(b, () => { this.tab = b.dataset.tab; }); },
+    sectionTop() {
+      const b=document.querySelector('#page .tabs [data-tab="'+this.tab+'"]');
+      if(b)ZM.revealSectionTab(b,true);
+    },
+    sectionNext() {
+      const next=ZAPRET_SECTIONS[ZAPRET_SECTIONS.findIndex(s=>s[0]===this.tab)+1];
+      const b=next&&document.querySelector('#page .tabs [data-tab="'+next[0]+'"]');
+      if(b)b.click();
+    },
+    simpleZapretVariant(b) { if (!Number(b.value)) return; ZM.call('strategy_set', { kind: 'v', id: b.value }, { ok: 'Способ обхода изменён' }); },
+    simpleFlowseal(b) { ZM.call('strategy_set', { kind: 'flowseal', id: b.value }, { ok: 'Готовый профиль применён' }); },
     async install() { if (await beforeZapret()) ZM.call('zapret_action', { action: 'install' }, { title: 'Установка Zapret', mode: 'auto' }); },
     defallow() { ZM.call('zapret_action', { action: 'defender_allow' }, { title: 'Исключение Защитника и установка Zapret', mode: 'auto' }); },
     async full() { if (!await beforeZapret()) return; if (await ZM.confirm('Переустановить и настроить?', 'Zapret будет удалён и поставлен заново, затем применятся v7, блоки hosts и игровая стратегия Gv1.')) ZM.call('zapret_action', { action: 'full' }, { title: 'Установка и настройка Zapret', mode: 'auto' }); },
@@ -258,8 +367,9 @@ ZM.page('zapret', {
       else if (m) ZM.call('strategy_set', { kind: 'v', id: m[1] }, { ok: 'Применена ' + n });
       else ZM.call('strategy_set', { kind: 'flowseal', id: n }, { ok: 'Применена ' + n });
     },
-    abOn() { ZM.call('autobest_set', { time: val('abTime'), mode: val('abMode') }, { ok: 'Автоподбор включён' }); },
-    abOff() { ZM.call('autobest_set', { time: 'off', mode: val('abMode') }, { ok: 'Автоподбор выключен' }); },
+    abOn() { const days=Array.from(document.querySelectorAll('.abDay:checked')).map(x=>x.value);
+      ZM.call('autobest_set', { times: val('abTimes'), interval_h: val('abInterval'), days: days.length===7?'':days.join(','), mode: val('abMode') }, { ok: 'Расписание автоподбора сохранено' }); },
+    abOff() { ZM.call('autobest_set', { times: 'off', interval_h: '0', days: '', mode: val('abMode') }, { ok: 'Автоподбор выключен' }); },
     abRun() { ZM.call('autobest_run', {}, { title: 'Автоподбор стратегии', mode: 'auto' }); },
     async csave() { const r = await ZM.call('test_custom_set', { content: val('custom') }, { reload: false }); if (r) ZM.toast(`Сохранено стратегий: ${r.count}`, 'ok'); },
     osave() { ZM.call('nfqws_opt_set', { content: val('opt') }, { ok: 'Стратегия сохранена, winws перезапущен' }); },
@@ -340,10 +450,22 @@ ZM.page('zapret2', {
   dot: d => d && d.zapret2.installed ? (d.zapret2.running ? 'ok' : 'bad') : '',
   async render() {
     const s = await ZM.api('z2_status');
-    if (!s.installed) return (s.defender_blocked ? defBlock('defallow') : '') + card('Zapret2', `
-      <p><b>winws2</b> — новое поколение zapret: стратегии описываются lua-программами (<span class="mono">--lua-desync</span>). Несовместим с основным Zapret: оба перехватывают один и тот же трафик.</p>
-      ${s.zapret_installed && !s.expert ? notice('warn', 'Стоит Zapret — он несовместим с Zapret2. Удалите Zapret или включите Expert mode в «Системе».') : ''}
-      <div class="zm-actions">${btn('install', 'Установить Zapret2', 'pri')}</div>`, badge('off', 'не установлен'));
+    if (!s.installed) {
+      const simple = ZM.uiMode === 'simple';
+      const intro = simple
+        ? 'Дополнительная защита на случай, если обычный Zapret не помог.'
+        : '<b>winws2</b> — новое поколение Zapret со стратегиями на Lua (<span class="mono">--lua-desync</span>).';
+      const conflict = s.zapret_installed && !s.expert
+        ? notice('warn', '<b>Установленный Zapret конфликтует с Zapret2.</b><br>Удалите Zapret или включите Expert mode в «Системе».')
+        : '';
+      return `<div class="zapret2-onboarding">
+        ${s.defender_blocked ? defBlock('defallow') : ''}
+        ${card('Zapret2', `<p class="zapret2-onboarding-lead">${intro}</p>
+          <p class="hint">Zapret и Zapret2 перехватывают один и тот же трафик. Они не предназначены для совместной работы.</p>
+          ${conflict}
+          <div class="zm-actions">${btn('install', 'Установить Zapret2', 'pri')}</div>`, badge('off', 'не установлен'), 'zapret2-onboarding-card')}
+      </div>`;
+    }
     const [opt, lst, bl, p, fs2] = await Promise.all([ZM.api('z2_opt_get'), ZM.api('z2_list_get'), ZM.api('z2_blob_get'), ZM.api('z2_ports_get'), ZM.api('strategy_list', { kind: 'flowseal2', peek: true })]);
     const fs2Items = fs2.items || [];
     const fs2Card = card('Flowseal 2.0.0', fs2Items.length
@@ -363,9 +485,11 @@ ZM.page('zapret2', {
     const listCard = card('Стратегии', `
       ${field('Поиск', `<input type="text" id="z2q" data-chg="z2q" value="${esc(this.z2q || '')}" placeholder="протокол, порт, текст профиля">`)}
       <p class="hint" id="z2cnt">Включено ${onCount} из ${this.z2l.length}</p>
+      <div class="z2-scroll-results" role="region" aria-label="Список стратегий Zapret2" tabindex="0">
       ${vis.map(({ x, pos }) => `<div class="zm-row"><label class="chk"><input type="checkbox" data-chg="z2lon" data-pos="${pos}" ${x.on ? 'checked' : ''}> <b>${esc(x.label)}</b></label>
         <span class="right"><button class="btn" data-act="z2up" data-pos="${pos}">▲</button> <button class="btn" data-act="z2dn" data-pos="${pos}">▼</button></span></div>
         <p class="hint mono" style="white-space:pre-wrap">${esc(x.text)}</p>`).join('') || '<p class="hint">Ничего не найдено.</p>'}
+      </div>
       ${dirty ? '<p class="hint">Есть несохранённые изменения порядка или включения.</p>' : ''}
       <div class="zm-actions">${btn('z2save', 'Сохранить и применить', 'pri')}${dirty ? btn('z2undo', 'Отменить изменения') : ''}<span class="right"></span>${btn('z2def', 'Стандартный набор')}${lst.backup ? btn('z2roll', 'Откатить конфиг') : ''}</div>`);
     const bq = (this.z2bq || '').toLowerCase();
@@ -385,7 +509,9 @@ ZM.page('zapret2', {
       ${field('Поиск', `<input type="text" id="z2bq" data-chg="z2bq" value="${esc(this.z2bq || '')}" placeholder="имя или файл">`)}
       <label class="chk"><input type="checkbox" data-chg="z2bonly" ${this.z2bonly ? 'checked' : ''}> Только включённые</label>
       <p class="hint">Включено ${Object.values(this.z2b).filter(Boolean).length} из ${bl.total}</p>
+      <div class="z2-scroll-results" role="region" aria-label="Список блобов Zapret2" tabindex="0">
       ${['TLS', 'QUIC', 'Прочее'].map(g => (groups[g] || []).length ? `<h4>${g} <span class="right"><button class="btn" data-act="z2ball" data-g="${g}">Все</button> <button class="btn" data-act="z2bnone" data-g="${g}">Нет</button></span></h4>${groups[g].map(blobRow).join('')}` : '').join('')}
+      </div>
       ${bdirty ? '<p class="hint">Есть несохранённые изменения флагов.</p>' : ''}
       <div class="zm-actions">${btn('z2bsave', 'Сохранить и применить', 'pri')}${btn('z2bcheck', 'Проверить и докачать')}</div>`);
     const portsCard = card('Порты перехвата', `
@@ -408,19 +534,21 @@ ZM.page('zapret2', {
       ${!p.miss_tcp && !p.miss_udp && !p.extra_tcp && !p.extra_udp && p.opt ? `<p class="hint">✓ Порты совпадают со стратегией.</p>` : ''}`}
       <div class="zm-actions">${btn('z2ports', 'Сохранить и применить', 'pri')}</div>`);
     return `${s.defender_blocked ? defBlock('defallow') : ''}${card('Zapret2 ' + esc(s.version), `${row('Процесс', procInfo(s.proc) || '—')}
-      <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
-    <div class="zm-cards c2">
-      ${listCard}
-      ${blobCard}
-    </div>
-    <div class="zm-cards c2">
-      ${fs2Card}
-      ${ywsCard}
-    </div>
-    <div class="zm-cards c2">
-      ${card('Стратегия целиком (NFQWS2_OPT)', `<p class="hint">&lt;HOSTLIST&gt; заменяется на исключения из списков Zapret. lua-библиотеки подключаются автоматически. Выключенный профиль — его строки закомментированы (<span class="mono">#</span>).</p>
-        <textarea class="mono" id="z2opt" style="min-height:280px">${esc(opt.content)}</textarea><div class="zm-actions">${btn('save', 'Сохранить и перезапустить', 'pri')}</div>`)}
-      ${portsCard}
+      <div class="zm-actions">${s.running ? btn('stop', 'Остановить') : btn('start', 'Запустить', 'pri') + (s.enabled ? btn('stop', 'Отключить автозапуск') : '')}${btn('install', 'Обновить')}${btn('log', 'Журнал')}<span class="right"></span>${btn('remove', 'Удалить', 'dng')}</div>`, stBadge(true, s.running))}
+    <div class="z2-editor-workspace">
+      <div class="z2-editor-layout">
+        <div class="z2-editor-column" role="group" aria-label="Редактор и стратегии">
+          ${card('Стратегия целиком (NFQWS2_OPT)', `<p class="hint">&lt;HOSTLIST&gt; заменяется на исключения из списков Zapret. lua-библиотеки подключаются автоматически. Выключенный профиль — его строки закомментированы (<span class="mono">#</span>).</p>
+            <textarea class="mono" id="z2opt" aria-label="Стратегия Zapret2">${esc(opt.content)}</textarea><div class="zm-actions">${btn('save', 'Сохранить и перезапустить', 'pri')}</div>`)}
+          ${listCard}
+          ${fs2Card}
+        </div>
+        <div class="z2-editor-column" role="group" aria-label="Порты и дополнительные материалы">
+          ${portsCard}
+          ${blobCard}
+          ${ywsCard}
+        </div>
+      </div>
     </div>`;
   },
   act: {

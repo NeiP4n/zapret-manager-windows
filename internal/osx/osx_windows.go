@@ -243,35 +243,46 @@ func ServiceStop() error {
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(app.ServiceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	st, err := s.Control(windows.SERVICE_CONTROL_STOP)
-	if err != nil {
-		return err
+	return stopWindowsService(s)
+}
+
+func stopWindowsService(s *mgr.Service) error {
+	query := func() (uint32, error) {
+		st, err := s.Query()
+		return uint32(st.State), err
 	}
-	for i := 0; i < 60 && st.State != windows.SERVICE_STOPPED; i++ {
-		time.Sleep(250 * time.Millisecond)
-		if st, err = s.Query(); err != nil {
-			break
-		}
+	stop := func() (uint32, error) {
+		st, err := s.Control(windows.SERVICE_CONTROL_STOP)
+		return uint32(st.State), err
 	}
-	return nil
+	return stopServiceChecked(query, stop, windows.SERVICE_STOPPED, windows.SERVICE_STOP_PENDING, 60,
+		func() { time.Sleep(250 * time.Millisecond) })
 }
 
 func ServiceRemove() error {
-	_ = ServiceStop()
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(app.ServiceName)
-	if err != nil {
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
 	defer s.Close()
+	if err := stopWindowsService(s); err != nil {
+		return err
+	}
 	return s.Delete()
 }
 
@@ -495,7 +506,9 @@ func AttachParentConsole() bool {
 // CreateProcessAsUser on the interactive desktop, with the user's
 // environment block. Best-effort by contract: callers log the error
 // and move on — the Run entry still raises the companion at logon.
-func SpawnTrayAsUser(exe string) error {
+func SpawnTrayAsUser(exe string) error { return spawnInteractive(exe, "tray") }
+
+func spawnInteractive(exe, command string) error {
 	session := windows.WTSGetActiveConsoleSessionId()
 	if session == 0 || session == 0xFFFFFFFF {
 		return fmt.Errorf("нет активной пользовательской сессии")
@@ -522,7 +535,7 @@ func SpawnTrayAsUser(exe string) error {
 	}
 	si := &windows.StartupInfo{Desktop: desktop}
 	si.Cb = uint32(unsafe.Sizeof(*si))
-	cmdline, err := windows.UTF16PtrFromString(`"` + exe + `" tray`)
+	cmdline, err := windows.UTF16PtrFromString(joinArgs([]string{exe, command}))
 	if err != nil {
 		return err
 	}
