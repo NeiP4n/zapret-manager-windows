@@ -87,23 +87,32 @@ export async function runReleaseRegressions({rpc,evaluate}) {
     assert.doesNotMatch(v.direct.summary,/VPN готов/);
     assert.match(v.unavailable.summary,/Состояние недоступно/);assert.match(v.unavailable.flow,/Состояние недоступно/);
   }});
-  await check('B-007 keyboard move preserves focus on relocated rule',async()=>{
-    const original=ZM.api.bind(ZM),call=ZM.call.bind(ZM),results=[];
-    try{
-      for(const id of ['vpn','simple']){
-        ZM.uiMode=id==='simple'?'simple':'advanced';
-        let st={installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{vpn:'example.com',direct:'app.exe',zapret:''},buckets_off:{},subs:[]};
-        ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve(st):original(c,a,o);
-        ZM.call=async(c,a)=>{if(c==='vpn_buckets'){st={...st,buckets:a.buckets,buckets_off:a.off};return {ok:true};}throw Error('unexpected command '+c);};
-        await ZM.go(id);
-        const h=document.querySelector('[data-route-entry][data-bucket="vpn"] [data-route-handle]');h.focus();
-        const label=h.getAttribute('aria-label');h.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
-        await new Promise(r=>setTimeout(r,150));
-        const active=document.activeElement,entry=active?.closest('[data-route-entry]');
-        results.push({id,bucket:entry?.dataset.bucket,label:active?.getAttribute('aria-label'),expected:label});
-      }return results;
-    }finally{ZM.api=original;ZM.call=call;}
-  },r=>{for(const v of r){assert.equal(v.bucket,'direct',JSON.stringify(v));assert.equal(v.label,v.expected);}});
+  await check('B-007 moving a rule keeps focus in both editors',async()=>{
+    const api=ZM.api.bind(ZM),call=ZM.call.bind(ZM),confirm=ZM.confirm,oldState=vpnBkState,oldDirty=vpnBkDirty;
+    const fixture=()=>({installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{vpn:'example.com',direct:'app.exe',zapret:''},buckets_off:{},subs:[],traffic_mode:'auto'});
+    let st=fixture(),writes=0,backups=0;
+    const settle=async predicate=>{for(let i=0;i<30;i++){const value=predicate();if(value)return value;await new Promise(r=>setTimeout(r,25));}return null;};
+    try {
+      ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve(st):c==='backup_create'?(backups++,Promise.resolve({ok:true,file:'mock-backup.json'})):api(c,a,o);
+      ZM.call=async(c,a)=>{if(c==='vpn_buckets'){writes++;st={...st,buckets:a.buckets,buckets_off:a.off};return {ok:true};}throw Error('unexpected command '+c);};
+      ZM.confirm=async()=>true;
+      ZM.uiMode='advanced';vpnBkState=null;vpnBkDirty=false;await ZM.go('vpn');
+      const h=document.querySelector('[data-route-entry][data-bucket="vpn"][data-route-key="example.com"] [data-route-handle]');
+      if(!h)throw Error('Advanced route handle not rendered');
+      h.closest('details').open=true;h.focus();
+      const label=h.getAttribute('aria-label');
+      h.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+      const advanced=await settle(()=>{const a=document.activeElement;return a.closest('[data-route-entry]')?.dataset.bucket==='direct'&&a.getAttribute('aria-label')===label;});
+      const advancedWrites=writes;
+      st=fixture();ZM.uiMode='simple';await ZM.go('simple');
+      const row=document.querySelector('#simple-exceptions [data-flat-route="vpn"][data-flat-key="example.com"]');
+      const sel=row?.querySelector('select[data-chg="simpleFlatChange"]');
+      if(!sel)throw Error('Simple route selector not rendered');
+      sel.value='direct';await ZM.pages.simple.act.simpleFlatChange.call(ZM.pages.simple,sel);
+      const simple=await settle(()=>{const row=document.activeElement.closest('[data-flat-route]');return row?.dataset.flatRoute==='direct'&&row?.dataset.flatKey==='example.com';});
+      return {advanced:!!advanced,simple:!!simple,advancedWrites,writes,backups};
+    }finally{ZM.api=api;ZM.call=call;ZM.confirm=confirm;vpnBkState=oldState;vpnBkDirty=oldDirty;}
+  },r=>{assert.deepEqual(r,{advanced:true,simple:true,advancedWrites:0,writes:1,backups:1});});
   await check('B-008 primary button has legible user accent contrast',async()=>{
     ZM.uiMode='advanced';await ZM.go('system');ZM.applyTheme('dark');
     const button=document.createElement('button');button.className='btn pri';button.textContent='Audit';document.getElementById('page').append(button);
@@ -118,16 +127,22 @@ export async function runReleaseRegressions({rpc,evaluate}) {
     const p=document.getElementById('page'),r={width:p.clientWidth,scroll:p.scrollWidth};ZM.applyPalette({});return r;
   },r=>assert.ok(r.scroll<=r.width+1,JSON.stringify(r)));
   await size(1280);
-  await check('B-010 DoH visual card order matches DOM in both themes and every layout',async()=>{
+  await check('B-010 DoH columns and cards preserve visual reading order',async()=>{
     const out=[],paint=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
     ZM.uiMode='advanced';
     for(const theme of ['dark','light']){ZM.applyTheme(theme);for(const density of ['adaptive','compact','stretch']){
       ZM.applyPalette({font_size:14,line_height:150,letter_spacing:0,block_layout:density,media:''});await ZM.go('doh');await paint();
-      const cards=[...document.querySelectorAll('#page .zm-card')],a=cards.find(e=>e.querySelector('h3')?.textContent.includes('Если сервер перестал отвечать')),b=cards.find(e=>e.querySelector('h3')?.textContent.includes('Сетевые адаптеры'));
-      out.push({theme,density,found:!!a&&!!b,domOrder:a&&b?cards.indexOf(a)<cards.indexOf(b):null,dy:a&&b?b.getBoundingClientRect().top-a.getBoundingClientRect().top:null,flow:getComputedStyle(document.getElementById('page')).gridAutoFlow});
+      const layout=document.querySelector('#page .doh-layout'),main=layout?.querySelector('.doh-main-col'),side=layout?.querySelector('.doh-side');
+      const mr=main?.getBoundingClientRect(),sr=side?.getBoundingClientRect();
+      const ordered=col=>{const y=[...col.querySelectorAll(':scope > .zm-card')].map(e=>e.getBoundingClientRect());return y.length>=2&&y.every((r,i)=>i===0||r.top>=y[i-1].bottom-1);};
+      const found=!!main?.querySelector('.doh-adapters')&&[...side?.querySelectorAll('h3')||[]].some(e=>e.textContent.includes('Если сервер перестал отвечать'));
+      const domOrder=layout?.firstElementChild===main&&main?.nextElementSibling===side;
+      const columnOrder=mr&&sr&&(sr.left>=mr.right-1||sr.top>=mr.bottom-1);
+      const groupOrder=main&&side&&ordered(main)&&ordered(side);
+      out.push({theme,density,found,domOrder,columnOrder,groupOrder,flow:layout?getComputedStyle(layout).gridAutoFlow:''});
     }}
     ZM.applyTheme('dark');ZM.applyPalette({});return out;
-  },r=>{for(const v of r){assert.ok(v.found&&v.domOrder,JSON.stringify(v));assert.ok(v.dy>=-1,JSON.stringify(v));assert.ok(!v.flow.includes('dense'),JSON.stringify(v));}});
+  },r=>{assert.equal(r.length,6);for(const v of r){assert.ok(v.found&&v.domOrder&&v.columnOrder&&v.groupOrder&&!v.flow.includes('dense'),JSON.stringify(v));}});
   await evaluate("ZM.uiMode='advanced'; ZM.go('dash')");
   if(failures.length)throw Error(failures.join('\n'));
 }
