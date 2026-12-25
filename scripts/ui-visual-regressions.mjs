@@ -206,11 +206,11 @@ export async function runVisualRegressions({rpc,evaluate}) {
       try {
         const page=document.getElementById('page');
         const click=selector=>page.querySelector(selector).click();
-        const topics=page.querySelectorAll('#arch-index [data-act=archTopic]');
+        const topics=page.querySelectorAll('#codex-arch-index [data-act=archTopic]');
         for (const topic of topics) {
-          if (innerWidth<400) click('.arch-menu');
+          if (innerWidth<400) click('.codex-arch-menu');
           topic.click();
-          const lab=page.querySelector('.architecture-example'), heading=lab.querySelector('h3').textContent;
+          const lab=page.querySelector('.codex-architecture-example'), heading=lab.querySelector('h3').textContent;
           const before=lab.innerText;
           const slider=lab.querySelector('input[type=range]');
           if(slider) {
@@ -220,38 +220,40 @@ export async function runVisualRegressions({rpc,evaluate}) {
             const control=lab.querySelector('[data-lab]:last-child') || lab.querySelector('[data-option]');
             control.click();
           }
-          if(!lab.querySelector('.lab-answer').textContent || lab.innerText===before) failures.push('experiment '+heading);
+          if(!lab.querySelector('.codex-lab-answer').textContent || lab.innerText===before) failures.push('experiment '+heading);
           for(const node of page.querySelectorAll('[data-act=archNode]')){
             node.click();
-            if(node.getAttribute('aria-pressed')!=='true'||!page.querySelector('.architecture-node-info').textContent)
+            if(node.getAttribute('aria-pressed')!=='true'||!page.querySelector('.codex-architecture-node-info').textContent)
               failures.push('stage '+heading);
           }
           if(page.scrollWidth>page.clientWidth+1 || lab.scrollWidth>lab.clientWidth+1)
             failures.push('overflow '+heading);
           for(const b of page.querySelectorAll('[data-act=archSource]')){
-            if(!page.querySelector('.architecture-source[data-source="'+b.dataset.id+'"]')) failures.push('source '+heading);
+            if(![...page.querySelectorAll('#codex-arch-file-picker option')].some(option=>option.value===b.dataset.id)) failures.push('source '+heading);
           }
         }
-        click('#arch-index [data-index="1"]');
+        if(innerWidth<400)click('.codex-arch-menu');
+        click('#codex-arch-index [data-index="1"]');
         click('[data-option=loss]');
-        if(!page.querySelector('.lab-missing')||page.querySelector('.lab-received').textContent.includes('СТРАНИЦА')) failures.push('lost segment');
+        if(!page.querySelector('.codex-lab-missing')||page.querySelector('.codex-lab-received').textContent.includes('СТРАНИЦА')) failures.push('lost segment');
         click('[data-option=retry]');
-        if(page.querySelector('.lab-missing')||!page.querySelector('.lab-received').textContent.includes('СТРАНИЦА')) failures.push('retransmit');
-        click('#arch-index [data-index="9"]');
+        if(page.querySelector('.codex-lab-missing')||!page.querySelector('.codex-lab-received').textContent.includes('СТРАНИЦА')) failures.push('retransmit');
+        if(innerWidth<400)click('.codex-arch-menu');
+        click('#codex-arch-index [data-index="9"]');
         click('[data-lab="TCP"]');
-        if(!page.querySelector('.lab-answer').textContent.includes('пройден')) failures.push('quiz hint');
+        if(!page.querySelector('.codex-lab-answer').textContent.includes('пройден')) failures.push('quiz hint');
         click('[data-lab="TLS"]');
-        if(!page.querySelector('.lab-answer').textContent.startsWith('Верно')) failures.push('quiz answer');
-        click('.arch-map summary');
-        click('.arch-map [data-index="7"]');
-        if(!page.querySelector('#architecture-content h2').textContent.includes('адрес')) failures.push('map link');
+        if(!page.querySelector('.codex-lab-answer').textContent.startsWith('Верно')) failures.push('quiz answer');
+        click('.codex-arch-map summary');
+        click('.codex-arch-map [data-index="7"]');
+        if(!page.querySelector('#codex-architecture-content h2').textContent.includes('адрес')) failures.push('map link');
         click('[data-act=archGlossary]');
         const input=page.querySelector('[data-arch-search]');
         input.value='SNI';input.dispatchEvent(new Event('input'));
-        if(![...page.querySelectorAll('.architecture-terms div:not([hidden]) dt')].some(n=>n.textContent==='SNI')) failures.push('search');
+        if(![...page.querySelectorAll('.codex-architecture-terms div:not([hidden]) dt')].some(n=>n.textContent==='SNI')) failures.push('search');
         input.value='nonexistent-term';input.dispatchEvent(new Event('input'));
         if(page.querySelector('[data-arch-empty]').hidden) failures.push('empty glossary');
-        return {count:topics.length,sources:page.querySelectorAll('.architecture-source').length,calls,failures};
+        return {count:topics.length,sources:[...page.querySelectorAll('#codex-arch-file-picker option')].filter(o=>o.value).length,calls,failures};
       } finally {ZM.api=api;}
     },r=>{assert.equal(r.count,15);assert.equal(r.sources,19);assert.deepEqual(r.calls,[]);assert.deepEqual(r.failures,[]);});
   }

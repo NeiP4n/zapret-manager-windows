@@ -89,10 +89,20 @@ try {
   await evaluate('clearInterval(ZM.timer)');
   await runReleaseRegressions({rpc,evaluate});
   // The actual embedded UI with local fixtures, never a real backend.
+  // Diagnostic mode records every failed assertion (and exits nonzero).
+  // Normal release QA still stops at the first failure.
+  const diagnosticFailures=[];
   const check = async (label, expression) => {
-    const result = await evaluate(expression);
-    assert.equal(result, true, label + ': ' + JSON.stringify(result));
-    console.log('PASS ' + label);
+    try {
+      const result = await evaluate(expression);
+      assert.equal(result, true, label + ': ' + JSON.stringify(result));
+      console.log('PASS ' + label);
+    } catch(error) {
+      if(process.env.UI_DIAGNOSTIC_ALL!=='1')throw error;
+      diagnosticFailures.push(label+': '+error.message);
+      console.error('FAIL '+label+': '+error.message);
+      process.exitCode=1;
+    }
   };
   await check('icon editor restores the applied design and can reload it', `(async()=>{
     const api=ZM.api,preview=ZMAppIcon.previewURL,previous=ZMAppIcon.current();
@@ -105,7 +115,7 @@ try {
       ZMAppIcon.apply(id);ZM.uiMode='advanced';await ZM.go('appearance');
       const host=document.getElementById('icon-designer');
       for(let i=0;i<60&&!host.querySelector('.icon-source-status').textContent.startsWith('Основа');i++)await new Promise(r=>setTimeout(r,25));
-      const input=host.querySelector('#icon-letter'),canvas=host.querySelector('canvas'),ctx=canvas.getContext('2d');
+      const input=host.querySelector('#icon-letter'),canvas=host.querySelector('[data-icon-render]'),ctx=canvas.getContext('2d');
       if(input.value!=='Q'||ctx.getImageData(10,10,1,1).data[0]!==18)return {initial:input.value,pixel:ctx.getImageData(10,10,1,1).data[0],status:host.querySelector('.icon-source-status').textContent,current:ZMAppIcon.current()};
       input.value='X';input.dispatchEvent(new Event('input',{bubbles:true}));
       host.querySelector('#reload-custom-icon').click();
@@ -195,24 +205,45 @@ try {
       return !clipped&&border==='0px'||{clipped,border};
     })()`);
   }
-  await evaluate("document.documentElement.dataset.sidebar='left'; ZM.nav()");
-  await check('architecture headings and topic controls centered', `(async()=>{
+  // The dock matrix changes the synthetic viewport and inline sidebar
+  // dimensions. Reset through the real resize control before geometry gates.
+  await rpc('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await evaluate(`(async()=>{
+    const root=document.documentElement;
+    root.dataset.sidebar='left'; ZM.nav();
+    document.querySelector('.sidebar-resize').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+    root.style.removeProperty('--sidebar-height');
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    window.scrollTo(0,0);
+  })()`);
+  await check('architecture controls centered and workbook prose aligned to reading edge', `(async()=>{
     await ZM.go('architecture');
-    const centered=s=>getComputedStyle(document.querySelector(s)).textAlign==='center';
-    return centered('.architecture-intro h2')&&centered('.architecture-topics .btn')&&
-      centered('#architecture-content h2')&&centered('.architecture-node-info')&&
-      getComputedStyle(document.querySelector('#architecture-content .architecture-diagram')).justifyContent==='center';
+    const style=s=>getComputedStyle(document.querySelector(s)), reading='#codex-architecture-content';
+    const intro=style('.codex-architecture-intro h2').textAlign,
+      topic=style('#codex-arch-index button').textAlign,
+      heading=style(reading+' h2').textAlign,
+      info=style('.codex-architecture-node-info').textAlign,
+      diagram=style(reading+' .codex-architecture-diagram').justifyContent;
+    return intro==='center'&&topic==='center'&&['start','left'].includes(heading)&&
+      ['start','left'].includes(info)&&['flex-start','start','flow-start'].includes(diagram)||
+      {intro,topic,heading,info,diagram};
   })()`);
   await check('architecture interactive examples and source reader', `(async()=>{
     await ZM.go('architecture');
-    const example=document.querySelector('#architecture-content .architecture-example');
+    document.querySelector('#codex-arch-index [data-index="0"]').click();
+    const example=document.querySelector('#codex-architecture-content .codex-architecture-example');
     if(!example||example.querySelectorAll('svg .example-node').length!==4)return false;
-    const alternate=example.querySelector('.example-outcomes [data-example-stage="3"]');
+    const alternate=example.querySelector('.codex-example-outcomes [data-example-stage="3"]');
     alternate.click();
     if(alternate.getAttribute('aria-pressed')!=='true'||example.dataset.outcome!=='3')return false;
-    const source=document.querySelector('.architecture-source');source.open=true;
+    const link=document.querySelector('#codex-architecture-content [data-act=archSource]');
+    if(!link)return 'source link missing';
+    link.click();
+    const source=document.querySelector('.codex-architecture-source'),picker=document.querySelector('#codex-arch-file-picker');
     for(let i=0;i<30&&!source.querySelector('.syntax-keyword');i++)await new Promise(r=>setTimeout(r,50));
-    return !!source.querySelector('.syntax-keyword')&&!source.querySelector('img')&&source.querySelector('pre').textContent.includes('<img src=x>');
+    return !source.hidden&&picker.value===link.dataset.id&&!!source.querySelector('.syntax-keyword')&&
+      !source.querySelector('img')&&source.querySelector('pre').textContent.includes('<img src=x>')&&
+      !source.querySelector('.codex-source-copy').disabled;
   })()`);
   await check('traffic warnings and notification controls have spacing', `(async()=>{
     const api=ZM.api.bind(ZM),mode=ZM.uiMode,root=document.documentElement;
@@ -222,8 +253,11 @@ try {
       for(const density of [false,true])for(const ui of ['simple','advanced']){
         root.classList.toggle('zm-compact',density);ZM.uiMode=ui;
         await ZM.go('dash');
-        const group=document.querySelector('#dashboardTrafficMode'),choices=group?.firstElementChild,warning=group?.querySelector('.notice');
-        if(!choices||!warning||warning.getBoundingClientRect().top-choices.getBoundingClientRect().bottom<6)return 'traffic warning gap '+ui+' '+density;
+        const group=document.querySelector('#dashboardTrafficMode');
+        const choices=ui==='simple'?group?.querySelector('.zm-select-control'):group?.querySelector('.vpn-tiles');
+        const warning=ui==='simple'?group?.querySelector('small.hint'):group?.querySelector('.notice');
+        const gap=choices&&warning?warning.getBoundingClientRect().top-choices.getBoundingClientRect().bottom:null;
+        if(!choices||!warning||gap<6||!warning.textContent.includes('VPN'))return {gate:'traffic warning gap',ui,density,gap};
         await ZM.go('notifications');
         const tools=document.querySelector('.notice-tools'),toggle=document.querySelector('.desktop-notice-toggle'),hint=document.querySelector('#desktop-notice-status');
         if(!tools||!toggle||!hint||toggle.getBoundingClientRect().top-tools.getBoundingClientRect().bottom<6||hint.getBoundingClientRect().top-toggle.getBoundingClientRect().bottom<4)return 'notification gap '+ui+' '+density;
@@ -241,7 +275,8 @@ try {
       if(!name||!status||!type)return 'missing labels';
       const n=name.getBoundingClientRect(),t=type.getBoundingClientRect(),s=status.getBoundingClientRect();
       if(!['flex-start','start','flow-start'].includes(getComputedStyle(heading).justifyContent)||t.left-n.right>16||s.left-t.right>16)return {justify:getComputedStyle(heading).justifyContent,name:[n.x,n.right,n.y],type:[t.x,t.right,t.y],status:[s.x,s.right,s.y]};
-      const card=heading.closest('.zm-card'),page=document.getElementById('page');
+      const card=heading.closest('.awg-tunnel'),page=document.getElementById('page');
+      if(!card)return 'inner tunnel card missing';
       if(page.clientWidth>1100&&card.getBoundingClientRect().width>page.clientWidth*.8)return 'single tunnel unnecessarily spans page';
       card.style.maxWidth='260px';
       for(const label of heading.children){
@@ -256,41 +291,55 @@ try {
     await ZM.go('appearance');
     const root=document.documentElement,old=root.dataset.blockLayout;
     try {
-      root.dataset.blockLayout='adaptive';await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-      const grid=document.querySelector('#page.masonry-page');if(!grid)return false;
-      const a=getComputedStyle(grid).gridAutoRows;
-      root.dataset.blockLayout='compact';await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-      const b=getComputedStyle(grid).columnGap;
-      root.dataset.blockLayout='stretch';await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-      const c=getComputedStyle(grid).columnGap;
-      return a==='4px'&&b==='12px'&&c==='22px'&&getComputedStyle(grid).gridAutoRows==='4px' || {a,b,c,grid:grid.className};
-    } finally {root.dataset.blockLayout=old||'adaptive';}
+      const grid=document.querySelector('.appearance-panel-grid');if(!grid)return 'appearance grid missing';
+      const gaps=[];
+      for(const mode of ['adaptive','compact','stretch']){
+        root.dataset.blockLayout=mode;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+        const css=getComputedStyle(grid);
+        gaps.push({mode,gap:css.columnGap,row:css.rowGap,cols:css.gridTemplateColumns});
+      }
+      return gaps[0].gap==='16px'&&gaps[1].gap==='12px'&&gaps[2].gap==='22px'&&
+        gaps.every(g=>g.row===g.gap)||gaps;
+    }finally{root.dataset.blockLayout=old||'adaptive';}
   })()`);
   await check('appearance cards occupy independent vertical space', `(async()=>{
     await ZM.go('appearance');
-    document.documentElement.dataset.blockLayout='adaptive';
-    for(let i=0;i<5;i++)await new Promise(r=>requestAnimationFrame(r));
-    const grid=document.querySelector('.appearance-overview');
-    const cards=[...grid.children].filter(e=>e.getBoundingClientRect().width>0);
-    const columns=new Map();
-    for(const card of cards){const r=card.getBoundingClientRect(),x=Math.round(r.x);if(!columns.has(x))columns.set(x,[]);columns.get(x).push({top:r.top,bottom:r.bottom});}
-    if(columns.size<2)return 'expected multiple columns';
-    for(const items of columns.values()){
-      items.sort((a,b)=>a.top-b.top);
-      for(let i=1;i<items.length;i++)if(items[i].top-items[i-1].bottom>35)return {gap:items[i].top-items[i-1].bottom};
-    }
-    return !!grid.querySelector('#appearance-extras')&&!!grid.querySelector('#icon-designer');
+    const root=document.documentElement,old=root.dataset.blockLayout;
+    root.dataset.blockLayout='adaptive';
+    try {
+      for(let i=0;i<5;i++)await new Promise(r=>requestAnimationFrame(r));
+      const grid=document.querySelector('.appearance-panel-grid'),panel=document.querySelector('.appearance-panel');
+      if(!grid||!panel)return 'appearance grid missing';
+      const stacks=[...grid.querySelectorAll(':scope > .appearance-stack')];
+      if(stacks.length!==2)return 'expected two independent stacks';
+      const boxes=stacks.map(e=>e.getBoundingClientRect());
+      if(boxes[0].width===0||boxes[1].width===0||boxes[1].left<boxes[0].right-1)return 'expected two columns';
+      for(const stack of stacks){
+        const items=[...stack.querySelectorAll(':scope > .zm-card')].map(e=>e.getBoundingClientRect()).sort((a,b)=>a.top-b.top);
+        if(items.length<2)return 'stack missing cards';
+        for(let i=1;i<items.length;i++){
+          const gap=items[i].top-items[i-1].bottom;
+          if(gap<0||gap>35)return {gap};
+        }
+      }
+      return !!panel.querySelector('#appearance-extras')&&!!panel.querySelector('#icon-designer');
+    }finally{root.dataset.blockLayout=old||'adaptive';}
   })()`);
-  await check('system interface mode shares the masonry grid and centers controls', `(async()=>{
+  await check('system interface mode shares independent card stacks and contains controls', `(async()=>{
     await ZM.go('system');
     for(let i=0;i<5;i++)await new Promise(r=>requestAnimationFrame(r));
     const card=document.querySelector('[data-act=uiModeSelect]')?.closest('.zm-card');
     const page=document.getElementById('page'),actions=card?.querySelector('.zm-actions');
-    if(!card||!actions)return false;
-    const a=card.getBoundingClientRect(),p=page.getBoundingClientRect();
     const computer=[...page.querySelectorAll('.zm-card')].find(x=>x.querySelector('h3')?.textContent==='Компьютер');
-    const centered=computer&&computer.getBoundingClientRect().left>a.left&&a.right<=p.right&&getComputedStyle(actions).justifyContent==='center';
-    return centered||{card:[a.left,a.right],page:[p.left,p.right],parent:card.parentElement.className,justify:getComputedStyle(actions).justifyContent};
+    if(!card||!actions||!computer)return 'system controls missing';
+    const a=card.getBoundingClientRect(),p=page.getBoundingClientRect(),c=computer.getBoundingClientRect(),b=actions.getBoundingClientRect();
+    const inside=(x,y)=>x.left>=y.left-1&&x.right<=y.right+1&&x.top>=y.top-1&&x.bottom<=y.bottom+1;
+    const buttons=[...actions.querySelectorAll('[data-act=uiModeSelect]')];
+    const aligned=['flex-start','start','flow-start'].includes(getComputedStyle(actions).justifyContent);
+    return card.closest('.page-card-stack')!==computer.closest('.page-card-stack')&&
+      c.left>a.left&&inside(a,p)&&inside(c,p)&&inside(b,a)&&buttons.length===2&&
+      buttons.every(e=>inside(e.getBoundingClientRect(),b))&&aligned||
+      {card:[a.left,a.right],computer:[c.left,c.right],page:[p.left,p.right],parent:card.parentElement.className,justify:getComputedStyle(actions).justifyContent};
   })()`);
   await evaluate(`(()=>{
     const box=document.createElement('section');box.id='disclosure-test';
@@ -348,7 +397,7 @@ try {
     await evaluate(`(async()=>{ZM.uiMode='simple';await ZM.go('${id}');await new Promise(r=>setTimeout(r,80));return true;})()`);
     await check('wide workspace layout '+id, `(()=>{
       const page=document.getElementById('page'),rect=page.getBoundingClientRect();
-      const main=document.querySelector('${id==='hosts'?'.site-filter-grid':id==='vpn'?'#vpnBuckets':id==='appearance'?'#page':id==='zapret'?'.zm-simple-feature-page':'.zm-simple-lanes'}');
+      const main=document.querySelector('${id==='hosts'?'.site-filter-grid':id==='vpn'?'#vpnBuckets':id==='appearance'?'#page':id==='zapret'?'.zm-simple-feature-page':'.zm-simple-flat'}');
       if(!main)return 'missing content';
       const box=main.getBoundingClientRect();
       const minimum=0.55;
@@ -389,20 +438,23 @@ try {
     await ZM.go('notifications');
     if(!document.getElementById('network-notices'))return false;
     await ZM.go('appearance');
-    const canvas=document.querySelector('#icon-designer canvas'),scale=document.getElementById('custom-bg-scale'),font=document.getElementById('custom-font-file');
+    const canvas=document.querySelector('#icon-designer [data-icon-render]'),scale=document.getElementById('custom-bg-scale'),font=document.getElementById('custom-font-file');
     return !!canvas&&!!canvas.getContext('2d')&&scale?.min==='50'&&scale?.max==='200'&&!!font;
   })()`);
-  await check('custom icon preview and controls centered in narrow card', `(async()=>{
+  await check('three icon slot previews and editor controls stay within narrow card', `(async()=>{
     await ZM.go('appearance');
     const card=document.getElementById('icon-designer'), old=card.style.width;
-    card.style.width='310px';
-    await new Promise(r=>requestAnimationFrame(r));
-    const layout=card.querySelector('.icon-design-layout').getBoundingClientRect();
-    const center=layout.left+layout.width/2;
-    const aligned=e=>{const b=e.getBoundingClientRect();return Math.abs(b.left+b.width/2-center)<2;};
-    const result=aligned(card.querySelector('canvas'))&&aligned(card.querySelector('#apply-custom-icon'))&&
-      [...card.querySelectorAll('.icon-stop-group')].every(e=>getComputedStyle(e).justifyContent==='center');
-    card.style.width=old;return result;
+    try {
+      card.style.width='310px';
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+      const slots=[...card.querySelectorAll('.icon-slot')], renderer=card.querySelector('[data-icon-render]');
+      const controls=card.querySelector('.icon-design-controls'),gallery=card.querySelector('.icon-slots');
+      const inside=(inner,outer)=>{const a=inner.getBoundingClientRect(),b=outer.getBoundingClientRect();return a.width>0&&a.height>0&&a.left>=b.left-1&&a.right<=b.right+1&&a.top>=b.top-1&&a.bottom<=b.bottom+1;};
+      return slots.length===3&&renderer.hidden&&getComputedStyle(renderer).display==='none'&&
+        slots.every(slot=>inside(slot,gallery)&&inside(slot.querySelector('.icon-slot-preview'),slot))&&
+        inside(controls,card)&&inside(card.querySelector('#apply-custom-icon'),controls)&&
+        [...card.querySelectorAll('.icon-stop-group')].every(e=>inside(e,controls));
+    }finally{card.style.width=old;}
   })()`);
   await check('appearance save actions grouped and centered', `(()=>{
     const bar=document.querySelector('.appearance-save-actions'), style=getComputedStyle(bar);
@@ -474,12 +526,14 @@ try {
   })()`);
   await check('architecture topics and path selection', `(async()=>{
     await ZM.go('architecture');
-    const topic=document.querySelector('[data-act=archTopic][data-index="3"]');
+    const topic=document.querySelector('#codex-arch-index [data-act=archTopic][data-index="3"]');
+    const menu=document.querySelector('.codex-arch-menu');
+    if(getComputedStyle(menu).display!=='none'&&menu.getAttribute('aria-expanded')!=='true')menu.click();
     topic.click();
-    if(!document.querySelector('#architecture-content').textContent.includes('Flowseal'))return 'topic';
+    if(!document.querySelector('#codex-architecture-content').textContent.includes('Flowseal'))return 'topic';
     document.querySelector('[data-act=archRoute][data-route=vpn]').click();
     document.querySelector('[data-act=archPhase][data-index="2"]').click();
-    return document.querySelector('.architecture-stage').textContent.includes('узлу') &&
+    return document.querySelector('.codex-architecture-stage').textContent.includes('узлу') &&
       document.activeElement.dataset.act==='archPhase' && document.getElementById('guide-open').hidden;
   })()`);
   await check('custom route lists and display names', `(async()=>{
@@ -499,31 +553,37 @@ try {
     routeLists={lists:[],aliases:{}};localStorage.removeItem(ROUTE_LIST_KEY);
     await ZM.refresh();return ok;
   })()`);
+  // Keep the accepted group-level capability as a strict assertion,
+  // even when one editor is missing it. The advanced path must still be
+  // checked independently and cancellation must not mutate either state.
   await check('route group deletion is available in both editors and respects cancellation', `(async()=>{
-    const confirm=ZM.confirm,save=saveSharedRouteState;
+    const confirm=ZM.confirm,save=saveSharedRouteState,failures=[];
     try{
       for(const page of ['simple','vpn']){
         ZM.uiMode=page==='simple'?'simple':'advanced';await ZM.go(page);
         const button=document.querySelector('[data-act=routeGroupDelete][data-bucket=vpn]');
-        if(!button)return 'missing delete: '+page;
+        if(!button){failures.push('missing delete: '+page);continue;}
         const before=JSON.stringify(routeListSource());let saved=null;
         saveSharedRouteState=async next=>{saved=next;return true;};
         ZM.confirm=async()=>false;await deleteRouteGroup(button);
-        if(saved||JSON.stringify(routeListSource())!==before)return 'cancel changed '+page;
+        if(saved||JSON.stringify(routeListSource())!==before){failures.push('cancel changed '+page);continue;}
         ZM.confirm=async()=>true;await deleteRouteGroup(button);
-        if(!saved||saved.vpn.length>=routeListSource().vpn.length)return 'group not removed: '+page;
+        if(!saved||saved.vpn.length>=routeListSource().vpn.length)failures.push('group not removed: '+page);
       }
-      return true;
+      return failures.length===0||failures;
     }finally{ZM.confirm=confirm;saveSharedRouteState=save;}
   })()`);
   await rpc('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await check('shared traffic controls and rule actions', `(async()=>{
     ZM.uiMode='simple';await ZM.go('simple');
-    if(!document.querySelector('#dashboardTrafficMode [data-act=vpnMode]'))return 'home traffic mode missing';
+    const mode=document.querySelector('#dashboardTrafficMode select[data-chg=simpleGlobalChange]');
+    if(!mode||!['vpn','zapret','direct'].every(v=>[...mode.options].some(o=>o.value===v)))return 'home traffic mode missing';
+    if(!document.querySelector('[data-flat-key] select[data-chg=simpleFlatChange]'))return 'flat rule route selector missing';
     const actions=()=>['routeListsOpen','simplePresetOpen','simpleCustomOpen'].every(a=>document.querySelector('[data-act='+a+']'));
     if(!actions())return 'home actions missing';
     await ZM.go('vpn');
     if(document.querySelector('#dashboardTrafficMode')||!actions())return 'VPN actions or mode incorrect';
+    const shared=document.querySelector('.vpn-route-shared');if(shared)shared.open=true;
     document.querySelector('[data-act=simplePresetOpen]').click();
     if(!document.querySelector('.zm-preset-dialog'))return 'VPN preset did not open';
     ZM.closeModal();
@@ -533,16 +593,42 @@ try {
     if(document.querySelector('[data-route-entry] select'))return 'per-rule route selector remains';
     return true;
   })()`);
-  await evaluate("(async()=>{ ZM.uiMode='simple'; await ZM.go('simple'); window.__moves=[]; window.__originalMove=ZM.pages.simple.moveEntry; ZM.pages.simple.moveEntry=(...args)=>window.__moves.push(args); document.querySelector('[data-route-handle]').scrollIntoView({block:'center'}); })()");
-  const dragPoints=await evaluate("(()=>{const h=document.querySelector('.zm-simple-entry-text'),l=document.querySelector('[data-route-lane=direct] header');const a=h.getBoundingClientRect(),b=l.getBoundingClientRect();return {x:a.x+a.width/2,y:a.y+a.height/2,tx:b.x+b.width/2,ty:b.y+b.height/2};})()");
-  await rpc('Input.dispatchMouseEvent',{type:'mouseMoved',x:dragPoints.x,y:dragPoints.y});
-  await rpc('Input.dispatchMouseEvent',{type:'mousePressed',x:dragPoints.x,y:dragPoints.y,button:'left',buttons:1,clickCount:1});
-  await rpc('Input.dispatchMouseEvent',{type:'mouseMoved',x:dragPoints.tx,y:dragPoints.ty,button:'left',buttons:1});
-  assert.equal(await evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(!!document.querySelector('.route-insert-placeholder:not([hidden])')))))"),true,'insertion placeholder visible while dragging');
-  await rpc('Input.dispatchMouseEvent',{type:'mouseReleased',x:dragPoints.tx,y:dragPoints.ty,button:'left',buttons:0,clickCount:1});
-  assert.equal(await evaluate("window.__moves.length===1 && window.__moves[0][2]==='direct'"),true,'pointer drag moves a rule');
-  await evaluate("ZM.pages.simple.moveEntry=window.__originalMove; ZM.uiMode='advanced';");
-  console.log('PASS pointer drag moves a rule');
+  // The simple editor is now a flat, native route selector rather than
+  // draggable lanes. Exercise the real DOM change event and confirmed
+  // transaction/undo, not a direct call to a mocked moveEntry method.
+  await check('flat route selector changes a rule and undo restores it', `(async()=>{
+    const api=ZM.api,call=ZM.call,confirm=ZM.confirm,priorUndo=simpleUndo,priorTxn=simpleRuleTxn;
+    const priorQuery=simpleFilterQuery,priorFilter=simpleFilterRoute,priorLimit=simpleFlatLimit;
+    const original={vpn:'example.com',direct:'app.exe',zapret:''},off={vpn:'',direct:'',zapret:''};
+    let st={installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{...original},buckets_off:{...off},subs:[],traffic_mode:'vpn'};
+    const writes=[],events=[];
+    const wait=async predicate=>{for(let i=0;i<60;i++){if(predicate())return true;await new Promise(r=>setTimeout(r,25));}return false;};
+    try {
+      ZM.api=(c,a,o)=>{if(c==='vpn_status'){events.push(c);return Promise.resolve(st);}if(c==='backup_create'){events.push(c);return Promise.resolve({ok:true,file:'fixture.json'});}return api.call(ZM,c,a,o);};
+      ZM.call=async(c,a)=>{if(c!=='vpn_buckets')throw Error('unexpected command '+c);events.push(c);writes.push(JSON.parse(JSON.stringify(a)));st={...st,buckets:a.buckets,buckets_off:a.off};return {job:'fixture-job'};};
+      ZM.confirm=async()=>true;
+      simpleUndo=null;simpleRuleTxn=null;simpleFilterQuery='';simpleFilterRoute='';simpleFlatLimit=40;
+      ZM.uiMode='simple';await ZM.go('simple');simplePaintFlat();events.length=0;
+      const row=document.querySelector('[data-flat-route="vpn"][data-flat-key="example.com"]');
+      const select=row?.querySelector('select[data-chg="simpleFlatChange"]');
+      if(!select)return 'flat route selector missing';
+      select.focus();select.value='direct';select.dispatchEvent(new Event('change',{bubbles:true}));
+      if(!await wait(()=>!simpleApplying&&writes.length===1&&!!document.querySelector('[data-flat-route="direct"][data-flat-key="example.com"]')))return 'move not applied';
+      const moved=JSON.stringify(st.buckets),movedOff=JSON.stringify(st.buckets_off);
+      const firstExpected=JSON.stringify(writes[0].expected);
+      if(firstExpected!==JSON.stringify({buckets:original,off})||events.join(',')!=='vpn_status,backup_create,vpn_buckets,vpn_status'||
+         simpleRuleTxn?.storage!=='confirmed'||simpleRuleTxn?.runtime!=='applied')return {firstExpected,events,txn:simpleRuleTxn};
+      const undo=document.querySelector('[data-act=simpleUndo]');if(!undo)return 'undo missing';
+      undo.click();
+      if(!await wait(()=>!simpleApplying&&writes.length===2&&!!document.querySelector('[data-flat-route="vpn"][data-flat-key="example.com"]')))return 'undo not applied';
+      return JSON.stringify(writes[1].expected.buckets)===moved&&JSON.stringify(writes[1].expected.off)===movedOff&&
+        JSON.stringify(st.buckets)===JSON.stringify(original)&&JSON.stringify(st.buckets_off)===JSON.stringify(off)&&
+        !simpleUndo&&events.join(',')==='vpn_status,backup_create,vpn_buckets,vpn_status,vpn_status,backup_create,vpn_buckets,vpn_status';
+    }finally{
+      ZM.api=api;ZM.call=call;ZM.confirm=confirm;simpleUndo=priorUndo;simpleRuleTxn=priorTxn;
+      simpleFilterQuery=priorQuery;simpleFilterRoute=priorFilter;simpleFlatLimit=priorLimit;ZM.uiMode='advanced';
+    }
+  })()`);
   await evaluate(`(async()=>{
     window.__monitorApi=ZM.api.bind(ZM);
     ZM.api=async(cmd,args)=>cmd==='ping_overlay_get'?{target:'1.1.1.1',font:'Arial',size:18,x:300,y:300}:
@@ -977,7 +1063,7 @@ try {
       const result=await evaluate(`(async()=>{
         ZM.uiMode=${JSON.stringify(id==='simple'?'simple':'advanced')};await ZM.go(${JSON.stringify(id)});
         document.documentElement.classList.toggle('zm-compact',${compact});
-        if(ZM.cur==='architecture')return document.getElementById('guide-open').hidden&&!!document.querySelector('.architecture-path')&&!!document.querySelector('#architecture-content h2')?true:'architecture missing';
+        if(ZM.cur==='architecture')return document.getElementById('guide-open').hidden&&!!document.querySelector('.codex-architecture-path')&&!!document.querySelector('#codex-architecture-content h2')?true:'architecture missing';
         const open=document.getElementById('guide-open');open.focus();open.click();
         const d=document.getElementById('page-guide'),close=document.getElementById('guide-close'),r=d.getBoundingClientRect();
         const detail=ZMGuideDetails[ZM.cur],g=ZMGuideFlows[ZM.cur];
@@ -1082,6 +1168,7 @@ try {
 
   if(errors.length){console.error(JSON.stringify(errors.slice(0,12)));process.exitCode=1;}
   await runVisualRegressions({rpc,evaluate});
+  if(diagnosticFailures.length)throw Error(diagnosticFailures.join('\n'));
 } finally {
   ws?.close();
   chrome.kill();
