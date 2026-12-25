@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { runReleaseRegressions } from './ui-release-regressions.mjs';
 import { runVisualRegressions } from './ui-visual-regressions.mjs';
 import { runVisualOverflowChecks } from './ui-visual-overflow.mjs';
+import { runGridFrameChecks } from './ui-grid-frame-regressions.mjs';
 import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
 function fixture() {
@@ -1218,6 +1219,7 @@ try {
   if(errors.length){console.error(JSON.stringify(errors.slice(0,12)));process.exitCode=1;}
   await diagnostic.run('visual regression suite',()=>runVisualRegressions({rpc,evaluate}));
   await diagnostic.run('visual icon and max typography bounds',()=>runVisualOverflowChecks({rpc,evaluate}));
+  await diagnostic.run('measured and native grid first eight frames',()=>runGridFrameChecks({rpc,evaluate}));
   diagnostic.finish();
 } finally {
   ws?.close();

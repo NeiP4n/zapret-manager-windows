@@ -1349,6 +1349,14 @@ input[type=range]:active { filter:brightness(.93); }
 
 /* Responsive cards follow their content height, including after disclosures
    open. Full-width headings and editors retain their place in reading order. */
+/* The universal reduced-motion duration would otherwise create a real
+   transition from the native row gap to the measured gap for one frame.
+   The grid geometry is immediate; content/opacity animations stay separate. */
+@media (prefers-reduced-motion:reduce) {
+  #page, #page :is(.zm-cards,.zm-simple-more-body,.zm-simple-feature-page,.vpn-summary-stack,.zapret-summary-stack,.zapret-controls-stack) {
+    transition-property:none!important;
+  }
+}
 .adaptive-grid { grid-auto-rows:4px; row-gap:0 !important; align-items:start; }
 .adaptive-grid > * { grid-row-end:span var(--adaptive-span,1); align-self:start; min-width:0; }
 .zm-simple-feature-page.adaptive-grid {

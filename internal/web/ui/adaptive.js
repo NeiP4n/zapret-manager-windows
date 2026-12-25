@@ -36,24 +36,47 @@
     const css = getComputedStyle(group);
     return Math.max(0, group.clientWidth - (parseFloat(css.paddingLeft)||0) - (parseFloat(css.paddingRight)||0));
   }
+  // A native group must not retain measured spans or columns from the
+  // previous density/page. Keep the sidebar's explicit drag lock intact.
+  function releaseMeasured(group, page, columns = true) {
+    const wasMeasured = group.classList.contains('adaptive-grid');
+    group.classList.remove('adaptive-grid');
+    for (const child of itemsOf(group, page)) {
+      child.style?.removeProperty('--adaptive-span');
+      child.classList?.remove('zm-wide');
+    }
+    if (columns && wasMeasured && !group.dataset.sidebarGridHold)
+      group.style.removeProperty('grid-template-columns');
+  }
+  function releasePage(page) {
+    for (const group of page.querySelectorAll('.adaptive-grid')) releaseMeasured(group, page);
+    releaseMeasured(page, page);
+    page.classList.remove('masonry-page', 'zm-few', 'pack-rows');
+    if (!page.dataset.sidebarGridHold) page.style.removeProperty('grid-template-columns');
+    for (const child of observed) resize.unobserve(child);
+    observed.clear();
+  }
   function layout() {
+    if (frame) cancelAnimationFrame(frame);
     frame = 0;
     const page = document.getElementById('page');
     if (!page) return;
     const mode = document.documentElement.dataset.blockLayout || 'adaptive';
     const packed = mode !== 'adaptive' && /^(system|steer|forkozz|mixomo|zapret2|bytetube|vpn)$/.test(page.dataset.page);
     page.classList.toggle('pack-rows',packed);
-    if ((page.dataset.page === 'dash' && page.querySelector(':scope > .dashboard-layout')) || (page.dataset.page === 'appearance' && page.querySelector(':scope > .appearance-panel')) || (page.dataset.page === 'vpn' && page.querySelector(':scope > .vpn-simple-workspace')) || (page.dataset.page === 'zapret' && page.querySelector(':scope > .zapret-overview')) || page.dataset.page === 'mixomo' || (page.dataset.page === 'tgproxy' && page.querySelector(':scope > .tg-proxy-grid'))) {
-      page.classList.remove('masonry-page', 'adaptive-grid', 'zm-few');
-      if (!page.dataset.sidebarGridHold) page.style.removeProperty('grid-template-columns');
-      for (const child of observed) resize.unobserve(child);
-      observed.clear();
+    // The loading placeholder and explicit DoH columns are native layouts.
+    // In particular, failover .zm-cards contains controls, not cards.
+    if (page.querySelector(':scope > .zm-page-loading') ||
+        (page.dataset.page === 'doh' && page.querySelector(':scope > .doh-layout')) ||
+        (page.dataset.page === 'dash' && page.querySelector(':scope > .dashboard-layout')) || (page.dataset.page === 'appearance' && page.querySelector(':scope > .appearance-panel')) || (page.dataset.page === 'vpn' && page.querySelector(':scope > .vpn-simple-workspace')) || (page.dataset.page === 'zapret' && page.querySelector(':scope > .zapret-overview')) || page.dataset.page === 'mixomo' || (page.dataset.page === 'tgproxy' && page.querySelector(':scope > .tg-proxy-grid'))) {
+      releasePage(page);
       return;
     }
     // Compact/stretch are native row layouts (see style.css): measured
     // masonry spans and wide cards belong to adaptive only, so clear
     // them instead of leaving adaptive geometry behind.
     if (mode !== 'adaptive' && !packed) {
+      for (const group of [page, ...page.querySelectorAll('.adaptive-grid')]) releaseMeasured(group, page, false);
       page.classList.add('masonry-page');
       // Row modes still need the mode's column count: CSS auto-fit alone
       // collapses compact tracks to adaptive width at common workspace
@@ -90,7 +113,12 @@
     if(packed)page.querySelectorAll('.zm-card.zm-wide').forEach(card=>card.classList.remove('zm-wide'));
     const groups = [page, ...page.querySelectorAll(GROUP)].filter(group =>
       !(group.parentElement === page && group.classList.contains('zm-cards'))
-      && group.getClientRects().length);
+      && group.getClientRects().length
+      // Only a whole-card group is eligible. A nested control grid uses
+      // its own CSS tracks and must never acquire 4px rows or spans.
+      && (group === page || [...group.children].some(child => child.matches('.zm-card') || child.querySelector('.zm-card'))));
+    for (const group of page.querySelectorAll('.adaptive-grid'))
+      if (!groups.includes(group)) releaseMeasured(group, page);
     const rootStyle = getComputedStyle(document.documentElement);
     const cardMin = parseFloat(rootStyle.getPropertyValue('--card-min')) || 360;
     const current = new Set();
