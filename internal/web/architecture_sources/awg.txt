@@ -586,7 +586,10 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 		}
 	}
 	probe := len(eps) > 1 && ClientInstalled() && !app.Dev
-	ops := warpTrialBackend(j.Say)
+	ops, err := warpTrialBackend(original, j.Say)
+	if err != nil {
+		return fmt.Errorf("подготовка приватных файлов WARP: %w", err)
+	}
 	state, err := ops.state()
 	if err != nil {
 		return fmt.Errorf("чтение состояния WARP: %w", err)

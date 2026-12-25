@@ -36,10 +36,18 @@ func readWarpFile(path string) (warpFile, error) {
 // WARP configuration and its temporary backup contain a private key. Use a
 // private, non-.conf temp file (the tunnel inventory enumerates *.conf).
 func privateWarpTemp(dir, pattern string, data []byte) (string, error) {
+	policy, err := captureWarpACL("", false)
+	if err != nil {
+		return "", err
+	}
+	return privateWarpTempWithPolicy(dir, pattern, data, policy)
+}
+
+func privateWarpTempWithPolicy(dir, pattern string, data []byte, policy *warpACLPolicy) (out string, retErr error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(dir, pattern)
+	f, err := policy.create(dir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -48,7 +56,9 @@ func privateWarpTemp(dir, pattern string, data []byte) (string, error) {
 	defer func() {
 		if !ok {
 			_ = f.Close()
-			_ = os.Remove(path)
+			if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("не удалось удалить временный файл WARP %s: %w", filepath.Base(path), e))
+			}
 		}
 	}()
 	if _, err = f.Write(data); err != nil {
@@ -60,27 +70,53 @@ func privateWarpTemp(dir, pattern string, data []byte) (string, error) {
 	if err = f.Close(); err != nil {
 		return "", err
 	}
+	if err = policy.verify(path, true); err != nil {
+		return "", err
+	}
 	ok = true
 	return path, nil
 }
 
 func writeWarpFile(path string, file warpFile) error {
-	// Never follow a symlink or remove a directory by treating it as config.
-	if _, err := readWarpFile(path); err != nil {
+	current, err := readWarpFile(path)
+	if err != nil {
 		return err
 	}
+	policy, err := captureWarpACL(path, current.exists)
+	if err != nil {
+		return err
+	}
+	return writeWarpFileWithPolicy(path, file, policy)
+}
+
+func writeWarpFileWithPolicy(path string, file warpFile, policy *warpACLPolicy) error {
+	// Never follow a symlink or remove a directory by treating it as config.
+	current, err := readWarpFile(path)
+	if err != nil {
+		return err
+	}
+	if current.exists {
+		if err = policy.verify(path, false); err != nil {
+			return err
+		}
+	}
 	if !file.exists {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	temp, err := privateWarpTemp(filepath.Dir(path), ".warp-write-*.tmp", file.data)
+	temp, err := privateWarpTempWithPolicy(filepath.Dir(path), ".warp-write-*.tmp", file.data, policy)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp)
-	return os.Rename(temp, path)
+	// Same-directory atomic replace retains the protected source-file DACL.
+	// Verify the exact destination policy as well, never report success on mismatch.
+	if err = os.Rename(temp, path); err != nil {
+		return err
+	}
+	return policy.verify(path, true)
 }
 
 func validWarpConf(b []byte) bool {
@@ -146,10 +182,23 @@ func waitWarpService(ctx context.Context, state func() (string, error), want str
 	}
 }
 
-func warpTrialBackend(say func(string, ...any)) warpTrialOps {
+func warpTrialBackend(original warpFile, say func(string, ...any)) (warpTrialOps, error) {
 	confPath := WarpConf()
+	policy, err := captureWarpACL(confPath, original.exists)
+	if err != nil {
+		return warpTrialOps{}, err
+	}
 	exe := clientExe()
-	ops := warpTrialOps{read: func() (warpFile, error) { return readWarpFile(confPath) }, write: func(f warpFile) error { return writeWarpFile(confPath, f) }, now: time.Now, say: say,
+	ops := warpTrialOps{read: func() (warpFile, error) {
+		f, e := readWarpFile(confPath)
+		if e != nil {
+			return f, e
+		}
+		if f.exists {
+			e = policy.verify(confPath, false)
+		}
+		return f, e
+	}, write: func(f warpFile) error { return writeWarpFileWithPolicy(confPath, f, policy) }, now: time.Now, say: say,
 		pause: func(ctx context.Context) error {
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
@@ -164,7 +213,7 @@ func warpTrialBackend(say func(string, ...any)) warpTrialOps {
 			if !f.exists {
 				return nil, nil
 			}
-			path, err := privateWarpTemp(filepath.Dir(confPath), ".warp-rollback-*.bak", f.data)
+			path, err := privateWarpTempWithPolicy(filepath.Dir(confPath), ".warp-rollback-*.bak", f.data, policy)
 			if err != nil {
 				return nil, err
 			}
@@ -184,7 +233,7 @@ func warpTrialBackend(say func(string, ...any)) warpTrialOps {
 		}
 		ops.stop = func(context.Context) error { return nil }
 		ops.handshake = func(context.Context) (int64, error) { return 0, fmt.Errorf("нет локальной службы") }
-		return ops
+		return ops, nil
 	}
 	ops.state = func() (string, error) { return osx.ServiceStateChecked(serviceName(WarpName)) }
 	ops.start = func(ctx context.Context) error {
@@ -231,5 +280,5 @@ func warpTrialBackend(say func(string, ...any)) warpTrialOps {
 		return waitWarpService(ctx, ops.state, "absent")
 	}
 	ops.handshake = readWarpHandshake
-	return ops
+	return ops, nil
 }
