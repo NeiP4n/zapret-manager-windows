@@ -532,7 +532,7 @@ func bucketBase(p string) string {
 // classifying lines with bucketEntry — the same classifier Generate
 // compiles with (Р-7: the mirror must not drift into a second matcher).
 func matchBucket(list, t string, ip net.IP, prog string) bool {
-	for _, l := range splitLines(list) {
+	for _, l := range processInputLines(list) {
 		rule, ok := bucketEntry(l, "DIRECT")
 		if !ok {
 			continue
@@ -559,7 +559,7 @@ func matchBucket(list, t string, ip net.IP, prog string) bool {
 }
 
 func bucketHasProg(list, prog string) bool {
-	for _, l := range splitLines(list) {
+	for _, l := range processInputLines(list) {
 		if r, ok := bucketEntry(l, "DIRECT"); ok && strings.HasPrefix(r, "PROCESS-NAME,") &&
 			strings.EqualFold(strings.Split(r, ",")[1], prog) {
 			return true
@@ -596,6 +596,12 @@ func ExplainRoutePreview(target, program string, draft *VPNRuleExpectation) (Exp
 	if draft == nil {
 		return current, nil, nil
 	}
+	if err := ValidateProcessBuckets(draft.Buckets); err != nil {
+		return current, nil, err
+	}
+	if err := ValidateProcessBuckets(draft.Off); err != nil {
+		return current, nil, err
+	}
 	c.VPN.Buckets, _ = validateBuckets(draft.Buckets)
 	c.VPN.BucketsOff = validateBucketsOff(c.VPN.Buckets, draft.Off)
 	preview := explainRouteConfig(c, snap, target, program)
@@ -624,6 +630,10 @@ func explainRouteConfig(c Config, snap ForeignSnapshot, target, program string) 
 	}
 	if c.mode() == "mixomo" {
 		r.Route, r.Reason = "по правилам Mixomo", "используется своя конфигурация mihomo — смотрите её правила"
+		return r
+	}
+	if err := validateProcessConfig(c); err != nil {
+		r.Route, r.Reason = "ошибка", err.Error()
 		return r
 	}
 	if t != "" && matchCustom(c.Exclude, t, ip) {

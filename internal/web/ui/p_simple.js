@@ -24,7 +24,7 @@ const simpleRouteLimits = new Map();
 
 function simpleRouteGroups(bucket) { return routeCategoryGroups(simpleRouteState?.[bucket] || []); }
 function simpleRouteRow(bucket, entry, i, editor='simple') {
-    const app = /\.exe$/i.test(entry.text);
+    const app = ZMRoutePresets.isProcess(entry.text);
     return `<article class="zm-simple-entry ${entry.on ? '' : 'is-off'}" data-route-entry="1" data-bucket="${bucket}" data-i="${i}" data-route-key="${esc(entry.text)}">
       <button type="button" class="route-drag-handle" data-route-handle title="Перетащите правило или используйте стрелки влево и вправо" aria-label="Переместить ${esc(entry.text)}: стрелки влево и вправо">${ZMRoutePresets.icon('grip')}</button>
       <button type="button" class="zm-simple-entry-icon route-state-toggle" data-act="${editor==='vpn'?'vpnRouteToggle':'simpleRouteToggle'}" data-bucket="${bucket}" data-i="${i}" aria-pressed="${!!entry.on}" title="${entry.on?'Отключить правило':'Включить правило'}">${ZMRoutePresets.icon(app ? 'app' : 'globe')}</button>
@@ -127,7 +127,7 @@ function simpleFlatRules() {
   const visible=items.filter(({entry,bucket})=>(!simpleFilterRoute||bucket===simpleFilterRoute)&&
     (!key||[entry.text,routeDisplayName(entry.text),simpleRulePack(entry.text)?.title,simpleRulePack(entry.text)?.categoryTitle].some(x=>x!=null&&String(x).toLowerCase().includes(key))));
   const rows=visible.slice(0,simpleFlatLimit).map(({entry,bucket,i})=>{
-    const app=/\.exe$/i.test(entry.text), alias=routeDisplayName(entry.text);
+    const app=ZMRoutePresets.isProcess(entry.text), alias=routeDisplayName(entry.text);
     const html = '<article class="zm-flat-rule'+(entry.on?'':' is-off')+'" data-flat-route="'+bucket+'" data-flat-key="'+esc(entry.text)+'">'+
       '<button type="button" class="zm-flat-icon route-state-toggle" data-act="simpleRouteToggle" data-bucket="'+bucket+'" data-i="'+i+'" aria-pressed="'+!!entry.on+'" aria-label="'+(entry.on?'Выключить ':'Включить ')+esc(entry.text)+'" title="'+(entry.on?'Выключить правило':'Включить правило')+'" '+(simpleApplying?'disabled':'')+'>'+ZMRoutePresets.icon(app?'app':'globe')+'</button>'+
       '<span class="zm-flat-label"><b>'+esc(alias)+'</b><small>'+esc(alias===entry.text?(app?'Приложение':'Сайт или адрес'):entry.text)+(entry.on?'':' · Выключено')+'</small></span>'+
@@ -227,7 +227,7 @@ function simpleMapHTML(st) {
   if (!simpleRouteState) simpleRouteState = ZMRoutePresets.parseBuckets(st.buckets || {}, st.buckets_off || {});
   let warnings = st.bucket_warnings && st.bucket_warnings.length
     ? notice('warn', st.bucket_warnings.map(esc).join('<br>')) : '';
-  if ((simpleRouteState.zapret || []).some(entry => /\.exe$/i.test(entry.text))) {
+  if ((simpleRouteState.zapret || []).some(entry => ZMRoutePresets.isProcess(entry.text))) {
     warnings += notice('warn', 'Маршрут Zapret не гарантирует выборочную обработку отдельной программы по .exe. Для приложений используйте маршруты «Через VPN» или «Напрямую».');
   }
   const states = routeFlowStates(st);
@@ -324,7 +324,7 @@ function presetRuleMembership() {
   for(const route of Object.keys(simpleDestinations)){
     for(const rule of buckets[route]){
       const target=ZMRoutePresets.normalizeDomain(rule.text);
-      if(!target||(route==='zapret'&&/\.exe$/i.test(target)))continue;
+      if(!target||(route==='zapret'&&ZMRoutePresets.isProcess(target)))continue;
       if(!membership.has(target))membership.set(target,{active:new Set(),disabled:new Set()});
       membership.get(target)[rule.on?'active':'disabled'].add(route);
     }
@@ -761,26 +761,25 @@ ZM.page('simple', {
   },
   async placeEntry(fromBucket,index,toBucket,at,after=false) {
     if(!simpleRouteState || simpleApplying || !Object.hasOwn(simpleLaneMeta,fromBucket) || !Object.hasOwn(simpleLaneMeta,toBucket))return;
-    if(toBucket==='zapret' && /\.exe$/i.test(simpleRouteState[fromBucket][index]?.text || '')) {
+    if(toBucket==='zapret' && ZMRoutePresets.isProcess(simpleRouteState[fromBucket][index]?.text || '')) {
       ZM.toast('Для приложения выберите VPN или прямой маршрут','err');return;
     }
     if(at===null && fromBucket!==toBucket)return this.moveEntry(fromBucket,index,toBucket);
     if(!Number.isInteger(at) || at===index && fromBucket===toBucket)return;
-    const next=JSON.parse(JSON.stringify(simpleRouteState));
-    if(!next[fromBucket][index] || !next[toBucket][at])return;
-    const anchor=next[toBucket][at];
-    const [entry]=next[fromBucket].splice(index,1);
-    const position=next[toBucket].indexOf(anchor)+(after?1:0);
-    next[toBucket].splice(position,0,entry);
+    const next=ZMRoutePresets.placeEntry(simpleRouteState,fromBucket,index,toBucket,at,after);
+    if(!next)return;
     if(simpleBucketsMatch({buckets:ZMRoutePresets.serializeBuckets(simpleRouteState).buckets,
       buckets_off:ZMRoutePresets.serializeBuckets(simpleRouteState).off},ZMRoutePresets.serializeBuckets(next)))return;
     await simpleCommit(next,fromBucket===toBucket?'Изменение порядка':'Перенос маршрута');
   },
   async moveEntry(fromBucket, index, toBucket) {
     if (!simpleRouteState || simpleApplying || fromBucket === toBucket || !Object.hasOwn(simpleLaneMeta,fromBucket) || !Object.hasOwn(simpleLaneMeta,toBucket) || !Number.isInteger(index) || index<0 || index>=simpleRouteState[fromBucket].length) return;
-    const next = JSON.parse(JSON.stringify(simpleRouteState));
-    const [entry] = next[fromBucket].splice(index, 1);
-    if (entry) next[toBucket].push(entry);
+    const entry=simpleRouteState[fromBucket][index];
+    if(toBucket==='zapret' && ZMRoutePresets.isProcess(entry.text)) {
+      ZM.toast('Для приложения выберите VPN или прямой маршрут','err');return;
+    }
+    const next=ZMRoutePresets.placeEntry(simpleRouteState,fromBucket,index,toBucket);
+    if(!next)return;
     if(await simpleCommit(next, 'Перенос маршрута') && ZM.cur==='simple'){
       const i=simpleRouteState[toBucket].findIndex(x=>routeKey(x.text)===routeKey(entry.text));
       const group=simpleRouteGroups(toBucket).find(g=>g.entries.some(e=>e.i===i));
@@ -817,7 +816,7 @@ ZM.page('simple', {
       el.value=from;el.dispatchEvent(new Event('input',{bubbles:true}));
       if(simpleApplying||!Object.hasOwn(simpleDestinations,from)||!Object.hasOwn(simpleDestinations,to)||from===to||!Number.isInteger(index))return;
       const source=simpleRouteState, entry=source?.[from]?.[index], baseline=simpleRulesSnapshot(simpleStatus);
-      if(!entry||!baseline||(to==='zapret'&&/\.exe$/i.test(entry.text)))return;
+      if(!entry||!baseline||(to==='zapret'&&ZMRoutePresets.isProcess(entry.text)))return;
       const packed=ZMRoutePresets.serializeBuckets(source);
       if(!simpleBucketsMatch({buckets:baseline.buckets,buckets_off:baseline.off},packed)) {
         ZM.toast('Правила изменились. Обновляю список.','err');await simpleRefresh().catch(()=>{});return;
@@ -961,7 +960,7 @@ ZM.page('simple', {
       if (!text) { ZM.toast('Введите адрес сайта или выберите программу', 'err'); return; }
       const source = routeListSource();
       if (!source) return;
-      if (target === 'zapret' && /\.exe$/i.test(text)) { ZM.toast('Для приложения выберите VPN или прямой маршрут', 'err'); return; }
+      if (target === 'zapret' && ZMRoutePresets.isProcess(text)) { ZM.toast('Для приложения выберите VPN или прямой маршрут', 'err'); return; }
       const next = ZMRoutePresets.moveDomains(source, target, [text]);
       ZM.closeModal();
       await saveSharedRouteState(next, 'Добавление маршрута');

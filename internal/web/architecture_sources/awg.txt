@@ -178,7 +178,7 @@ func tunnels(readHandshake func(string) int64) []Tunnel {
 			t = Tunnel{Name: name, Warp: name == WarpName, ConfigError: t.ConfigError}
 		}
 		t.FullRoute = strings.Contains(t.Allowed, "0.0.0.0/0")
-		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devUp[name])
+		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devTunnelRunning(name))
 		if t.Running {
 			t.Handshake = readHandshake(name)
 		}
@@ -187,7 +187,12 @@ func tunnels(readHandshake func(string) int64) []Tunnel {
 	return out
 }
 
-var devUp = map[string]bool{}
+var devUp sync.Map
+
+func devTunnelRunning(name string) bool {
+	v, _ := devUp.Load(name)
+	return v == true
+}
 
 func handshake(name string) int64 {
 	exe := awgExe()
@@ -310,7 +315,7 @@ func startLocked(name string) (retErr error) {
 		return fmt.Errorf("туннель не найден")
 	}
 	if app.Dev {
-		devUp[name] = true
+		devUp.Store(name, true)
 		return nil
 	}
 	exe := clientExe()
@@ -337,7 +342,7 @@ func stopLocked(name string) (retErr error) {
 	statusHandshakes.forget(name)
 	defer statusHandshakes.forget(name)
 	if app.Dev {
-		devUp[name] = false
+		devUp.Delete(name)
 		return nil
 	}
 	exe := clientExe()
@@ -428,6 +433,9 @@ func genKey() (priv, pub string, err error) {
 
 // Register gets a free WARP account from Cloudflare (or the community relay) — _awg_cf_register.
 func Register(ctx context.Context, say func(string, ...any)) (*Keys, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	priv, pub, err := genKey()
 	if err != nil {
 		return nil, err
@@ -435,6 +443,9 @@ func Register(ctx context.Context, say func(string, ...any)) (*Keys, error) {
 	dead := map[string]bool{}
 	cl := &http.Client{Timeout: 25 * time.Second}
 	for _, api := range apis {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		host := strings.SplitN(strings.TrimPrefix(api, "https://"), "/", 2)[0]
 		if dead[host] {
 			continue
@@ -447,6 +458,9 @@ func Register(ctx context.Context, say func(string, ...any)) (*Keys, error) {
 		req.Header.Set("CF-Client-Version", cfVer)
 		resp, err := cl.Do(req)
 		if err != nil {
+			if cancelled := ctx.Err(); cancelled != nil {
+				return nil, cancelled
+			}
 			say("   %s: нет связи", host)
 			dead[host] = true
 			continue
@@ -480,6 +494,9 @@ func Register(ctx context.Context, say func(string, ...any)) (*Keys, error) {
 			say("   %s: в ответе нет ключа сервера", host)
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if r.ID != "" && r.Token != "" {
 			req, _ := http.NewRequestWithContext(ctx, "PATCH", api+"/"+r.ID, bytes.NewReader([]byte(`{"warp_enabled":true}`)))
 			req.Header.Set("Content-Type", "application/json")
@@ -494,6 +511,9 @@ func Register(ctx context.Context, say func(string, ...any)) (*Keys, error) {
 					continue
 				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		say("   ключи выданы (%s)", host)
 		return &Keys{Priv: priv, Pub: pub, Peer: r.Config.Peers[0].PublicKey, V4: r.Config.Interface.Addresses.V4, V6: r.Config.Interface.Addresses.V6}, nil
@@ -626,77 +646,94 @@ func keysFromConf(c string) *Keys {
 	return k
 }
 
+// probeHandshakeFresh checks the observation used by manual endpoint probing.
+func probeHandshakeFresh(current, previous int64, start, now time.Time) bool {
+	return current > 0 && current > previous && current >= start.Unix() && current <= now.Unix()
+}
+
 // GenerateWarp creates/refreshes WARP.conf and (optionally) probes endpoints by bringing the
 // tunnel up and waiting for a handshake (_awg_try).
 func GenerateWarp(j *app.Job, o WarpOpts) error {
 	defer lockTunnel(WarpName)()
-	oldConf := app.ReadText(WarpConf())
-	wasRunning := osx.ServiceState(serviceName(WarpName)) == "running"
 	if o.I1 == "" {
 		o.I1 = "quic"
 	}
-	k := keysFromConf(app.ReadText(WarpConf()))
+	if err := j.Ctx().Err(); err != nil {
+		return err
+	}
+	original, err := readWarpFile(WarpConf())
+	if err != nil {
+		return fmt.Errorf("чтение WARP.conf: %w", err)
+	}
+	eps := []string{o.Endpoint}
+	if o.Endpoint == "" || o.Endpoint == "auto" {
+		eps = Endpoints
+	}
+	for _, ep := range eps {
+		host, port, e := net.SplitHostPort(ep)
+		n, pe := strconv.Atoi(port)
+		if e != nil || pe != nil || host == "" || n < 1 || n > 65535 || strings.ContainsAny(host, " \r\n\t#;") {
+			return fmt.Errorf("недопустимая точка входа WARP (ожидается адрес:порт)")
+		}
+	}
+	probe := len(eps) > 1 && ClientInstalled() && !app.Dev
+	ops, err := warpTrialBackend(original, j.Say)
+	if err != nil {
+		return fmt.Errorf("подготовка приватных файлов WARP: %w", err)
+	}
+	state, err := ops.state()
+	if err != nil {
+		return fmt.Errorf("чтение состояния WARP: %w", err)
+	}
+	if state != "running" && state != "absent" {
+		return fmt.Errorf("служба в состоянии %s — безопасный автоподбор не начат", state)
+	}
+	if state == "running" && (!validWarpConf(original.data) || clientExe() == "") {
+		return fmt.Errorf("исходная конфигурация или клиент отсутствует; безопасный откат невозможен")
+	}
+	if (probe || state == "running") && app.S().DirectAll {
+		return app.ErrDirectAll
+	}
+	k := keysFromConf(string(original.data))
 	if k == nil || o.NewKeys {
 		j.Say("==> Получаем ключи WARP")
-		var err error
 		if k, err = Register(j.Ctx(), j.Say); err != nil {
 			return err
 		}
 	} else {
 		j.Say("==> Ключи WARP уже есть — оставляем их")
 	}
+	if err = j.Ctx().Err(); err != nil {
+		return err
+	}
+	if k == nil || k.Priv == "" || k.Peer == "" {
+		return fmt.Errorf("некорректные ключи WARP")
+	}
 	i1, i2 := I1(o.I1), ""
 	if o.I1 == "sip" {
 		i1, i2 = sipPair()
 		j.Say("==> Маскировка SIP: пара пакетов INVITE/100 Trying, RandomTrailers и DisableCookies (старые версии AmneziaWG эти параметры просто пропустят)")
 	}
-	eps := []string{o.Endpoint}
-	if o.Endpoint == "" || o.Endpoint == "auto" {
-		eps = Endpoints
+	currentState, e := ops.state()
+	if e != nil {
+		return fmt.Errorf("чтение состояния WARP после подготовки: %w", e)
 	}
-	probe := len(eps) > 1 && ClientInstalled() && !app.Dev
-	for idx, ep := range eps {
-		if j.Stopped() {
-			break
-		}
-		if err := saveConfLocked(WarpName, warpConfText(k, ep, i1, i2, o.Full)); err != nil {
-			return err
-		}
-		if !probe {
-			j.Say("==> WARP.conf сохранён (точка входа %s)", ep)
-			break
-		}
-		j.Say("==> [%d/%d] Пробуем %s", idx+1, len(eps), ep)
-		if err := startLocked(WarpName); err != nil {
-			j.Say("   !! %v", err)
-			continue
-		}
-		ok := false
-		for i := 0; i < 10 && !j.Stopped(); i++ {
-			time.Sleep(time.Second)
-			if handshake(WarpName) > 0 {
-				ok = true
-				break
-			}
-		}
-		if ok {
-			j.Say("   ✓ рукопожатие есть — используем %s", ep)
-			return nil
-		}
-		j.Say("   нет рукопожатия")
-		_ = stopLocked(WarpName)
+	if currentState != state {
+		return fmt.Errorf("состояние службы изменилось во время подготовки; повторите операцию")
+	}
+
+	ep, err := runWarpTrial(j.Ctx(), original, eps, func(ep string) []byte {
+		conf := strings.ReplaceAll(warpConfText(k, ep, i1, i2, o.Full), "\r", "")
+		return []byte(strings.ReplaceAll(strings.TrimSpace(conf), "\n", "\r\n") + "\r\n")
+	}, probe, ops)
+	if err != nil {
+		return err
 	}
 	if probe {
-		// Restore the previous config/state, not a fresh guess.
-		if oldConf != "" {
-			_ = saveConfLocked(WarpName, oldConf)
-			if wasRunning && osx.ServiceState(serviceName(WarpName)) != "running" {
-				_ = startLocked(WarpName)
-			}
-		} else {
-			_ = saveConfLocked(WarpName, warpConfText(k, Endpoints[0], i1, i2, o.Full))
-		}
-		return fmt.Errorf("ни одна точка входа WARP не ответила — провайдер, вероятно, блокирует WARP; попробуйте другой вариант маскировки I1")
+		j.Say("   ✓ новое рукопожатие — используем %s", ep)
+	} else {
+		j.Say("==> WARP.conf сохранён (точка входа %s)", ep)
+
 	}
 	return nil
 }

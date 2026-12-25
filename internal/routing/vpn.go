@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/zapretmanager/zmwin/internal/app"
 	"github.com/zapretmanager/zmwin/internal/osx"
@@ -1297,6 +1298,62 @@ func lastPing() (map[string]int, int64) {
 
 // ---------------- buckets (простая маршрутизация) ----------------
 
+// processSelector accepts a Windows executable basename that fits exactly
+// one Mihomo comma-delimited PROCESS-NAME field. A comma in a directory is
+// harmless because only the basename is emitted. Never build an ambiguous
+// rule or silently reinterpret an embedded control character.
+func processSelector(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	if strings.IndexFunc(line, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	base := bucketBase(line)
+	if !strings.HasSuffix(strings.ToLower(base), ".exe") || len(base) <= len(".exe") || strings.TrimSpace(base[:len(base)-4]) == "" || strings.Contains(line, "://") || strings.ContainsAny(base, `,<>:"|?*`) {
+		return "", false
+	}
+	return base, true
+}
+
+// processInputLines differs from splitLines only in preserving embedded CRs
+// for validation. A normal CRLF delimiter and blank/comment lines are safe.
+func processInputLines(list string) []string {
+	var result []string
+	for _, line := range strings.Split(list, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			result = append(result, line)
+		}
+	}
+	return result
+}
+
+// ValidateProcessBuckets rejects malformed executable rules before a save
+// or generation. Unlike ordinary unknown domain warnings, silently dropping
+// a protected process selector could change its route to DIRECT.
+func ValidateProcessBuckets(b VPNBuckets) error {
+	for _, bucket := range []struct{ title, list string }{
+		{"Через VPN", b.VPN}, {"Напрямую", b.Direct}, {"Через Zapret", b.Zapret},
+	} {
+		for _, line := range processInputLines(bucket.list) {
+			if strings.HasSuffix(strings.ToLower(bucketBase(line)), ".exe") {
+				if _, ok := processSelector(line); !ok {
+					return fmt.Errorf("неподдерживаемое имя программы в списке «%s»: %q; PROCESS-NAME не допускает запятые, управляющие или недопустимые символы в имени .exe", bucket.title, bucketBase(line))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateProcessConfig also validates the off-list. Explicit direct mode
+// ignores these stored rules, but applying them later must reject ambiguity.
+func validateProcessConfig(c Config) error {
+	if err := ValidateProcessBuckets(c.VPN.Buckets); err != nil {
+		return err
+	}
+	return ValidateProcessBuckets(c.VPN.BucketsOff)
+}
+
 // bucketEntry classifies one bucket line into a mihomo rule.
 // Returns ("", false) for lines that are neither a domain, an address
 // nor a program.
@@ -1305,9 +1362,9 @@ func bucketEntry(line, target string) (string, bool) {
 	if l == "" {
 		return "", false
 	}
-	if base := bucketBase(l); strings.HasSuffix(strings.ToLower(base), ".exe") {
-		if strings.TrimSpace(base[:len(base)-4]) == "" || strings.Contains(l, "://") ||
-			strings.ContainsAny(base, ",:\"<>|?*\x00\r\n\t") {
+	if strings.HasSuffix(strings.ToLower(bucketBase(l)), ".exe") {
+		base, ok := processSelector(l)
+		if !ok {
 			return "", false
 		}
 		return "PROCESS-NAME," + base + "," + target, true
@@ -1340,7 +1397,7 @@ func bucketEntry(line, target string) (string, bool) {
 // bucketRules compiles a bucket list into rules (generation side: invalid
 // lines are skipped — the save path reports them to the user).
 func bucketRules(list, target string) (rules []string, hasProc bool) {
-	for _, l := range splitLines(list) {
+	for _, l := range processInputLines(list) {
 		if r, ok := bucketEntry(l, target); ok {
 			rules = append(rules, r)
 			if strings.HasPrefix(r, "PROCESS-NAME,") {
@@ -1351,9 +1408,19 @@ func bucketRules(list, target string) (rules []string, hasProc bool) {
 	return
 }
 
-// bucketOffKeys normalizes an off-list into a lookup set: entries
-// match by trimmed, case-folded line text (domains are case-folded by
-// normDomain at rule time, program names compare EqualFold too).
+// bucketIdentity agrees with the effective PROCESS-NAME selector for
+// explicit edits. Do not reinterpret a loaded legacy policy automatically:
+// a VPN alias may still be active and must not silently become DIRECT.
+func bucketIdentity(line string) string {
+	line = strings.TrimSpace(line)
+	if strings.HasSuffix(strings.ToLower(bucketBase(line)), ".exe") {
+		return strings.ToLower(bucketBase(line))
+	}
+	return strings.ToLower(line)
+}
+
+// bucketOffKeys matches the persisted text. Explicit save expands process aliases
+// in validateBucketsOff; old configurations retain their effective routes.
 func bucketOffKeys(off string) map[string]bool {
 	m := map[string]bool{}
 	for _, l := range splitLines(off) {
@@ -1397,17 +1464,22 @@ func validateBucketsOff(b, off VPNBuckets) VPNBuckets {
 		if strings.TrimSpace(offList) == "" {
 			return ""
 		}
-		byKey := map[string]string{}
+		// A newly saved off-state applies to all equivalent process names.
+		// Expand to exact stored spellings to preserve legacy load semantics.
+		byKey := map[string][]string{}
 		for _, l := range splitLines(list) {
-			byKey[strings.ToLower(strings.TrimSpace(l))] = strings.TrimSpace(l)
+			key := bucketIdentity(l)
+			byKey[key] = append(byKey[key], strings.TrimSpace(l))
 		}
 		var keep []string
 		seen := map[string]bool{}
 		for _, l := range splitLines(offList) {
-			k := strings.ToLower(strings.TrimSpace(l))
-			if main, ok := byKey[k]; ok && !seen[k] {
-				keep = append(keep, main)
-				seen[k] = true
+			for _, main := range byKey[bucketIdentity(l)] {
+				key := strings.ToLower(main)
+				if !seen[key] {
+					keep = append(keep, main)
+					seen[key] = true
+				}
 			}
 		}
 		return strings.Join(keep, "\n")
@@ -1423,7 +1495,7 @@ func validateBucketsOff(b, off VPNBuckets) VPNBuckets {
 func validateBuckets(b VPNBuckets) (VPNBuckets, []string) {
 	clean := func(list string) string {
 		var keep []string
-		for _, l := range splitLines(list) {
+		for _, l := range processInputLines(list) {
 			if _, ok := bucketEntry(l, "DIRECT"); ok {
 				keep = append(keep, strings.TrimSpace(l))
 			}
@@ -1435,7 +1507,7 @@ func validateBuckets(b VPNBuckets) (VPNBuckets, []string) {
 		title string
 		list  string
 	}{{"Через VPN", b.VPN}, {"Напрямую", b.Direct}, {"Через Zapret", b.Zapret}} {
-		for _, l := range splitLines(pair.list) {
+		for _, l := range processInputLines(pair.list) {
 			if _, ok := bucketEntry(l, "DIRECT"); !ok {
 				warnings = append(warnings, fmt.Sprintf("«%s» в списке «%s» — не похоже на сайт, адрес или программу, пропущено", l, pair.title))
 			}
@@ -1484,6 +1556,13 @@ func VPNSetBuckets(ctx context.Context, b, off VPNBuckets) error {
 }
 
 func VPNSetBucketsChecked(ctx context.Context, b, off VPNBuckets, expected *VPNRuleExpectation) error {
+	if err := ValidateProcessBuckets(b); err != nil {
+		return err
+	}
+	if err := ValidateProcessBuckets(off); err != nil {
+		return err
+	}
+
 	clean, warnings := validateBuckets(b)
 	mu.Lock()
 	c := Load()

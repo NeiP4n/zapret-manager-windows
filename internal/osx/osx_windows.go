@@ -288,27 +288,39 @@ func ServiceRemove() error {
 
 // ServiceState reports another (foreign) service's state, e.g. Flowseal's "zapret" or "WinDivert".
 func ServiceState(name string) string {
+	state, _ := ServiceStateChecked(name)
+	if state == "absent" {
+		return ""
+	}
+	return state
+}
+
+// ServiceStateChecked distinguishes a missing service from a failed SCM query.
+func ServiceStateChecked(name string) (string, error) {
 	m, err := mgr.Connect()
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return "absent", nil
+	}
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer s.Close()
 	st, err := s.Query()
 	if err != nil {
-		return "unknown"
+		return "unknown", err
 	}
 	switch st.State {
 	case windows.SERVICE_RUNNING:
-		return "running"
+		return "running", nil
 	case windows.SERVICE_STOPPED:
-		return "stopped"
+		return "stopped", nil
 	}
-	return fmt.Sprint(st.State)
+	return fmt.Sprint(st.State), nil
 }
 
 // UnloadWinDivert stops the kernel driver service after all users exit, so a new version can load.

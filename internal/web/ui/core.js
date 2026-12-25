@@ -1095,7 +1095,7 @@ function routeCategoryGroups(entries) {
   const groups = new Map();
   entries.forEach((entry, i) => {
     const meta = (typeof customRouteMeta==="function" ? customRouteMeta(entry.text) : null) || ZMRoutePresets.classifyTarget(entry.text) ||
-      (/\.exe$/i.test(entry.text) ? {id:'custom-apps',title:'Приложения'} : {id:'custom-sites',title:'Свои сайты и адреса'});
+      (ZMRoutePresets.isProcess(entry.text) ? {id:'custom-apps',title:'Приложения'} : {id:'custom-sites',title:'Свои сайты и адреса'});
     if (!groups.has(meta.id)) groups.set(meta.id, {...meta, entries:[]});
     groups.get(meta.id).entries.push({entry,i});
   });

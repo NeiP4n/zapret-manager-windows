@@ -382,17 +382,30 @@ const ZMStartup = (() => {
  async function ready(manager) {
   if(!started||opening||!manager.dash||!screen())return;
   opening=true;
-  clearTimeout(timer);
-  const retry=document.getElementById('startup-retry');if(retry)retry.hidden=true;
+  const retry=document.getElementById('startup-retry');
+  // A status response is not a completed navigation. Keep the watchdog
+  // (and an already visible reload button) until the workspace is open.
   message('Открываем панель…');
-  const onboard=manager.dash.onboarding_pending;
-  if(!onboard)await manager.go(location.hash.slice(1)||'dash');
-  const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if(!reduced)await wait(Math.max(0,1100-performance.now()));
-  const el=screen();if(!el)return;
-  if(onboard)UIModeOnboarding.open();
-  el.classList.add('done');
-  if(reduced)el.remove();else setTimeout(()=>el.remove(),750);
+  try {
+   const onboard=manager.dash.onboarding_pending;
+   if(!onboard)await manager.go(location.hash.slice(1)||'dash');
+   const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+   if(!reduced)await wait(Math.max(0,1100-performance.now()));
+   const el=screen();if(!el){clearTimeout(timer);return;}
+   if(onboard)UIModeOnboarding.open();
+   el.classList.add('done');
+   clearTimeout(timer);
+   if(retry)retry.hidden=true;
+   if(reduced)el.remove();else setTimeout(()=>el.remove(),750);
+  } catch {
+   // A later poll can try again after a rejected render. Do not start a
+   // concurrent render while the first one is pending; the watchdog
+   // exposes the existing explicit reload action if it never settles.
+   opening=false;
+   clearTimeout(timer);
+   message('Не удалось открыть панель. Повторите попытку.');
+   if(retry)retry.hidden=false;
+  }
  }
  return {start,ready};
 })();

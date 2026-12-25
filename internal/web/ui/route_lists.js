@@ -71,7 +71,7 @@ async function commitRouteList(){
   if(entries.some(x=>/\s/.test(x))){ZM.toast('Каждое правило должно быть отдельным адресом или именем .exe','err');return;}
   const known=new Set(Object.values(source).flat().map(r=>routeKey(r.text)));
   const added=entries.filter(x=>!known.has(x));
-  if(route==='zapret'&&added.some(x=>/\.exe$/i.test(x))){ZM.toast('Для приложений выберите VPN или прямой маршрут','err');return;}
+  if(route==='zapret'&&added.some(x=>ZMRoutePresets.isProcess(x))){ZM.toast('Для приложений выберите VPN или прямой маршрут','err');return;}
   const next=added.length?ZMRoutePresets.moveDomains(source,route,added):source;
   if(added.length){
     if(ZM.cur==='simple'){if(!await simpleCommit(next,'Добавление правил списка'))return;}

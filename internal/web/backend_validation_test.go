@@ -98,3 +98,32 @@ func TestBackendVPNBucketsOptionalOffCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestBackendRejectUnsafeProcessBeforeJob(t *testing.T) {
+	for _, body := range []string{
+		`{"buckets":{"vpn":"game,extra.exe"}}`,
+		`{"buckets":{"direct":"game\tname.exe"}}`,
+		`{"buckets":{"zapret":"game\u0000name.exe"}}`,
+		`{"buckets":{"vpn":"game.exe"},"off":{"vpn":"game,extra.exe"}}`,
+		`{"buckets":{"vpn":"game\rname.exe"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			var a Args
+			if err := json.Unmarshal([]byte(body), &a); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := decodeVPNBuckets(a); err == nil {
+				t.Fatal("unsafe selector accepted before job")
+			}
+		})
+	}
+}
+
+func TestBackendRejectUnsafeProcessRouteBeforeJob(t *testing.T) {
+	registerAll()
+	a := Args{"buckets": map[string]any{"vpn": "foo,bar.exe"}}
+	res, err := routes["vpn_buckets"](context.Background(), a)
+	if err == nil || res != nil || !strings.Contains(err.Error(), "PROCESS-NAME") {
+		t.Fatalf("invalid request scheduled: result=%v error=%v", res, err)
+	}
+}

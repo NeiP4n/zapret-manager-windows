@@ -34,6 +34,25 @@ func job(ctx context.Context, name, label string, fn func(j *app.Job) error) (an
 	return M{"job": name}, nil
 }
 
+// awgMutation starts a panel operation with the same guard as automatic repair.
+// A cancelled manual operation must never journal success.
+func awgMutation(ctx context.Context, label string, run func(*app.Job) error) (any, error) {
+	id, err := app.StartGroupedJobContext(ctx, awg.MutationJob, label, func(j *app.Job) error {
+		if err := j.Ctx().Err(); err != nil {
+			return err
+		}
+		j.Say("==> %s", label)
+		if err := run(j); err != nil {
+			return err
+		}
+		return j.Ctx().Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("«%s» уже выполняется — дождитесь окончания", label)
+	}
+	return M{"job": id}, nil
+}
+
 var once sync.Once
 
 func registerAll() {
@@ -892,35 +911,46 @@ func register() {
 	reg("awg_status", func(ctx context.Context, a Args) (any, error) { return awg.Status(), nil })
 	reg("awg_client", func(ctx context.Context, a Args) (any, error) {
 		if a.S("action") == "remove" {
-			return job(ctx, "awg_client", "Удаление AmneziaWG", awg.RemoveClient)
+			return awgMutation(ctx, "Удаление AmneziaWG", awg.RemoveClient)
 		}
-		return job(ctx, "awg_client", "Установка AmneziaWG", awg.InstallClient)
+		return awgMutation(ctx, "Установка AmneziaWG", awg.InstallClient)
 	})
 	reg("awg_conf_get", func(ctx context.Context, a Args) (any, error) {
 		c, err := awg.GetConf(a.S("name"))
 		return M{"content": c}, err
 	})
-	reg("awg_conf_set", func(ctx context.Context, a Args) (any, error) { return nil, awg.SaveConf(a.S("name"), a.S("content")) })
+	reg("awg_conf_set", func(ctx context.Context, a Args) (any, error) {
+		name, content := a.S("name"), a.S("content")
+		return awgMutation(ctx, "Сохранение туннеля AmneziaWG", func(j *app.Job) error {
+			return awg.SaveConf(name, content)
+		})
+	})
 	reg("awg_tunnel", func(ctx context.Context, a Args) (any, error) {
-		n := a.S("name")
-		switch a.S("action") {
-		case "start":
-			return nil, awg.Start(n)
-		case "stop":
-			return nil, awg.Stop(n)
+		n, action := a.S("name"), a.S("action")
+		var label string
+		var run func(*app.Job) error
+		switch action {
+		case "start", "stop":
+			label = "Остановка туннеля AmneziaWG"
+			if action == "start" {
+				label = "Запуск туннеля AmneziaWG"
+			}
+			run = func(j *app.Job) error { return awg.SetRunning(j.Ctx(), n, action == "start") }
 		case "delete":
-			return nil, awg.Delete(n)
-		case "full_on":
-			return nil, awg.SetFullRoute(n, true)
-		case "full_off":
-			return nil, awg.SetFullRoute(n, false)
+			label = "Удаление туннеля AmneziaWG"
+			run = func(j *app.Job) error { return awg.Delete(n) }
+		case "full_on", "full_off":
+			label = "Изменение маршрута AmneziaWG"
+			run = func(j *app.Job) error { return awg.SetFullRoute(n, action == "full_on") }
+		default:
+			return nil, fmt.Errorf("неизвестное действие")
 		}
-		return nil, fmt.Errorf("неизвестное действие")
+		return awgMutation(ctx, label, run)
 	})
 	reg("warp_generate", func(ctx context.Context, a Args) (any, error) {
 		var o awg.WarpOpts
 		_ = a.Into("opts", &o)
-		return job(ctx, "warp", "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
+		return awgMutation(ctx, "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
 	})
 	reg("awg_fix_set", func(ctx context.Context, a Args) (any, error) {
 		if err := awg.FixSetMode(a.S("mode")); err != nil {
@@ -1223,7 +1253,7 @@ func register() {
 
 // Decode both lists before starting a job: malformed data must never
 // be interpreted as an empty off-list (which would enable rules).
-func decodeVPNBuckets(a Args) (b, off routing.VPNBuckets, err error) {
+func decodeVPNBucketShape(a Args) (b, off routing.VPNBuckets, err error) {
 	for _, field := range []struct {
 		key string
 		dst *routing.VPNBuckets
@@ -1252,6 +1282,21 @@ func decodeVPNBuckets(a Args) (b, off routing.VPNBuckets, err error) {
 	return b, off, nil
 }
 
+// Decode new rules, not a read-only compare-and-swap snapshot.
+func decodeVPNBuckets(a Args) (b, off routing.VPNBuckets, err error) {
+	b, off, err = decodeVPNBucketShape(a)
+	if err != nil {
+		return b, off, err
+	}
+	if err := routing.ValidateProcessBuckets(b); err != nil {
+		return b, off, err
+	}
+	if err := routing.ValidateProcessBuckets(off); err != nil {
+		return b, off, err
+	}
+	return b, off, nil
+}
+
 func vpnRuleExpectation(a Args) (*routing.VPNRuleExpectation, error) {
 	raw, exists := a["expected"]
 	if !exists {
@@ -1272,7 +1317,7 @@ func vpnRuleExpectation(a Args) (*routing.VPNRuleExpectation, error) {
 			}
 		}
 	}
-	b, off, err := decodeVPNBuckets(Args(m))
+	b, off, err := decodeVPNBucketShape(Args(m))
 	if err != nil {
 		return nil, err
 	}

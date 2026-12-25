@@ -334,6 +334,11 @@ func managedVPNProcessProtection(c Config) bool {
 // Packet filters cannot distinguish a DIRECT PROCESS-NAME or a redir-host
 // TUN leg from the same real destination on the direct interface.
 func zapretPolicyConstraint(c Config) error {
+	if c.TrafficMode != TrafficModeDirect {
+		if err := validateProcessConfig(c); err != nil {
+			return err
+		}
+	}
 	bk := c.activeBuckets()
 	if hasProtectedProcess(bk) && !managedVPNProcessProtection(c) {
 		return fmt.Errorf("Zapret остановлен. Правила приложений (PROCESS-NAME) нельзя точно применить в winws. Проверьте %s в «VPN и маршруты». Для маршрута через VPN нужен управляемый Mihomo с fake-ip. Прямое исключение требует доменов или IP вместо правила приложения", protectedProcessDescription(bk))

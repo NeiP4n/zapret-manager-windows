@@ -290,11 +290,11 @@ ZM.page('awg', {
   },
   act: {
     client(b) { ZM.call('awg_client', { action: b.dataset.a }, { title: 'AmneziaWG', mode: 'auto' }); },
-    tun(b) { ZM.call('awg_tunnel', { name: b.dataset.n, action: b.dataset.a }, { ok: 'Готово' }); },
+    tun(b) { ZM.call('awg_tunnel', { name: b.dataset.n, action: b.dataset.a }, { title: b.dataset.a === 'start' ? 'Запуск AmneziaWG' : b.dataset.a === 'stop' ? 'Остановка AmneziaWG' : 'Изменение маршрута AmneziaWG', mode: 'auto', busy: b }); },
     fixset() { ZM.call('awg_fix_set', { mode: val('fixMode') }, { ok: 'Сохранено' }); },
     fixreset() { ZM.call('awg_fix_reset', {}, { ok: 'Попытки сброшены — проверка запущена' }); },
     fixtun(b) { ZM.call('awg_fix_skip', { name: b.dataset.n, off: !b.checked }, { ok: b.checked ? 'Автопочинка туннеля включена' : 'Автопочинка туннеля выключена' }); },
-    async del(b) { if (await ZM.confirm('Удалить туннель ' + b.dataset.n + '?', 'Конфигурация будет удалена.', 'Удалить', true)) ZM.call('awg_tunnel', { name: b.dataset.n, action: 'delete' }, { ok: 'Удалён' }); },
+    async del(b) { if (await ZM.confirm('Удалить туннель ' + b.dataset.n + '?', 'Конфигурация будет удалена.', 'Удалить', true)) ZM.call('awg_tunnel', { name: b.dataset.n, action: 'delete' }, { title: 'Удаление туннеля AmneziaWG', mode: 'auto', busy: b }); },
     async edit(b) {
       const nav=ZM.navigationEpoch,render=ZM.renderEpoch,name=b.dataset.n;
       const request=this.configRequest={};
@@ -318,7 +318,7 @@ ZM.page('awg', {
       if (x === 'no') return ZM.closeModal();
       const n = d.querySelector('#tn').value.trim(), c = d.querySelector('#tc').value;
       ZM.closeModal();
-      await ZM.call('awg_conf_set', { name: n, content: c }, { ok: 'Туннель сохранён' });
+      await ZM.call('awg_conf_set', { name: n, content: c }, { title: 'Сохранение туннеля AmneziaWG', mode: 'auto' });
     });
   },
 });
