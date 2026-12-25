@@ -11,6 +11,7 @@ import { runVisualRegressions } from './ui-visual-regressions.mjs';
 import { runVisualOverflowChecks } from './ui-visual-overflow.mjs';
 import { runGridFrameChecks } from './ui-grid-frame-regressions.mjs';
 import { checkResources } from './ui-resources-regression.mjs';
+import { checkFlatReorder, checkFlatReload, checkFlatKeyboardAndGeometry } from './ui-flat-reorder-regression.mjs';
 import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
 function fixture() {
@@ -987,54 +988,15 @@ try {
     })()`);
   }
   await rpc('Emulation.setDeviceMetricsOverride',{width:768,height:900,deviceScaleFactor:1,mobile:false});
-  await check('category order persists, keeps open rows and does not change routing payload', `(async()=>{
-    localStorage.removeItem(ROUTE_CATEGORY_ORDER_KEY);routeCategoryOrder={};
-    const original=ZM.api.bind(ZM),call=ZM.call.bind(ZM);
-    const values=['youtube.com','discord.com','custom.exe','unlisted.example'];
-    let writes=0;
-    ZM.call=async()=>{writes++;throw Error('category movement must not write routing');};
-    ZM.api=(cmd,args)=>cmd==='vpn_status'?Promise.resolve({installed:true,buckets:{vpn:values.join('\\n')},buckets_off:{vpn:'custom.exe'},nodes:[],subs:[]}):original(cmd,args);
-    try {
-      ZM.uiMode='simple';await ZM.go('simple');
-      const lane=document.querySelector('[data-route-lane=vpn]'),parent=lane.querySelector('.zm-simple-lane-entries');
-      const ids=()=>Array.from(parent.children).map(d=>d.dataset.categoryOrderId);
-      const initial=ids(),first=parent.children[0],second=parent.children[1],row=first.querySelector('[data-route-entry]');
-      const before=JSON.stringify(simpleRouteState);
-      if(!first.querySelector('[data-category-move="-1"]').disabled||!parent.lastElementChild.querySelector('[data-category-move="1"]').disabled)return 'boundary controls';
-      first.querySelector('[data-category-move="1"]').click();
-      if(ids()[0]!==initial[1]||ids()[1]!==initial[0]||!first.open||first.querySelector('[data-route-entry]')!==row)return 'move lost state';
-      if(JSON.stringify(simpleRouteState)!==before||writes)return 'routing payload changed';
-      const saved=JSON.parse(localStorage.getItem(ROUTE_CATEGORY_ORDER_KEY));
-      if(saved.vpn[0]!==initial[1]||saved.vpn[1]!==initial[0])return 'not persisted';
-      await ZM.go('vpn');
-      const advanced=Array.from(document.querySelectorAll('[data-vpn-rule-group][data-bucket=vpn]')).map(d=>d.dataset.categoryOrderId);
-      if(advanced.join(',')!==saved.vpn.join(','))return 'different editor order';
-      await ZM.go('simple');
-      const headers=Array.from(document.querySelectorAll('[data-route-lane=vpn] > .zm-simple-lane-entries > details > summary'));
-      const right=headers.map(h=>h.querySelector('.zm-category-count').getBoundingClientRect().right);
-      if(Math.max(...right)-Math.min(...right)>1)return 'counter alignment';
-      document.querySelector('[data-act=simplePresetOpen]').click();
-      const list=document.querySelector('.zm-preset-list'),a=list.children[0],b=list.children[1],choice=a.querySelector('[data-preset]');
-      choice.click();a.querySelector('[data-category-move="1"]').click();
-      if(list.children[0]!==b||list.children[1]!==a||!choice.checked||!a.open)return 'preset move lost choice';
-      ZM.closeModal();
-      return true;
-    }finally{ZM.api=original;ZM.call=call;}
-  })()`);
-  // Reload the actual file-backed SPA and verify it reads its saved ordering.
+  await diagnostic.run('flat category/bundle visual order and unchanged raw payload',()=>checkFlatReorder({evaluate}));
+  await diagnostic.run('flat reorder keyboard and geometry',()=>checkFlatKeyboardAndGeometry({rpc,evaluate}));
+  // Reload the actual file-backed SPA and verify both independent scopes.
   await rpc('Page.reload',{ignoreCache:true});
   for(let i=0;i<100;i++){
-    try {if(await evaluate("typeof ZM !== 'undefined' && !!ZM.cur && typeof routeCategoryOrder !== 'undefined'"))break;}catch{}
+    try {if(await evaluate("typeof ZM !== 'undefined' && !!ZM.cur && typeof simpleFlatOrder !== 'undefined'"))break;}catch{}
     await new Promise(r=>setTimeout(r,100));
   }
-  await check('category ordering restored after actual reload', `(()=>{
-    clearInterval(ZM.timer);
-    const saved=JSON.parse(localStorage.getItem(ROUTE_CATEGORY_ORDER_KEY));
-    if(!saved||!saved.vpn?.length||!saved.presets?.length)return 'missing storage';
-    const ok=JSON.stringify(routeCategoryOrder)===JSON.stringify(saved);
-    localStorage.removeItem(ROUTE_CATEGORY_ORDER_KEY);routeCategoryOrder={};
-    return ok;
-  })()`);
+  await diagnostic.run('flat category/bundle order reload and existing scope persistence',()=>checkFlatReload({evaluate}));
   await check('modal keyboard focus, escape, safe confirmation and replacement', `(async()=>{
     ZM.uiMode='advanced';await ZM.go('system');
     const trigger=document.querySelector('[data-act=conn]');trigger.focus();

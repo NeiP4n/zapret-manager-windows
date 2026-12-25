@@ -89,6 +89,67 @@ function simpleRulePack(text) {
 }
 const simpleFlatClosed = new Set();
 const simpleFlatHasFilter = () => !!(simpleFilterQuery.trim() || simpleFilterRoute);
+// A flat category spans all destinations, so its presentation order is
+// independent of the advanced per-bucket order and the preset picker.
+const SIMPLE_FLAT_ORDER_KEY = 'zm.simple-flat-order.v1';
+function simpleFlatOrderCatalog(scope) {
+  if(scope==='categories')return [...Object.keys(ZMRoutePresets.groups),'custom'];
+  if(typeof scope!=='string'||!scope.startsWith('bundle:'))return [];
+  const category=scope.slice(7);
+  if(!Object.hasOwn(ZMRoutePresets.groups,category))return [];
+  return [...new Set(ZMRoutePresets.groups[category].bundles||[])].filter(id=>Object.hasOwn(ZMRoutePresets.bundles,id));
+}
+function normalizeSimpleFlatOrder(scope,saved) {
+  const catalog=simpleFlatOrderCatalog(scope),valid=new Set(catalog);
+  const order=[...new Set((Array.isArray(saved)?saved:[]).filter(id=>typeof id==='string'&&valid.has(id)))];
+  return [...order,...catalog.filter(id=>!order.includes(id))];
+}
+function readSimpleFlatOrder(saved) {
+  const result={};
+  if(!saved||typeof saved!=='object'||Array.isArray(saved))return result;
+  for(const scope of ['categories',...Object.keys(ZMRoutePresets.groups).map(id=>'bundle:'+id)])
+    if(Object.hasOwn(saved,scope)&&Array.isArray(saved[scope]))result[scope]=normalizeSimpleFlatOrder(scope,saved[scope]);
+  return result;
+}
+let simpleFlatOrder={};
+try { simpleFlatOrder=readSimpleFlatOrder(JSON.parse(localStorage.getItem(SIMPLE_FLAT_ORDER_KEY)||'{}')); }
+catch (_) { /* storage unavailable: retain visual order in memory */ }
+function simpleFlatOrderFor(scope) { return normalizeSimpleFlatOrder(scope,simpleFlatOrder[scope]); }
+function simpleFlatSwappedOrder(scope,id,otherId) {
+  const order=simpleFlatOrderFor(scope),i=order.indexOf(id),j=order.indexOf(otherId);
+  if(i<0||j<0||i===j)return null;
+  [order[i],order[j]]=[order[j],order[i]];
+  return order;
+}
+function moveSimpleFlatGroup(button) {
+  if(simpleApplying||simpleFlatHasFilter()||ZM.cur!=='simple'||button.disabled||!button.isConnected)return;
+  const details=button.closest('details[data-flat-order-scope]'),rows=document.getElementById('simple-exceptions-rows');
+  if(!details||!rows?.contains(details)||!details.querySelector(':scope > summary')?.contains(button))return;
+  const scope=details.dataset.flatOrderScope,id=details.dataset.flatOrderId,parent=details.parentElement;
+  const category=parent.closest('details[data-flat-category]');
+  if(scope==='categories' ? parent!==rows||details.dataset.flatCategory!==id
+      : parent!==category?.querySelector(':scope > .zm-flat-group-body')||scope!=='bundle:'+category?.dataset.flatCategory||details.dataset.flatBundle!==id)return;
+  const direction=Number(button.dataset.direction);
+  if(direction!==-1&&direction!==1)return;
+  const items=Array.from(parent.children).filter(el=>el.dataset.flatOrderScope===scope);
+  const from=items.indexOf(details),to=from+direction;
+  if(from<0||to<0||to>=items.length)return;
+  const other=items[to],next=simpleFlatSwappedOrder(scope,id,other.dataset.flatOrderId);
+  if(!next)return;
+  simpleFlatOrder[scope]=next;
+  try { localStorage.setItem(SIMPLE_FLAT_ORDER_KEY,JSON.stringify(simpleFlatOrder)); }
+  catch (_) { ZM.toast('Порядок изменён, но браузер не разрешил сохранить его','err'); }
+  // Existing node movement preserves expansion, selectors, raw indices
+  // and focus. Hidden categories keep their catalog slots in storage.
+  if(direction<0)parent.insertBefore(details,other);else parent.insertBefore(details,other.nextSibling);
+  const reordered=Array.from(parent.children).filter(el=>el.dataset.flatOrderScope===scope);
+  reordered.forEach((el,k)=>{
+    el.querySelector(':scope > summary [data-act="simpleFlatMove"][data-direction="-1"]').disabled=k===0;
+    el.querySelector(':scope > summary [data-act="simpleFlatMove"][data-direction="1"]').disabled=k===reordered.length-1;
+  });
+  (button.disabled?details.querySelector(':scope > summary [data-act="simpleFlatMove"]:not(:disabled)'):button)?.focus({preventScroll:true});
+}
+
 
 // Delete only the semantic group displayed by this flat editor. Counts
 // and deletion use the whole exact server snapshot, not the visible batch
@@ -136,12 +197,15 @@ function simpleFlatGroupCountText(plan,scope) {
   }).join('; ');
 }
 
-function simpleFlatDisclosure(type, id, label, count, body) {
+function simpleFlatDisclosure(type, id, label, count, body, scope, index, length) {
   const key = type+':'+id;
   const open = simpleFlatHasFilter() || !simpleFlatClosed.has(key);
-  return '<details class="zm-flat-'+type+'" data-flat-'+type+'="'+esc(id)+'" data-flat-disclosure="'+esc(key)+'"'+(open?' open':'')+'>'+
+  const blocked=simpleApplying||simpleFlatHasFilter();
+  const move=(direction,title,icon,disabled)=>'<button type="button" class="zm-category-move zm-flat-order-move" data-act="simpleFlatMove" data-direction="'+direction+'" aria-label="'+esc(title+' '+label)+'" title="'+esc(title)+'" '+(blocked||disabled?'disabled':'')+'>'+ZMRoutePresets.icon(icon)+'</button>';
+  return '<details class="zm-flat-'+type+'" data-flat-'+type+'="'+esc(id)+'" data-flat-disclosure="'+esc(key)+'" data-flat-order-scope="'+esc(scope)+'" data-flat-order-id="'+esc(id)+'"'+(open?' open':'')+'>'+
     '<summary><span class="zm-flat-heading">'+esc(label)+'</span><span class="zm-flat-group-count" aria-hidden="true">'+count+'</span>'+
-    '<button type="button" class="btn sm dng zm-flat-group-delete" data-act="simpleFlatGroupDeleteOpen" data-group-type="'+esc(type)+'" data-group-id="'+esc(id)+'" title="'+(simpleFlatHasFilter()?'Снимите фильтр для удаления группы':'Удалить правила группы')+'" aria-label="Удалить группу '+esc(label)+'" '+(simpleApplying||simpleFlatHasFilter()?'disabled':'')+'>'+ZMRoutePresets.icon('close')+'</button></summary>'+
+    '<span class="zm-flat-order-controls">'+move(-1,'Переместить выше','routeUp',index===0)+move(1,'Переместить ниже','routeDown',index===length-1)+
+    '<button type="button" class="btn sm dng zm-flat-group-delete" data-act="simpleFlatGroupDeleteOpen" data-group-type="'+esc(type)+'" data-group-id="'+esc(id)+'" title="'+(simpleFlatHasFilter()?'Снимите фильтр для удаления группы':'Удалить правила группы')+'" aria-label="Удалить группу '+esc(label)+'" '+(blocked?'disabled':'')+'>'+ZMRoutePresets.icon('close')+'</button></span></summary>'+
     '<div class="zm-flat-group-body">'+body+'</div></details>';
 }
 
@@ -155,16 +219,18 @@ function simpleGroupedRuleHTML(rows) {
     if (!bundles.has(id)) bundles.set(id, { title: match?.title, rows: [] });
     bundles.get(id).rows.push(html);
   }
-  // Catalog order, then custom. Bundle order follows its catalog section.
-  return [...Object.keys(ZMRoutePresets.groups), 'custom'].filter(key => byCategory.has(key)).map(key => {
-    const group = byCategory.get(key);
-    const order = ZMRoutePresets.groups[key]?.bundles || [''];
-    const body = [...new Set(order)].filter(id => group.bundles.has(id)).map(id => {
-      const bundle = group.bundles.get(id);
-      return id ? simpleFlatDisclosure('bundle', id, bundle.title, bundle.rows.length, bundle.rows.join('')) : bundle.rows.join('');
+  // Sort displayed groups only. Rows retain the original bucket/index,
+  // and the batch is still selected before any presentation ordering.
+  const categoryIDs=simpleFlatOrderFor('categories').filter(key=>byCategory.has(key));
+  return categoryIDs.map((key,index) => {
+    const group=byCategory.get(key),scope='bundle:'+key;
+    const bundleIDs=(key==='custom'?['']:simpleFlatOrderFor(scope)).filter(id=>group.bundles.has(id));
+    const body=bundleIDs.map((id,i)=>{
+      const bundle=group.bundles.get(id);
+      return id?simpleFlatDisclosure('bundle',id,bundle.title,bundle.rows.length,bundle.rows.join(''),scope,i,bundleIDs.length):bundle.rows.join('');
     }).join('');
-    const count = Array.from(group.bundles.values()).reduce((sum,bundle)=>sum+bundle.rows.length,0);
-    return simpleFlatDisclosure('category', key, group.title, count, body);
+    const count=Array.from(group.bundles.values()).reduce((sum,bundle)=>sum+bundle.rows.length,0);
+    return simpleFlatDisclosure('category',key,group.title,count,body,'categories',index,categoryIDs.length);
   }).join('');
 }
 
@@ -859,6 +925,7 @@ ZM.page('simple', {
     simpleLookupDraft() { return simpleRouteInspect(); },
     simpleFlatFilter(el) { simpleFilterRoute=el.value;simpleFlatLimit=40;simplePaintFlat(); },
     simpleFlatMore() { simpleFlatLimit+=40;simplePaintFlat(); },
+    simpleFlatMove(button) { moveSimpleFlatGroup(button); },
     async simpleGlobalChange(el) {
       const current=Object.hasOwn(simpleDestinations,simpleStatus?.traffic_mode)?simpleStatus.traffic_mode:'';
       const next=el.value;

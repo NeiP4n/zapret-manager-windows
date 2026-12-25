@@ -5261,3 +5261,7 @@ body:has(#toasts > .toast) > #zm-scroll-location { visibility:hidden; }
    rule rows independent at narrow widths. */
 .zm-flat-group-delete { flex:0 0 auto; padding:2px 6px; min-inline-size:0; }
 .zm-flat-group-delete svg { inline-size:14px; block-size:14px; }
+
+/* Flat visual ordering: dedicated controls, never a routing action. */
+.zm-flat-order-controls { display:inline-flex; flex:0 0 auto; align-items:center; gap:3px; }
+.zm-flat-order-move { inline-size:26px; min-inline-size:26px; block-size:26px; padding:2px; flex:none; }
