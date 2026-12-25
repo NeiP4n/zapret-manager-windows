@@ -11,6 +11,7 @@ import { runVisualRegressions } from './ui-visual-regressions.mjs';
 import { runVisualOverflowChecks } from './ui-visual-overflow.mjs';
 import { runGridFrameChecks } from './ui-grid-frame-regressions.mjs';
 import { checkResources } from './ui-resources-regression.mjs';
+import { checkSystemGeometry } from './ui-system-geometry.mjs';
 import { checkFlatReorder, checkFlatReload, checkFlatKeyboardAndGeometry } from './ui-flat-reorder-regression.mjs';
 import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
@@ -332,12 +333,15 @@ try {
     const a=card.getBoundingClientRect(),p=page.getBoundingClientRect(),c=computer.getBoundingClientRect(),b=actions.getBoundingClientRect();
     const inside=(x,y)=>x.left>=y.left-1&&x.right<=y.right+1&&x.top>=y.top-1&&x.bottom<=y.bottom+1;
     const buttons=[...actions.querySelectorAll('[data-act=uiModeSelect]')];
+    const stack=card.closest('.page-card-stack'), stacks=[...stack.parentElement.querySelectorAll(':scope > .page-card-stack')];
+    const right=stacks.find(x=>x!==stack),other=right?.getBoundingClientRect();
     const aligned=['flex-start','start','flow-start'].includes(getComputedStyle(actions).justifyContent);
-    return card.closest('.page-card-stack')!==computer.closest('.page-card-stack')&&
-      c.left>a.left&&inside(a,p)&&inside(c,p)&&inside(b,a)&&buttons.length===2&&
+    return stacks.length===2&&stack===computer.closest('.page-card-stack')&&c.top>=a.bottom-1&&
+      !!other&&other.left>=stack.getBoundingClientRect().right-1&&inside(a,p)&&inside(c,p)&&inside(b,a)&&buttons.length===2&&
       buttons.every(e=>inside(e.getBoundingClientRect(),b))&&aligned||
       {card:[a.left,a.right],computer:[c.left,c.right],page:[p.left,p.right],parent:card.parentElement.className,justify:getComputedStyle(actions).justifyContent};
   })()`);
+  await diagnostic.run('system PowerShell geometry',()=>checkSystemGeometry({rpc,evaluate}));
   await diagnostic.run('disclosure interaction setup',async()=>{
     try {
   await evaluate(`(()=>{
@@ -730,15 +734,14 @@ try {
   })()`);
   await check('category actions stay on one line', `(async()=>{
     ZM.uiMode='simple'; await ZM.go('simple');
-    const headers=[...document.querySelectorAll('.zm-category-header:has(.route-group-delete)')];
+    const headers=[...document.querySelectorAll('[data-flat-category] > summary,[data-flat-bundle][open] > summary')].filter(e=>e.getClientRects().length);
     if(!headers.length)return 'no route categories';
     for(const h of headers){
-      const buttons=[...h.querySelectorAll('.zm-category-order-controls button')];
-      if(buttons.length!==3)return 'missing actions';
-      const rects=buttons.map(b=>b.getBoundingClientRect());
-      if(rects.some(r=>Math.abs(r.top-rects[0].top)>1)||rects.some((r,i)=>i&&r.left<rects[i-1].right-1))return 'actions wrap';
-      if(rects[2].right>h.getBoundingClientRect().right+1)return 'action outside header';
-      if(rects[2].right>h.getBoundingClientRect().right-22)return 'delete overlaps disclosure arrow';
+      const buttons=[...h.querySelectorAll(':scope > .zm-flat-order-controls button')];
+      if(buttons.length!==3||!h.querySelector('[data-act=simpleFlatGroupDeleteOpen]')||h.querySelectorAll('[data-act=simpleFlatMove]').length!==2)return 'missing actions';
+      const rects=buttons.map(b=>b.getBoundingClientRect()),hr=h.getBoundingClientRect(),count=h.querySelector('.zm-flat-group-count').getBoundingClientRect();
+      if(rects.some(r=>Math.abs((r.top+r.bottom-rects[0].top-rects[0].bottom)/2)>1)||rects.some((r,i)=>i&&r.left<rects[i-1].right-1))return {actionsWrap:rects.map(r=>r.toJSON())};
+      if(rects.some(r=>r.left<hr.left-1||r.right>hr.right+1||r.top<hr.top-1||r.bottom>hr.bottom+1)||count.right>rects[0].left+1)return 'action outside header or over count';
     }
     ZM.uiMode='advanced'; return true;
   })()`);
@@ -801,7 +804,7 @@ try {
   await check('category collapse, lazy domain batches and offscreen bulk choice', `(async()=>{
     ZM.uiMode='simple';await ZM.go('simple');
     const groups=ZMRoutePresets.groups,bundles=ZMRoutePresets.bundles;
-    const fixtureKey='browser-test-games', ids=Array.from({length:80},(_,i)=>'browser-test-game-'+i);
+    const fixtureKey='browser-test-games', ids=Array.from({length:120},(_,i)=>'browser-test-game-'+i);
     for(const id of ids)bundles[id]={id,title:id,category:fixtureKey,domains:Array.from({length:120},(_,i)=>id+'-'+i+'.example')};
     groups[fixtureKey]={title:'Тестовая категория игр',bundles:ids};
     try {
@@ -809,9 +812,9 @@ try {
       const d=document.querySelector('.zm-preset-dialog'),g=d.querySelector('[data-preset-group="'+fixtureKey+'"]');
       if(!g||g.querySelector('[data-preset]'))return 'eager category';
       g.open=true;await new Promise(r=>setTimeout(r,25));
-      if(g.querySelectorAll('[data-preset]').length!==24)return 'wrong initial batch';
+      if(g.querySelectorAll('[data-preset]').length!==40)return 'wrong initial batch';
       const groupBox=g.querySelector('[data-chg=simplePresetGroup]');groupBox.click();
-      if(presetChoice.size!==80||!groupBox.checked)return 'offscreen bulk selection lost';
+      if(presetChoice.size!==120||!groupBox.checked)return 'offscreen bulk selection lost';
       const detail=g.querySelector('[data-preset-detail]');
       detail.open=true;await new Promise(r=>setTimeout(r,25));
       if(detail.querySelectorAll('[data-preset-owner]').length!==40)return 'wrong domain batch';
@@ -819,28 +822,32 @@ try {
       detail.querySelector('[data-act=simplePresetDomainMore]').click();
       if(detail.querySelectorAll('[data-preset-owner]').length!==80||detail.querySelector('[data-preset-owner]').checked||!presetExcluded.get(ids[0]).has(domain))return 'domain exclusion lost';
       g.querySelector('[data-act=simplePresetMore]').click();
-      if(g.querySelectorAll('[data-preset]').length!==48||!Array.from(g.querySelectorAll('[data-preset]')).every(b=>b.checked))return 'next batch not selected';
+      if(g.querySelectorAll('[data-preset]').length!==80||!Array.from(g.querySelectorAll('[data-preset]')).every(b=>b.checked))return 'next batch not selected';
       g.querySelector('[data-preset]').click();
-      if(!groupBox.indeterminate||presetChoice.size!==79)return 'mixed state missing';
+      if(!groupBox.indeterminate||presetChoice.size!==119)return 'mixed state missing';
       g.open=false;await new Promise(r=>setTimeout(r,25));g.open=true;await new Promise(r=>setTimeout(r,25));
-      if(!groupBox.indeterminate||presetChoice.size!==79)return 'collapse lost choice';
+      if(!groupBox.indeterminate||presetChoice.size!==119)return 'collapse lost choice';
       return true;
     }finally{ZM.closeModal();delete groups[fixtureKey];for(const id of ids)delete bundles[id];}
   })()`);
   await check('large route lists grouped by catalog and original rule index', `(async()=>{
-    ZM.uiMode='simple';const orig=ZM.api.bind(ZM);
+    ZM.uiMode='simple';simpleFilterQuery='';simpleFilterRoute='';simpleFlatLimit=40;simpleFlatClosed.clear();const orig=ZM.api.bind(ZM);
     const values=['youtube.com','app.exe',...Array.from({length:3000},(_,i)=>'site'+i+'.example')];
-    ZM.api=(cmd,args)=>cmd==='vpn_status'?Promise.resolve({buckets:{vpn:values.join('\\n')},buckets_off:{vpn:'site0.example'},nodes:[]}):orig(cmd,args);
+    ZM.api=(cmd,args)=>cmd==='vpn_status'?Promise.resolve({buckets:{vpn:values.join(String.fromCharCode(10))},buckets_off:{vpn:'site0.example'},nodes:[]}):orig(cmd,args);
     try {
       await ZM.go('simple');
-      const lane=document.querySelector('[data-route-lane=vpn]'),group=lane.querySelector('[data-route-category=custom-sites]');
-      if(!lane.querySelector('[data-route-category=video]')||!lane.querySelector('[data-route-category=custom-apps]')||!group)return 'category missing';
-      group.open=true;await new Promise(r=>setTimeout(r,25));
-      if(group.querySelectorAll('[data-route-entry]').length!==32)return 'route batch';
-      const row=group.querySelector('[data-route-entry]');
-      if(row.dataset.i!=='2'||!row.classList.contains('is-off'))return 'original index or disabled state';
-      group.querySelector('[data-act=simpleRouteMore]').click();
-      if(group.querySelectorAll('[data-route-entry]').length!==64||group.querySelectorAll('[data-route-entry]')[63].dataset.i!=='65')return 'route next batch';
+      const panel=document.getElementById('simple-exceptions-rows'),group=panel.querySelector('[data-flat-category=custom]');
+      const video=panel.querySelector('[data-flat-category=video] [data-flat-bundle=youtube]');
+      const rows=()=>[...panel.querySelectorAll('.zm-flat-rule')];
+      const index=row=>Number(row.querySelector('[data-i]').dataset.i);
+      if(!group||!video||!rows().some(r=>r.dataset.flatKey==='app.exe'))return 'category missing';
+      const before=JSON.stringify(simpleRulesSnapshot(simpleStatus));
+      const first=rows().find(r=>r.dataset.flatKey==='site0.example');
+      if(rows().length!==40||!first||index(first)!==2||!first.classList.contains('is-off'))return 'initial flat batch/index/state';
+      group.open=false;await new Promise(r=>setTimeout(r,25));group.open=true;
+      panel.querySelector('[data-act=simpleFlatMore]').click();
+      if(rows().length!==80||!rows().some(row=>index(row)===79)||rows().some(row=>values[index(row)]!==row.dataset.flatKey))return 'flat next batch/original index';
+      if(simpleRouteState.vpn.length!==3002||JSON.stringify(simpleRulesSnapshot(simpleStatus))!==before)return 'hidden rules lost';
       return true;
     }finally{ZM.api=orig;}
   })()`);
@@ -888,16 +895,16 @@ try {
       return true;
     }finally{ZM.api=original;}
   })()`);
-  await check('catalog game targets: separate sections, independent exclusions, route-aware payload and classification', `(async()=>{
+  await check('catalog game targets: separate sections, independent exclusions, route-aware payload', `(async()=>{
     ZM.uiMode='simple';
     const originalAPI=ZM.api.bind(ZM),originalCall=ZM.call.bind(ZM),originalConfirm=ZM.confirm.bind(ZM);
     const games=ZMRoutePresets.groups.games.bundles.map(id=>ZMRoutePresets.bundles[id]).filter(b=>b.apps?.length&&b.domains?.length);
     if(games.length<2)return 'catalog requires two game bundles with executable and host rules';
     const [a,b]=games;
     const norm=ZMRoutePresets.normalizeDomain;
-    let persisted={buckets:{vpn:'',direct:'',zapret:''},off:{vpn:'',direct:'',zapret:''}},writes=[];
-    ZM.api=(cmd,args)=>cmd==='vpn_status'?Promise.resolve({buckets:persisted.buckets,buckets_off:persisted.off,nodes:[]}):originalAPI(cmd,args);
-    ZM.call=async(cmd,args)=>{if(cmd!=='vpn_buckets')throw Error('unexpected command '+cmd);persisted=JSON.parse(JSON.stringify(args));writes.push(persisted);return true;};
+    let persisted={buckets:{vpn:'',direct:'',zapret:''},off:{vpn:'',direct:'',zapret:''}},writes=[],backups=0;
+    ZM.api=(cmd,args)=>cmd==='vpn_status'?Promise.resolve({buckets:persisted.buckets,buckets_off:persisted.off,nodes:[]}):cmd==='backup_create'?(backups++,Promise.resolve({ok:true,file:'fixture.zip'})):originalAPI(cmd,args);
+    ZM.call=async(cmd,args)=>{if(cmd!=='vpn_buckets')throw Error('unexpected command '+cmd);if(JSON.stringify(args.expected)!==JSON.stringify(persisted))throw Error('wrong raw expected');persisted={buckets:JSON.parse(JSON.stringify(args.buckets)),off:JSON.parse(JSON.stringify(args.off))};writes.push(persisted);return {job:'fixture-'+writes.length};};
     ZM.confirm=async()=>true;
     const wait=()=>new Promise(r=>setTimeout(r,25));
     async function chooseGames(){
@@ -911,11 +918,11 @@ try {
       return {d,detail,second};
     }
     const route=(d,id)=>{const s=d.querySelector('#simplePresetRoute');s.value=id;s.dispatchEvent(new Event('change',{bubbles:true}));};
-    const app=(detail)=>detail.querySelector('[data-target-type=app] [data-preset-app="1"]');
-    const host=(detail)=>detail.querySelector('[data-target-type=domain] [data-preset-app="0"]');
+    const app=(detail)=>detail.querySelector('[data-target-type=apps] [data-preset-app="1"]');
+    const host=(detail)=>detail.querySelector('[data-target-type]:not([data-target-type=apps]) [data-preset-app="0"]');
     try{
       let {d,detail,second}=await chooseGames();
-      if(!host(detail)||!app(detail)||!app(detail).disabled||app(detail).checked||!detail.textContent.includes('Zapret не поддерживает'))return 'missing separate game sections or Zapret hint';
+      if(!host(detail)||!app(detail)||!app(detail).disabled||app(detail).checked||!detail.textContent.includes('Для .exe выберите «Через VPN» или «Напрямую».'))return 'missing separate game sections or Zapret hint';
       route(d,'vpn');
       if(app(detail).disabled||!app(detail).checked||!host(detail).checked)return 'VPN process state';
       const omittedHost=norm(host(detail).dataset.presetDomain),omittedApp=norm(app(detail).dataset.presetDomain);
@@ -924,23 +931,38 @@ try {
       route(d,'direct');if(app(detail).disabled||app(detail).checked||host(detail).checked)return 'independent exclusion lost on route change';
       route(d,'vpn');
       await ZM.pages.simple.act.simplePresetApply.call(ZM.pages.simple);
-      const got=writes[0]?.buckets.vpn.split('\\n')||[];
-      const expected=ZMRoutePresets.collectTargets([a.id,b.id],[omittedHost,omittedApp],'vpn');
+      const got=writes[0]?.buckets.vpn.split(String.fromCharCode(10))||[];
+      const expected=[...new Set([a,b].flatMap(bundle=>[...bundle.domains,...bundle.apps].map(norm).filter(x=>bundle!==a||x!==omittedHost&&x!==omittedApp)))];
       if(got.length!==expected.length||expected.some(x=>!got.includes(x))||got.includes(omittedApp)||got.includes(omittedHost)||!got.includes(norm(b.apps[0])))return 'VPN payload '+JSON.stringify(got);
       ({d,detail,second}=await chooseGames());
       await ZM.pages.simple.act.simplePresetApply.call(ZM.pages.simple);
-      const zapret=writes[1]?.buckets.zapret.split('\\n')||[];
-      const expectedZapret=ZMRoutePresets.collectTargets([a.id,b.id],[],'zapret');
-      if(zapret.length!==expectedZapret.length||expectedZapret.some(x=>!zapret.includes(x))||zapret.some(x=>/\\.exe$/i.test(x)))return 'Zapret payload';
-      const sub='gateway.'+a.domains[0],exe=a.apps[0].toUpperCase();
-      persisted={buckets:{vpn:[sub,exe,'custom.exe','unlisted.example'].join('\\n'),direct:'',zapret:''},off:{vpn:exe,direct:'',zapret:''}};
-      await ZM.go('simple');
-      const lane=document.querySelector('[data-route-lane=vpn]'),category=ZMRoutePresets.classifyTarget(sub).id;
-      const game=lane.querySelector('[data-route-category="'+category+'"]');
-      if(!game||game.querySelector('.zm-category-count').textContent!=='2'||!game.textContent.includes(exe)||!game.querySelector('[data-i="1"]').classList.contains('is-off'))return 'subdomain/process grouping';
-      if(!lane.querySelector('[data-route-category=custom-apps]')||!lane.querySelector('[data-route-category=custom-sites]'))return 'fallback groups';
+      const zapret=writes[1]?.buckets.zapret.split(String.fromCharCode(10))||[];
+      const expectedZapret=[...new Set([...a.domains,...b.domains].map(norm))];
+      if(zapret.length!==expectedZapret.length||expectedZapret.some(x=>!zapret.includes(x))||zapret.some(x=>x.toLowerCase().endsWith('.exe')))return 'Zapret payload';
+      if(backups!==2||writes.length!==2)return 'transaction backup/write count';
       return true;
     }finally{ZM.closeModal();ZM.api=originalAPI;ZM.call=originalCall;ZM.confirm=originalConfirm;}
+  })()`);
+  await check('catalog suffix classification agrees with exact flat group display and delete plan', `(async()=>{
+    ZM.uiMode='simple';simpleFilterQuery='';simpleFilterRoute='';simpleFlatLimit=40;simpleFlatClosed.clear();
+    const original=ZM.api,values=['discord.com','gateway.discord.com','youtube.com','gateway.youtube.com','deadbydaylight.com','gateway.deadbydaylight.com','DeadByDaylight-Win64-Shipping.exe','notdiscord.com','discord.com.evil.example'];
+    const buckets={vpn:values.join(String.fromCharCode(10)),direct:'keep.example',zapret:''},off={vpn:'gateway.discord.com',direct:'',zapret:''};
+    ZM.api=(cmd,args,o)=>cmd==='vpn_status'?Promise.resolve({buckets,buckets_off:off,nodes:[]}):original.call(ZM,cmd,args,o);
+    try{
+      await ZM.go('simple');
+      const panel=document.getElementById('simple-exceptions-rows'),errors=[];
+      for(const value of values){
+        const expected=ZMRoutePresets.classifyTarget(value)?.bundle||null;
+        const row=[...panel.querySelectorAll('.zm-flat-rule')].find(e=>e.dataset.flatKey===value);
+        const actual=row?.closest('[data-flat-bundle]')?.dataset.flatBundle||null;
+        if(!row||actual!==expected)errors.push({value,expected,actual});
+        if(value==='gateway.discord.com'&&!row?.classList.contains('is-off'))errors.push({value,off:false});
+      }
+      const plan=simpleFlatGroupPlan('bundle','discord',simpleRulesSnapshot(simpleStatus),'vpn');
+      const wanted=values.filter(x=>x!=='discord.com'&&x!=='gateway.discord.com').join(String.fromCharCode(10));
+      if(plan?.counts.vpn.total!==2||plan.counts.vpn.off!==1||plan.target.buckets.vpn!==wanted||plan.target.off.vpn!==''||plan.target.buckets.direct!=='keep.example')errors.push({deletePlan:plan});
+      return errors.length?errors:true;
+    }finally{ZM.api=original;}
   })()`);
   await check('styled native checkbox, mixed state and reduced motion', `(()=>{
     const d=document.createElement('details');d.className='zm-disclosure';d.innerHTML='<summary>Test</summary><label class="zm-check-row"><input type="checkbox">Test</label>';
@@ -964,27 +986,36 @@ try {
     summary.click();return !d.open;
   })()`);
   await rpc('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
-  // The actual lane width, not the window width, determines whether a rule
-  // fits in a single row. The compact density must still leave usable controls.
-  for(const [width,row] of [[768,'1'],[320,'2']]){
+  // The flat editor deliberately uses a route selector and three independent
+  // controls. Test real geometry at both one-row and narrow two-row widths.
+  for(const [width,row] of [[768,'auto'],[320,'2']]){
     await rpc('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
     await check('route card geometry at '+width+'px', `(async()=>{
-      ZM.uiMode='simple';await ZM.go('simple');
-      const lane=document.querySelector('[data-route-lane=vpn]'),d=lane.querySelector('[data-route-category]');
-      d.open=true;await new Promise(r=>setTimeout(r,25));
-      const rule=d.querySelector('[data-route-entry]'),control=rule?.querySelector('.route-rename'),remove=rule?.querySelector('[data-act=simpleRouteDelete]');
-      if(!rule||!control||!remove||rule.querySelector('select,.zm-select-control')||!rule.querySelector('[data-route-handle]'))return 'missing or unexpected rule controls';
-      if(getComputedStyle(control).gridRowStart!=='${row}')return 'incorrect grid row '+getComputedStyle(control).gridRowStart;
-      const nameW=rule.querySelector('.zm-simple-entry-text')?.getBoundingClientRect().width||0;
-      if(nameW<80)return 'entry name squeezed to '+Math.round(nameW)+'px';
-      const rect=rule.getBoundingClientRect(),c=control.getBoundingClientRect(),b=remove.getBoundingClientRect();
-      if(c.left<rect.left||c.right>rect.right+1||b.left<rect.left||b.right>rect.right+1)return 'controls overflow';
-      if(c.left<b.right&&c.right>b.left&&c.top<b.bottom&&c.bottom>b.top)return 'controls overlap';
-      const root=document.documentElement;root.classList.remove('zm-compact');const normal=rule.getBoundingClientRect().height;
-      root.classList.add('zm-compact');const compact=rule.getBoundingClientRect().height;
-      root.classList.remove('zm-compact');
-      if(compact>=normal)return 'compact density did not reduce height';
+      ZM.uiMode='simple';simpleFilterQuery='';simpleFilterRoute='';simpleFlatLimit=40;simpleFlatClosed.clear();
+      await ZM.go('simple');
+      const root=document.documentElement,densitySizes=[],saved={...ZM.palette};
+      try{for(const layout of ['adaptive','compact']){
+        ZM.applyPalette({...appearanceDefaults('dark'),font_size:14,block_layout:layout});
+        if(root.dataset.blockLayout!==layout)return 'density mode not applied';
+        await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+        const rule=document.querySelector('.zm-flat-rule'),name=rule?.querySelector('.zm-flat-label'),sel=rule?.querySelector('.zm-select-control'),native=rule?.querySelector('select[data-chg=simpleFlatChange]');
+        const controls=[rule?.querySelector('[data-act=simpleRouteToggle]'),rule?.querySelector('.route-rename'),rule?.querySelector('[data-act=simpleRouteDelete]'),sel];
+        if(!rule||!name||!native||controls.some(x=>!x)||rule.querySelector('[data-route-handle]'))return 'missing actual flat controls';
+        if(getComputedStyle(sel).gridRowStart!=='${row}')return 'incorrect selector grid row '+getComputedStyle(sel).gridRowStart;
+        if(name.getBoundingClientRect().width<80)return 'entry name squeezed';
+        const rect=rule.getBoundingClientRect(),rr=controls.map(e=>e.getBoundingClientRect());
+        for(let i=0;i<rr.length;i++){
+          const a=rr[i];if(a.width<=0||a.left<rect.left-1||a.right>rect.right+1||a.top<rect.top-1||a.bottom>rect.bottom+1)return 'controls overflow';
+          for(let j=i+1;j<rr.length;j++){const b=rr[j];if(Math.min(a.right,b.right)-Math.max(a.left,b.left)>1&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1)return 'controls overlap';}
+        }
+        if(rule.scrollWidth>rule.clientWidth+1)return 'row overflow';
+        const cardStyle=getComputedStyle(rule.closest('.zm-card'));
+        densitySizes.push({row:rect.height,select:sel.getBoundingClientRect().height,padding:parseFloat(cardStyle.paddingTop)+parseFloat(cardStyle.paddingBottom)});
+      }
+      const [normal,compact]=densitySizes;
+      if(!(compact.row<normal.row||compact.select<normal.select||compact.padding<normal.padding))return {densitySizes};
       return true;
+      }finally{ZM.applyPalette(saved);}
     })()`);
   }
   await rpc('Emulation.setDeviceMetricsOverride',{width:768,height:900,deviceScaleFactor:1,mobile:false});
