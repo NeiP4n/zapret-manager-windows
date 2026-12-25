@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zapretmanager/zmwin/internal/app"
 )
 
 // Package 1.3.3 regression tests: the list cache (two applies = one request
@@ -82,6 +84,13 @@ func TestUpdateListsCacheDiscipline(t *testing.T) {
 
 func TestUpdateListsReportsOnlyEffectiveChanges(t *testing.T) {
 	p133Base(t)
+	// Each run must begin without a previously downloaded byte-identical
+	// list or ListSrc state. Preserve the package's existing fixture paths.
+	oldBase, oldTools, oldKV := app.Base, app.ToolsDir, kv
+	app.Base = t.TempDir()
+	app.ToolsDir = app.P("tools")
+	kv = app.NewKV("routing")
+	t.Cleanup(func() { app.Base, app.ToolsDir, kv = oldBase, oldTools, oldKV })
 	var hits atomic.Int32
 	srv := countingServer(t, &hits, nil)
 	defer srv.Close()

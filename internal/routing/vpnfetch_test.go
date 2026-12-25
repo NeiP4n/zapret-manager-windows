@@ -220,7 +220,7 @@ func TestFetchSubViaSOCKS(t *testing.T) {
 	if body != fetchBody {
 		t.Fatalf("body = %q", body)
 	}
-	if directHits == 0 {
+	if atomic.LoadInt64(&directHits) == 0 {
 		t.Fatal("the direct path was never tried — fallback order broken")
 	}
 }

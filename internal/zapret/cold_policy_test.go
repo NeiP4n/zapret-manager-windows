@@ -58,8 +58,34 @@ func publishTestPolicy(t *testing.T, policy RoutingPolicyFiles) {
 	routingPolicyFailure.Store(nil)
 }
 
+// Preserve the synthetic routing state across cold-start and Direct-mode
+// fixtures. p7State resets the sandbox's state directory, and these two
+// tests deliberately write a persisted mode which otherwise leaks into
+// later argument-builder tests. Never alter the production policy gate.
+func preserveRoutingFixture(t *testing.T) {
+	t.Helper()
+	if os.Getenv("ZM_BASE") == "" {
+		t.Skip("set isolated ZM_BASE")
+	}
+	path := app.P("state", "routing.json")
+	old, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err == nil {
+			if e := app.WriteFileAtomic(path, old); e != nil {
+				t.Error(e)
+			}
+		} else if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
+			t.Error(e)
+		}
+	})
+}
+
 func TestColdStartAndRecoveryRequireFreshPolicy(t *testing.T) {
 	if !app.Dev { t.Skip("simulation only") }
+	preserveRoutingFixture(t)
 	p7State(t)
 	oldSettings := app.S()
 	oldPolicy, oldFailure, oldStart := appliedPolicy.Load(), routingPolicyFailure.Load(), startRoutingProcess
@@ -430,6 +456,7 @@ func TestDirectTrafficModeRefusesEvenPublishedNonemptyScope(t *testing.T) {
 	if !app.Dev {
 		t.Skip("simulation only")
 	}
+	preserveRoutingFixture(t)
 	p7State(t)
 	oldSettings := app.S()
 	t.Cleanup(func() {
