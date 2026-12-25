@@ -10,6 +10,7 @@ import { runReleaseRegressions } from './ui-release-regressions.mjs';
 import { runVisualRegressions } from './ui-visual-regressions.mjs';
 import { runVisualOverflowChecks } from './ui-visual-overflow.mjs';
 import { runGridFrameChecks } from './ui-grid-frame-regressions.mjs';
+import { checkResources } from './ui-resources-regression.mjs';
 import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
 function fixture() {
@@ -1093,10 +1094,15 @@ try {
     ZM.api=original;return ok;
   })()`);
   // Complete guide matrix, including narrow/mobile, compact and horizontal layouts.
-  let guideCount=0;
+  let guideCount=0,resourcesCount=0;
   for(const width of [320,768,1280]) {
     await rpc('Emulation.setDeviceMetricsOverride',{width,height:720,deviceScaleFactor:1,mobile:false});
     for(const compact of [false,true])for(const id of await evaluate('Object.keys(ZM.pages)')){
+      if(id==='resources'){
+        await diagnostic.run('Resources width='+width+' compact='+compact,()=>checkResources({evaluate,width,compact}));
+        resourcesCount++;
+        continue;
+      }
       await diagnostic.run('Guide '+id+' width='+width+' compact='+compact,async()=>{
         try {
         const result=await evaluate(`(async()=>{
@@ -1124,7 +1130,7 @@ try {
       guideCount++;
     }
   }
-  console.log('Checked '+guideCount+' detailed guide combinations');
+  console.log('Checked '+guideCount+' detailed guide/architecture combinations and '+resourcesCount+' standalone resources combinations');
   await rpc('Emulation.setDeviceMetricsOverride',{width:768,height:900,deviceScaleFactor:1,mobile:false});
   let installedCount=0;
   for(const width of [320,768,1280])for(const compact of [false,true]){
