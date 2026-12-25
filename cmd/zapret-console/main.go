@@ -11,37 +11,12 @@ import (
 
 const usage = "Zapret Console\n  status [--json]\n  components [--json]\n  jobs [--json]\n  version\n\nВключите «Доступ из консоли» в разделе «Система → Консоль».\nКоманды чтения выполняются локально из терминала администратора.\n"
 
+// The console is a read-only client. It never requests elevation or
+// delegates output to another process; the caller owns the terminal.
 func main() {
-	args := os.Args[1:]
-	if len(args) >= 2 && args[0] == "--elevated" {
-		os.Exit(runElevated(args[1], args[2:]))
-	}
-	if isQueryCommand(args) && !isAdmin() {
-		os.Exit(elevateQuery(args))
-	}
-	os.Exit(run(args, os.Stdout, os.Stderr, isAdmin, consoleclient.QueryConsole))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, isAdmin, consoleclient.QueryConsole))
 }
 
-func runElevated(path string, args []string) int {
-	f, err := os.Create(path)
-	if err != nil {
-		return 1
-	}
-	defer f.Close()
-	return run(args, f, f, isAdmin, consoleclient.QueryConsole)
-}
-
-func isQueryCommand(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	switch strings.ToLower(strings.TrimLeft(args[0], "-/")) {
-	case "status", "components", "jobs":
-		return true
-	default:
-		return false
-	}
-}
 func run(args []string, out, errOut io.Writer, admin func() bool, query func(string, io.Writer) error) int {
 	cmd := "help"
 	if len(args) > 0 {
