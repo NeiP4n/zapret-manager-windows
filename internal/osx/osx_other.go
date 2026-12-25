@@ -50,14 +50,15 @@ func Processes() map[string][]int { return map[string][]int{} }
 
 var devSvc = false
 
-func ServiceInstalled() bool          { return devSvc }
-func ServiceRunning() bool            { return devSvc }
-func ServiceInstall(exe string) error { devSvc = true; return nil }
-func ServiceStart() error             { return nil }
-func ServiceStop() error              { return nil }
-func ServiceRemove() error            { devSvc = false; return nil }
-func ServiceState(name string) string { return "" }
-func UnloadWinDivert()                {}
+func ServiceInstalled() bool                          { return devSvc }
+func ServiceRunning() bool                            { return devSvc }
+func ServiceInstall(exe string) error                 { devSvc = true; return nil }
+func ServiceStart() error                             { return nil }
+func ServiceStop() error                              { return nil }
+func ServiceRemove() error                            { devSvc = false; return nil }
+func ServiceState(name string) string                 { return "" }
+func ServiceStateChecked(name string) (string, error) { return "absent", nil }
+func UnloadWinDivert()                                {}
 
 func ServiceDisable(name string) error { return nil }
 func KillPID(pid int)                  {}

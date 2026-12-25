@@ -372,7 +372,7 @@ func FixTick(ctx context.Context) {
 	e.Tries++
 	e.Last = now.Unix()
 	fixPut(e)
-	if err := app.StartJob("awg_fix", "Автопочинка WARP", func(j *app.Job) error { return fixOne(j, pick) }); err != nil {
+	if err := app.StartJob(MutationJob, "Автопочинка WARP", func(j *app.Job) error { return fixOne(j, pick) }); err != nil {
 		fixPut(prev) // could not start — do not burn the attempt
 	}
 }

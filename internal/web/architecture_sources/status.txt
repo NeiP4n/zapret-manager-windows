@@ -33,6 +33,21 @@ func job(ctx context.Context, name, label string, fn func(j *app.Job) error) (an
 	return M{"job": name}, nil
 }
 
+// awgMutation starts a panel operation with the same guard as automatic repair.
+// A cancelled manual operation must never journal success.
+func awgMutation(ctx context.Context, label string, run func(*app.Job) error) (any, error) {
+	return job(ctx, awg.MutationJob, label, func(j *app.Job) error {
+		if err := j.Ctx().Err(); err != nil {
+			return err
+		}
+		j.Say("==> %s", label)
+		if err := run(j); err != nil {
+			return err
+		}
+		return j.Ctx().Err()
+	})
+}
+
 var once sync.Once
 
 func registerAll() {
@@ -796,35 +811,46 @@ func register() {
 	reg("awg_status", func(ctx context.Context, a Args) (any, error) { return awg.Status(), nil })
 	reg("awg_client", func(ctx context.Context, a Args) (any, error) {
 		if a.S("action") == "remove" {
-			return job(ctx, "awg_client", "Удаление AmneziaWG", awg.RemoveClient)
+			return job(ctx, awg.MutationJob, "Удаление AmneziaWG", awg.RemoveClient)
 		}
-		return job(ctx, "awg_client", "Установка AmneziaWG", awg.InstallClient)
+		return job(ctx, awg.MutationJob, "Установка AmneziaWG", awg.InstallClient)
 	})
 	reg("awg_conf_get", func(ctx context.Context, a Args) (any, error) {
 		c, err := awg.GetConf(a.S("name"))
 		return M{"content": c}, err
 	})
-	reg("awg_conf_set", func(ctx context.Context, a Args) (any, error) { return nil, awg.SaveConf(a.S("name"), a.S("content")) })
+	reg("awg_conf_set", func(ctx context.Context, a Args) (any, error) {
+		name, content := a.S("name"), a.S("content")
+		return awgMutation(ctx, "Сохранение туннеля AmneziaWG", func(j *app.Job) error {
+			return awg.SaveConf(name, content)
+		})
+	})
 	reg("awg_tunnel", func(ctx context.Context, a Args) (any, error) {
-		n := a.S("name")
-		switch a.S("action") {
-		case "start":
-			return nil, awg.Start(n)
-		case "stop":
-			return nil, awg.Stop(n)
+		n, action := a.S("name"), a.S("action")
+		var label string
+		var run func(*app.Job) error
+		switch action {
+		case "start", "stop":
+			label = "Остановка туннеля AmneziaWG"
+			if action == "start" {
+				label = "Запуск туннеля AmneziaWG"
+			}
+			run = func(j *app.Job) error { return awg.SetRunning(j.Ctx(), n, action == "start") }
 		case "delete":
-			return nil, awg.Delete(n)
-		case "full_on":
-			return nil, awg.SetFullRoute(n, true)
-		case "full_off":
-			return nil, awg.SetFullRoute(n, false)
+			label = "Удаление туннеля AmneziaWG"
+			run = func(j *app.Job) error { return awg.Delete(n) }
+		case "full_on", "full_off":
+			label = "Изменение маршрута AmneziaWG"
+			run = func(j *app.Job) error { return awg.SetFullRoute(n, action == "full_on") }
+		default:
+			return nil, fmt.Errorf("неизвестное действие")
 		}
-		return nil, fmt.Errorf("неизвестное действие")
+		return awgMutation(ctx, label, run)
 	})
 	reg("warp_generate", func(ctx context.Context, a Args) (any, error) {
 		var o awg.WarpOpts
 		_ = a.Into("opts", &o)
-		return job(ctx, "warp", "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
+		return job(ctx, awg.MutationJob, "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
 	})
 	reg("awg_fix_set", func(ctx context.Context, a Args) (any, error) {
 		if err := awg.FixSetMode(a.S("mode")); err != nil {

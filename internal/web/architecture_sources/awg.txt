@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zapretmanager/zmwin/internal/app"
@@ -166,7 +167,7 @@ func tunnels(readHandshake func(string) int64) []Tunnel {
 		t := Tunnel{Name: name, Address: field(c, "Address"), Endpoint: field(c, "Endpoint"), Allowed: field(c, "AllowedIPs"),
 			Obfs: field(c, "Jc") != "", Warp: name == WarpName, WarpPeer: field(c, "PublicKey") == WarpPeer}
 		t.FullRoute = strings.Contains(t.Allowed, "0.0.0.0/0")
-		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devUp[name])
+		t.Running = osx.ServiceState(serviceName(name)) == "running" || (app.Dev && devTunnelRunning(name))
 		if t.Running {
 			t.Handshake = readHandshake(name)
 		}
@@ -175,7 +176,12 @@ func tunnels(readHandshake func(string) int64) []Tunnel {
 	return out
 }
 
-var devUp = map[string]bool{}
+var devUp sync.Map
+
+func devTunnelRunning(name string) bool {
+	v, _ := devUp.Load(name)
+	return v == true
+}
 
 func handshake(name string) int64 {
 	exe := awgExe()
@@ -231,7 +237,7 @@ func Start(name string) (retErr error) {
 		return fmt.Errorf("туннель не найден")
 	}
 	if app.Dev {
-		devUp[name] = true
+		devUp.Store(name, true)
 		return nil
 	}
 	exe := clientExe()
@@ -253,7 +259,7 @@ func Stop(name string) (retErr error) {
 	statusHandshakes.forget(name)
 	defer statusHandshakes.forget(name)
 	if app.Dev {
-		devUp[name] = false
+		devUp.Delete(name)
 		return nil
 	}
 	exe := clientExe()
