@@ -90,7 +90,10 @@ const ZMRoutePresets = (() => {
   };
 
   function normalizeDomain(value) {
-    return String(value || '').trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+|\.+$/g, '');
+    const raw = String(value || '').trim().toLowerCase();
+    // Go emits PROCESS-NAME using the executable basename (not its path).
+    if (raw.endsWith('.exe')) return raw.split(/[\\/]/).pop();
+    return raw.replace(/^\*\./, '').replace(/^\.+|\.+$/g, '');
   }
 
   function isDomain(value) {
@@ -157,7 +160,7 @@ const ZMRoutePresets = (() => {
   }
 
   function isProcess(value) {
-    return /^[a-z0-9_. -]+\.exe$/i.test(value);
+    return String(value || '').trim().toLowerCase().endsWith('.exe');
   }
 
   function mergeEntries(existing, domains, previous = existing) {
@@ -186,18 +189,59 @@ const ZMRoutePresets = (() => {
     const result = {};
     for (const bucket of ['vpn', 'direct', 'zapret']) {
       const entries = (buckets && buckets[bucket]) || [];
-      result[bucket] = bucket === target ? entries.slice() : entries.filter(entry => !moving.has(normalizeDomain(entry.text)));
+      result[bucket] = entries.filter(entry => {
+        const key = normalizeDomain(entry.text);
+        if (!moving.has(key)) return true;
+        // Explicitly moving a name replaces all aliases, even within the
+        // target bucket. mergeEntries restores the conservative off-state.
+        return bucket === target && !isProcess(key);
+      });
     }
     result[target] = mergeEntries(result[target], domains, previous);
     return result;
   }
 
+  // Shared for drag, keyboard and explicit entry moves.  For a process,
+  // the user-selected row is authoritative; remove all equivalent aliases
+  // because Mihomo cannot distinguish two paths with the same basename.
+  function placeEntry(buckets, from, index, to, at = null, after = false) {
+    const lanes = ['vpn', 'direct', 'zapret'];
+    if (!lanes.includes(from) || !lanes.includes(to) || !Number.isInteger(index)) return null;
+    const entry = buckets?.[from]?.[index];
+    if (!entry || (at !== null && (!Number.isInteger(at) || !buckets?.[to]?.[at]))) return null;
+    if (from === to && (at === null || at === index)) return null;
+    const name = normalizeDomain(entry.text), process = isProcess(name);
+    if (process && to === 'zapret') return null;
+    const next = {};
+    let position = 0;
+    for (const lane of lanes) {
+      next[lane] = (buckets[lane] || []).filter((row, i) => {
+        const remove = (lane === from && i === index) || (process && from !== to && normalizeDomain(row.text) === name);
+        if (!remove && lane === to && (at === null || i < at || (after && i === at))) position++;
+        return !remove;
+      }).map(row => ({...row}));
+    }
+    next[to].splice(position, 0, {...entry});
+    return next;
+  }
+
   function parseBuckets(buckets, off) {
     const result = {};
     for (const bucket of ['vpn', 'direct', 'zapret']) {
-      const disabled = new Set(String((off || {})[bucket] || '').split('\n').map(normalizeDomain).filter(Boolean));
-      result[bucket] = String((buckets || {})[bucket] || '').split('\n').map(s => s.trim()).filter(Boolean)
-        .map(text => ({ text, on: !disabled.has(normalizeDomain(text)) }));
+      const offKey = text => isProcess(text) ? String(text).trim().toLowerCase() : normalizeDomain(text);
+      const disabled = new Set(String((off || {})[bucket] || '').split('\n').map(offKey).filter(Boolean));
+      const processes = new Map();
+      result[bucket] = [];
+      for (const text of String((buckets || {})[bucket] || '').split('\n').map(s=>s.trim()).filter(Boolean)) {
+        const key = normalizeDomain(text), on = !disabled.has(offKey(text));
+        if (isProcess(key)) {
+          const previous = processes.get(key);
+          // Legacy off-lists were exact text: show the effective route as
+          // active if any alias was active. Do not silently drop protection.
+          if (previous) { previous.on ||= on; continue; }
+          const row = {text,on}; processes.set(key,row); result[bucket].push(row);
+        } else result[bucket].push({text,on});
+      }
     }
     return result;
   }
@@ -242,6 +286,6 @@ const ZMRoutePresets = (() => {
     return `<svg class="${className}" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.globe}</svg>`;
   }
 
-  return Object.freeze({ bundles, groups, collectDomains, collectTargets, classifyTarget, mergeEntries, moveDomains, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
+  return Object.freeze({ bundles, groups, collectDomains, collectTargets, classifyTarget, mergeEntries, moveDomains, placeEntry, parseBuckets, serializeBuckets, findConflicts, normalizeDomain, icon });
 })();
 window.ZMRoutePresets = ZMRoutePresets;

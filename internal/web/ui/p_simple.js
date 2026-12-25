@@ -299,21 +299,20 @@ ZM.page('simple', {
     }
     if(at===null && fromBucket!==toBucket)return this.moveEntry(fromBucket,index,toBucket);
     if(!Number.isInteger(at) || at===index && fromBucket===toBucket)return;
-    const next=JSON.parse(JSON.stringify(simpleRouteState));
-    if(!next[fromBucket][index] || !next[toBucket][at])return;
-    const anchor=next[toBucket][at];
-    const [entry]=next[fromBucket].splice(index,1);
-    const position=next[toBucket].indexOf(anchor)+(after?1:0);
-    next[toBucket].splice(position,0,entry);
+    const next=ZMRoutePresets.placeEntry(simpleRouteState,fromBucket,index,toBucket,at,after);
+    if(!next)return;
     if(simpleBucketsMatch({buckets:ZMRoutePresets.serializeBuckets(simpleRouteState).buckets,
       buckets_off:ZMRoutePresets.serializeBuckets(simpleRouteState).off},ZMRoutePresets.serializeBuckets(next)))return;
     await simpleCommit(next,fromBucket===toBucket?'Изменение порядка':'Перенос маршрута');
   },
   async moveEntry(fromBucket, index, toBucket) {
     if (!simpleRouteState || simpleApplying || fromBucket === toBucket || !Object.hasOwn(simpleLaneMeta,fromBucket) || !Object.hasOwn(simpleLaneMeta,toBucket) || !Number.isInteger(index) || index<0 || index>=simpleRouteState[fromBucket].length) return;
-    const next = JSON.parse(JSON.stringify(simpleRouteState));
-    const [entry] = next[fromBucket].splice(index, 1);
-    if (entry) next[toBucket].push(entry);
+    const entry=simpleRouteState[fromBucket][index];
+    if(toBucket==='zapret' && /\.exe$/i.test(entry.text)) {
+      ZM.toast('Для приложения выберите VPN или прямой маршрут','err');return;
+    }
+    const next=ZMRoutePresets.placeEntry(simpleRouteState,fromBucket,index,toBucket);
+    if(!next)return;
     if(await simpleCommit(next, 'Перенос маршрута') && ZM.cur==='simple'){
       const i=simpleRouteState[toBucket].findIndex(x=>routeKey(x.text)===routeKey(entry.text));
       const group=simpleRouteGroups(toBucket).find(g=>g.entries.some(e=>e.i===i));

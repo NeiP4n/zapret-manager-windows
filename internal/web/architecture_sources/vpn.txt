@@ -1320,9 +1320,19 @@ func bucketRules(list, target string) (rules []string, hasProc bool) {
 	return
 }
 
-// bucketOffKeys normalizes an off-list into a lookup set: entries
-// match by trimmed, case-folded line text (domains are case-folded by
-// normDomain at rule time, program names compare EqualFold too).
+// bucketIdentity agrees with the effective PROCESS-NAME selector for
+// explicit edits. Do not reinterpret a loaded legacy policy automatically:
+// a VPN alias may still be active and must not silently become DIRECT.
+func bucketIdentity(line string) string {
+	line = strings.TrimSpace(line)
+	if strings.HasSuffix(strings.ToLower(line), ".exe") {
+		return strings.ToLower(bucketBase(line))
+	}
+	return strings.ToLower(line)
+}
+
+// bucketOffKeys matches the persisted text. Explicit save expands process aliases
+// in validateBucketsOff; old configurations retain their effective routes.
 func bucketOffKeys(off string) map[string]bool {
 	m := map[string]bool{}
 	for _, l := range splitLines(off) {
@@ -1366,17 +1376,22 @@ func validateBucketsOff(b, off VPNBuckets) VPNBuckets {
 		if strings.TrimSpace(offList) == "" {
 			return ""
 		}
-		byKey := map[string]string{}
+		// A newly saved off-state applies to all equivalent process names.
+		// Expand to exact stored spellings to preserve legacy load semantics.
+		byKey := map[string][]string{}
 		for _, l := range splitLines(list) {
-			byKey[strings.ToLower(strings.TrimSpace(l))] = strings.TrimSpace(l)
+			key := bucketIdentity(l)
+			byKey[key] = append(byKey[key], strings.TrimSpace(l))
 		}
 		var keep []string
 		seen := map[string]bool{}
 		for _, l := range splitLines(offList) {
-			k := strings.ToLower(strings.TrimSpace(l))
-			if main, ok := byKey[k]; ok && !seen[k] {
-				keep = append(keep, main)
-				seen[k] = true
+			for _, main := range byKey[bucketIdentity(l)] {
+				key := strings.ToLower(main)
+				if !seen[key] {
+					keep = append(keep, main)
+					seen[key] = true
+				}
 			}
 		}
 		return strings.Join(keep, "\n")

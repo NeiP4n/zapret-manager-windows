@@ -174,7 +174,7 @@ function vpnBkInit(st) {
   vpnBkDirty = false;
 }
 
-const vpnBkPlaceholders = { vpn: 'youtube.com или openai.com', direct: 'sberbank.ru или gosuslugi.ru', zapret: 'rutracker.org или spotify.exe' };
+const vpnBkPlaceholders = { vpn: 'youtube.com или openai.com', direct: 'sberbank.ru или gosuslugi.ru', zapret: 'rutracker.org или IP/CIDR' };
 
 const VPN_RULE_BATCH = 32;
 const vpnRuleLimits = new Map();
@@ -206,7 +206,7 @@ function vpnBkEditor(b) {
   return `<header><span class="zm-simple-lane-icon">${ZMRoutePresets.icon(simpleLaneMeta[b].icon)}</span><div><h3>${simpleLaneMeta[b].title}</h3></div><span class="zm-simple-count">${vpnBkState[b].length}</span></header><div class="field">
     <div class="zm-simple-lane-entries">${rows || '<div class="zm-simple-empty">Пока пусто</div>'}</div>
     <div style="display:flex;gap:6px"><input type="text" id="bkAdd-${b}" placeholder="${vpnBkPlaceholders[b]}" style="flex:1">${btn('vpnBkAdd', 'Добавить', 'sm', { bucket: b })}</div>
-    <div>${btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: b })}</div></div>`;
+    <div>${b==='zapret' ? '<p class="hint">Zapret не выбирает трафик по имени процесса.</p>' : btn('vpnPickApp', '＋ Программа…', 'sm', { bucket: b })}</div></div>`;
 }
 
 function vpnBkPayload() {
@@ -227,6 +227,8 @@ function vpnBucketsHTML(st) {
   if (!vpnBkState) vpnBkInit(st);
   let h = '';
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
+  if ((vpnBkState.zapret || []).some(e => e.on && /\.exe$/i.test(e.text))) h += notice('warn', 'В списке Zapret есть старые правила .exe. Winws не умеет выбирать отдельную программу; перенесите правило в VPN или «Напрямую».');
+  if ((vpnBkState.direct || []).some(e => e.on && /\.exe$/i.test(e.text))) h += notice('warn', 'Прямое правило процесса действует в управляемом Mihomo, но winws не может гарантировать исключение по имени. Защитная проверка Zapret остаётся включённой.');
   h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Выключатель справа отключает строку, не удаляя её: выключенная не работает, пока не включите обратно. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
     <div class="zm-simple-lanes">
       ${['zapret','vpn','direct'].map(b=>`<section class="zm-simple-lane" data-route-lane="${b}">${vpnBkEditor(b)}</section>`).join('')}
@@ -251,17 +253,15 @@ let vpnAppsCache = null, vpnPickerBucket = null;
 function appPickerHTML() {
   if (!vpnPickerBucket || !vpnAppsCache || !vpnBkState) return '';
   const target = vpnPickerBucket;
-  const inBucket = {};
-  for (const b of Object.keys(vpnBucketNames)) {
-    for (const e of vpnBkState[b]) inBucket[e.text.toLowerCase()] = b;
-  }
   const rowHTML = (exe, title, sub, running) => {
-    const here = inBucket[exe.toLowerCase()] === target;
-    const other = inBucket[exe.toLowerCase()] && !here ? inBucket[exe.toLowerCase()] : '';
+    const key = ZMRoutePresets.normalizeDomain(exe);
+    const member = b => key && vpnBkState[b].find(e=>ZMRoutePresets.normalizeDomain(e.text) === key);
+    const here = member(target);
+    const other = Object.keys(vpnBucketNames).filter(b=>b!==target && member(b));
     return `<div class="zm-row app-row" data-search="${esc((title + ' ' + exe).toLowerCase())}">
       <span>${running ? '🟢 ' : ''}<b>${esc(title)}</b> <span class="muted mono">${esc(exe)}</span>${sub ? `<div class="muted" style="font-size:12px">${esc(sub)}</div>` : ''}</span>
-      <span class="right">${other ? `<span class="muted">уже в списке «${vpnBucketNames[other]}»</span>` : ''} ${exe
-        ? btn('vpnAppToggle', here ? '✓ В списке' : 'Добавить', here ? 'sm on' : 'sm', { exe, bucket: target })
+      <span class="right">${other.length ? `<span class="muted">уже в списке ${other.map(b=>'«'+vpnBucketNames[b]+'»').join(', ')}</span>` : ''} ${exe
+        ? btn('vpnAppToggle', here ? (here.on ? '✓ В списке' : 'В списке · выключено') : 'Добавить', here ? 'sm on' : 'sm', { exe, bucket: target })
         : '<span class="muted">путь не найден</span>'}</span></div>`;
   };
   const run = (vpnAppsCache.running || []).map(a => rowHTML(a.exe, a.exe, a.path || '', true)).join('');
@@ -270,7 +270,7 @@ function appPickerHTML() {
     <input type="text" id="appSearch" placeholder="Поиск программы…" style="width:100%;margin:8px 0">
     <b>Сейчас запущены</b><div>${run || '<p class="empty">Ничего не найдено</p>'}</div>
     <b>Установленные</b><div>${inst || '<p class="empty">Ничего не найдено</p>'}</div>
-    <p class="hint">Правило работает по имени программы (telegram.exe), без пути — поэтому переживает обновления программ.</p></div>`;
+    <p class="hint">Правило работает по имени программы (telegram.exe), без пути. Все файлы с одинаковым именем считаются одним процессом; реальный трафик здесь не проверяется.</p></div>`;
 }
 
 function vpnTechHTML(st) {
@@ -414,10 +414,9 @@ ZM.page('vpn', {
       ZM.toast('Для приложения выберите VPN или прямой маршрут','err');return;
     }
     if(from===to && (at===null||at===index))return;
-    const next=JSON.parse(JSON.stringify(vpnBkState)),anchor=Number.isInteger(at)?next[to][at]:null;
-    const [entry]=next[from].splice(index,1);
-    const pos=anchor?next[to].indexOf(anchor)+(after?1:0):next[to].length;
-    next[to].splice(pos,0,entry);vpnBkState=next;vpnBkDirty=true;vpnBkRerender(this.st);
+    const next=ZMRoutePresets.placeEntry(vpnBkState,from,index,to,at,after);
+    if(!next)return;
+    vpnBkState=next;vpnBkDirty=true;vpnBkRerender(this.st);
   },
   focusEntry(bucket,text) {
     const index=vpnBkState?.[bucket]?.findIndex(e=>routeKey(e.text)===routeKey(text));
@@ -639,11 +638,15 @@ ZM.page('vpn', {
       const inp = document.getElementById('bkAdd-' + b.dataset.bucket);
       const v = inp ? inp.value.trim() : '';
       if (!v) { ZM.toast('Впишите сайт или программу', 'err'); return; }
-      vpnBkState[b.dataset.bucket].push({ text: v, on: true });
+      if (/\.exe$/i.test(v)) {
+        if (b.dataset.bucket==='zapret') { ZM.toast('Для приложения выберите VPN или прямой маршрут','err'); return; }
+        vpnBkState=ZMRoutePresets.moveDomains(vpnBkState,b.dataset.bucket,[v]);
+      } else vpnBkState[b.dataset.bucket].push({ text: v, on: true });
       vpnBkDirty = true;
       vpnBkRerender(this.st);
     },
     async vpnPickApp(b) {
+      if (b.dataset.bucket==='zapret') { ZM.toast('Для приложения выберите VPN или прямой маршрут','err'); return; }
       vpnPickerBucket = b.dataset.bucket;
       if (!vpnAppsCache) {
         vpnAppsCache = await ZM.api('vpn_apps').catch(() => ({ running: [], installed: [] }));
@@ -667,8 +670,11 @@ ZM.page('vpn', {
       if (!vpnBkState) return;
       const bucket = b.dataset.bucket, list = vpnBkState[bucket];
       const exe = b.dataset.exe;
-      const i = list.findIndex(e => e.text.toLowerCase() === exe.toLowerCase());
-      if (i >= 0) list.splice(i, 1);
+      if (!list || !/\.exe$/i.test(exe)) return;
+      if (bucket==='zapret') { ZM.toast('Для приложения выберите VPN или прямой маршрут','err'); return; }
+      const key = ZMRoutePresets.normalizeDomain(exe);
+      const matches = e => ZMRoutePresets.normalizeDomain(e.text) === key;
+      if (list.some(matches)) vpnBkState[bucket] = list.filter(e => !matches(e));
       else vpnBkState = ZMRoutePresets.moveDomains(vpnBkState, bucket, [exe]);
       vpnBkDirty = true;
       vpnBkRerender(this.st);
