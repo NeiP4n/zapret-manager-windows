@@ -1120,6 +1120,12 @@ func decodeVPNBuckets(a Args) (b, off routing.VPNBuckets, err error) {
 			return b, off, fmt.Errorf("неверный список маршрутов %s: %w", field.key, err)
 		}
 	}
+	if err := routing.ValidateProcessBuckets(b); err != nil {
+		return b, off, err
+	}
+	if err := routing.ValidateProcessBuckets(off); err != nil {
+		return b, off, err
+	}
 	return b, off, nil
 }
 

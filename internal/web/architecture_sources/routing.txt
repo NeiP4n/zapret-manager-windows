@@ -513,6 +513,9 @@ func Generate(c Config) (M, error) {
 		m["rules"] = []string{"MATCH,DIRECT"}
 		return m, nil
 	}
+	if err := validateProcessConfig(c); err != nil {
+		return nil, err
+	}
 	var proxies []M
 	providers := M{}
 	ruleProv := M{}
@@ -992,6 +995,13 @@ func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart b
 	mu.Unlock()
 	c.Foreign = &snap
 	direct = c.TrafficMode == TrafficModeDirect
+	if !direct {
+		// Reject malformed legacy input before DNS, policy-file writes or
+		// engine restart. Deferred error handling closes the Zapret gate.
+		if err := validateProcessConfig(c); err != nil {
+			return err
+		}
+	}
 	var endpoints []string
 	var dnsErr error
 	if !direct {
