@@ -541,6 +541,11 @@ func keysFromConf(c string) *Keys {
 	return k
 }
 
+// probeHandshakeFresh checks the observation used by manual endpoint probing.
+func probeHandshakeFresh(current, previous int64, start, now time.Time) bool {
+	return current > 0 && current > previous && current >= start.Unix() && current <= now.Unix()
+}
+
 // GenerateWarp creates/refreshes WARP.conf and (optionally) probes endpoints by bringing the
 // tunnel up and waiting for a handshake (_awg_try).
 func GenerateWarp(j *app.Job, o WarpOpts) error {
@@ -576,6 +581,10 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 			break
 		}
 		j.Say("==> [%d/%d] Пробуем %s", idx+1, len(eps), ep)
+		// SaveConf may itself restart a running tunnel. Read the uncached
+		// timestamp after saving, immediately before this attempt starts.
+		previous := handshake(WarpName)
+		start := time.Now()
 		if err := Start(WarpName); err != nil {
 			j.Say("   !! %v", err)
 			continue
@@ -583,16 +592,16 @@ func GenerateWarp(j *app.Job, o WarpOpts) error {
 		ok := false
 		for i := 0; i < 10 && !j.Stopped(); i++ {
 			time.Sleep(time.Second)
-			if handshake(WarpName) > 0 {
+			if current := handshake(WarpName); !j.Stopped() && probeHandshakeFresh(current, previous, start, time.Now()) {
 				ok = true
 				break
 			}
 		}
 		if ok {
-			j.Say("   ✓ рукопожатие есть — используем %s", ep)
+			j.Say("   ✓ новое рукопожатие — используем %s", ep)
 			return nil
 		}
-		j.Say("   нет рукопожатия")
+		j.Say("   нет нового рукопожатия")
 		_ = Stop(WarpName)
 	}
 	if probe {
