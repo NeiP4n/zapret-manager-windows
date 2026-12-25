@@ -117,12 +117,17 @@ func TestAWGMutationImmediateAckAndCancel(t *testing.T) {
 		res, err := awgMutation(context.Background(), "fake operation", func(j *app.Job) error { close(entered); <-j.Ctx().Done(); return nil })
 		result <- answer{res, err}
 	}()
-	defer app.CancelJob(awg.MutationJob)
+	var handle string
 	select {
 	case r := <-result:
-		if r.err != nil || r.res.(M)["job"] != awg.MutationJob {
+		if r.err != nil {
 			t.Fatalf("ack: %+v", r)
 		}
+		handle, _ = r.res.(M)["job"].(string)
+		if handle == "" || handle == awg.MutationJob {
+			t.Fatal("expected immutable instance handle")
+		}
+		defer app.CancelJob(handle)
 	case <-time.After(time.Second):
 		t.Fatal("API waited for the pending operation")
 	}
@@ -131,12 +136,12 @@ func TestAWGMutationImmediateAckAndCancel(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("worker not started")
 	}
-	if !app.CancelJob(awg.MutationJob) {
+	if !app.CancelJob(handle) {
 		t.Fatal("cancel failed")
 	}
 	limit := time.Now().Add(2 * time.Second)
 	for {
-		st := app.JobState(awg.MutationJob)
+		st := app.JobState(handle)
 		if st.Exists && !st.Running {
 			if !st.Failed {
 				t.Fatal("cancelled operation reported success")

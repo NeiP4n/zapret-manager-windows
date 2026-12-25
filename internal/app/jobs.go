@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 type Job struct {
 	Name      string
 	Label     string
+	guard     string // serialization key; distinct from an instance handle
 	ctx       context.Context
 	cancel    context.CancelFunc
 	mu        sync.Mutex
@@ -151,22 +154,88 @@ func StartJobContext(ctx context.Context, name, label string, fn func(j *Job) er
 	return err
 }
 
+// StartGroupedJobContext starts a job with an immutable instance handle and a
+// shared exclusion group. A late status/log/cancel request for an older handle
+// can never target a successor. Like StartJobContext, the worker is independent
+// of the initiating request's lifetime.
+func StartGroupedJobContext(ctx context.Context, group, label string, fn func(j *Job) error) (string, error) {
+	if group == "" {
+		return "", fmt.Errorf("пустая группа операции")
+	}
+	name := group + "-" + rand.Text()
+	j, err := startJobWithGuard(name, group, label, fn)
+	if err != nil {
+		return "", err
+	}
+	return j.Name, nil
+}
+
 // Return the exact instance so synchronous waiters cannot attach to a
-// successor with the same name.
+// successor with the same name. Legacy callers retain their named handles.
 func startJob(name, label string, fn func(j *Job) error) (*Job, error) {
+	return startJobWithGuard(name, name, label, fn)
+}
+
+// Keep recent completed immutable handles in memory; older records can be
+// served by the bounded disk journal, or explicitly reported as unavailable.
+// A timed-out worker which has not returned is never pruned or released.
+const groupedJobRetain = 64
+
+// Caller holds jobsMu. Only completed instance jobs are evicted.
+func pruneGroupedJobsLocked() {
+	type record struct {
+		name    string
+		started time.Time
+	}
+	var done []record
+	for name, j := range jobs {
+		if j.guard == name || j.guard == "" {
+			continue
+		}
+		j.mu.Lock()
+		completed := j.finished && !j.running && j.goroutineDone
+		j.mu.Unlock()
+		if completed {
+			done = append(done, record{name, j.started})
+		}
+	}
+	if len(done) <= groupedJobRetain {
+		return
+	}
+	sort.Slice(done, func(i, j int) bool {
+		if done[i].started.Equal(done[j].started) {
+			return done[i].name < done[j].name
+		}
+		return done[i].started.Before(done[j].started)
+	})
+	for _, r := range done[:len(done)-groupedJobRetain] {
+		delete(jobs, r.name)
+	}
+}
+
+func startJobWithGuard(name, guard, label string, fn func(j *Job) error) (*Job, error) {
 	jobsMu.Lock()
-	if old, ok := jobs[name]; ok && old.busy() {
+	// Legacy named jobs participate in the same guard, but an immutable handle
+	// is never overwritten, even in the improbable event of an ID collision.
+	if old, ok := jobs[name]; ok && (name != guard || old.guard != name || old.busy()) {
 		jobsMu.Unlock()
 		return nil, ErrBusy
 	}
+	for _, old := range jobs {
+		if old.guard == guard && old.busy() {
+			jobsMu.Unlock()
+			return nil, ErrBusy
+		}
+	}
+	pruneGroupedJobsLocked()
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{Name: name, Label: label, ctx: ctx, cancel: cancel, running: true, started: time.Now(), doneCh: make(chan struct{})}
+	j := &Job{Name: name, Label: label, guard: guard, ctx: ctx, cancel: cancel, running: true, started: time.Now(), doneCh: make(chan struct{})}
 	jobs[name] = j
 	jobsMu.Unlock()
 	Event("job", label)
 	j.journalStart()
 	// Capture both budgets before starting the goroutine.
-	go watchJob(j, jobLimitFor(name), jobWatchGrace)
+	go watchJob(j, jobLimitFor(guard), jobWatchGrace)
 	go func() {
 		var err error
 		returned := false
@@ -180,8 +249,13 @@ func startJob(name, label string, fn func(j *Job) error) (*Job, error) {
 			j.mu.Lock()
 			j.goroutineDone = true
 			j.mu.Unlock()
-			// Retain the terminal record until a successor is registered.
-			// A forced timeout reserves the name until this worker returns.
+			// Retain recent immutable outcomes. In particular the guard
+			// remains reserved until a timed-out worker actually returns.
+			if j.guard != j.Name {
+				jobsMu.Lock()
+				pruneGroupedJobsLocked()
+				jobsMu.Unlock()
+			}
 		}()
 		err = fn(j)
 		returned = true

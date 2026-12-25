@@ -36,7 +36,7 @@ func job(ctx context.Context, name, label string, fn func(j *app.Job) error) (an
 // awgMutation starts a panel operation with the same guard as automatic repair.
 // A cancelled manual operation must never journal success.
 func awgMutation(ctx context.Context, label string, run func(*app.Job) error) (any, error) {
-	return job(ctx, awg.MutationJob, label, func(j *app.Job) error {
+	id, err := app.StartGroupedJobContext(ctx, awg.MutationJob, label, func(j *app.Job) error {
 		if err := j.Ctx().Err(); err != nil {
 			return err
 		}
@@ -46,6 +46,10 @@ func awgMutation(ctx context.Context, label string, run func(*app.Job) error) (a
 		}
 		return j.Ctx().Err()
 	})
+	if err != nil {
+		return nil, fmt.Errorf("«%s» уже выполняется — дождитесь окончания", label)
+	}
+	return M{"job": id}, nil
 }
 
 var once sync.Once
@@ -811,9 +815,9 @@ func register() {
 	reg("awg_status", func(ctx context.Context, a Args) (any, error) { return awg.Status(), nil })
 	reg("awg_client", func(ctx context.Context, a Args) (any, error) {
 		if a.S("action") == "remove" {
-			return job(ctx, awg.MutationJob, "Удаление AmneziaWG", awg.RemoveClient)
+			return awgMutation(ctx, "Удаление AmneziaWG", awg.RemoveClient)
 		}
-		return job(ctx, awg.MutationJob, "Установка AmneziaWG", awg.InstallClient)
+		return awgMutation(ctx, "Установка AmneziaWG", awg.InstallClient)
 	})
 	reg("awg_conf_get", func(ctx context.Context, a Args) (any, error) {
 		c, err := awg.GetConf(a.S("name"))
@@ -850,7 +854,7 @@ func register() {
 	reg("warp_generate", func(ctx context.Context, a Args) (any, error) {
 		var o awg.WarpOpts
 		_ = a.Into("opts", &o)
-		return job(ctx, awg.MutationJob, "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
+		return awgMutation(ctx, "Генерация WARP", func(j *app.Job) error { return awg.GenerateWarp(j, o) })
 	})
 	reg("awg_fix_set", func(ctx context.Context, a Args) (any, error) {
 		if err := awg.FixSetMode(a.S("mode")); err != nil {
