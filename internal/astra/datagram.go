@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -54,17 +55,37 @@ func startDatagram() (*Datagram, error) {
 	return d, nil
 }
 
-// A managed mixed listener needs the same port for TCP and UDP. Ask the
-// kernel for a TCP ephemeral port first (the TCP and UDP available ranges
-// can differ), then check UDP while that TCP listener is still reserved.
-// A transient rejection must not poison the next attempt. This is a probe,
-// not a reservation across the later external managed-listener handoff.
-const datagramExitAttempts = 32
+// A managed mixed listener needs the same port for TCP and UDP. The
+// kernel-selected TCP port can be followed by a run of TCP-only ports
+// (and the reverse holds for UDP-first). Try a few kernel selections,
+// then a bounded, dispersed permutation of the IANA dynamic port range.
+// The OS must permit both binds; no system ranges or settings are changed.
+// This is still only a probe, not a reservation across the later external
+// managed-listener handoff.
+const (
+	datagramKernelAttempts   = 4
+	datagramExplicitAttempts = 128
+	datagramExitAttempts     = datagramKernelAttempts + datagramExplicitAttempts
+	dynamicPortBase          = 49152
+	dynamicPortCount         = 16384
+)
 
 func probeDatagramExit(tcpListen func(netip.AddrPort) (net.Listener, error), udpListen func(netip.AddrPort) (*net.UDPConn, error)) (netip.AddrPort, error) {
 	var failures []error
+	// An odd stride is coprime to this power-of-two range, so no explicit
+	// candidate repeats. Skip near-sequential strides to spread probes.
+	start := randv2.Uint32N(dynamicPortCount)
+	stride := 2*randv2.Uint32N(dynamicPortCount/2) + 1
+	if stride < 257 || stride > dynamicPortCount-257 {
+		stride = 4097
+	}
 	for attempt := 1; attempt <= datagramExitAttempts; attempt++ {
-		tcp, err := tcpListen(netip.AddrPortFrom(localUDP, 0))
+		port := uint16(0)
+		if attempt > datagramKernelAttempts {
+			offset := (start + uint32(attempt-datagramKernelAttempts-1)*stride) % dynamicPortCount
+			port = uint16(dynamicPortBase + offset)
+		}
+		tcp, err := tcpListen(netip.AddrPortFrom(localUDP, port))
 		if err != nil {
 			failures = append(failures, fmt.Errorf("attempt %d TCP allocate: %w", attempt, err))
 			continue
