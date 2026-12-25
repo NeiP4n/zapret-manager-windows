@@ -85,7 +85,12 @@ function simpleRulePack(text) {
       }
     }
   }
-  return simplePackRuleIndex.get(ZMRoutePresets.normalizeDomain(text));
+  const exact = simplePackRuleIndex.get(ZMRoutePresets.normalizeDomain(text));
+  if (exact) return exact;
+  // Match the existing boundary-aware catalog classifier only when there
+  // is no exact entry. Preserve exact catalog precedence for shared hosts.
+  const fallback = ZMRoutePresets.classifyTarget(text);
+  return fallback ? {category:fallback.id,categoryTitle:fallback.title,id:fallback.bundle,title:fallback.bundleTitle,primary:false} : undefined;
 }
 const simpleFlatClosed = new Set();
 const simpleFlatHasFilter = () => !!(simpleFilterQuery.trim() || simpleFilterRoute);
@@ -170,7 +175,7 @@ function simpleFlatGroupMatches(type,id,row) {
 function simpleFlatGroupPlan(type,id,snapshot,scope='all') {
   const label=simpleFlatGroupLabel(type,id);
   if(!label||!snapshot||!(scope==='all'||Object.hasOwn(simpleDestinations,scope)))return null;
-  const buckets={},off={},counts={};
+  const buckets={},off={},counts={},preview=[];
   let removed=0;
   const key=line=>String(line).trim().toLowerCase();
   for(const bucket of ['vpn','direct','zapret']){
@@ -180,6 +185,7 @@ function simpleFlatGroupPlan(type,id,snapshot,scope='all') {
     const inactive=matched.filter(row=>disabled.has(key(row))).length;
     counts[bucket]={active:matched.length-inactive,off:inactive,total:matched.length};
     if(scope==='all'||scope===bucket){
+      for(const raw of matched)preview.push({bucket,raw,on:!disabled.has(key(raw))});
       const removedKeys=new Set(matched.map(key));
       buckets[bucket]=rows.filter(row=>!simpleFlatGroupMatches(type,id,row)).join('\n');
       off[bucket]=offRows.filter(row=>!removedKeys.has(key(row))).join('\n');
@@ -189,12 +195,19 @@ function simpleFlatGroupPlan(type,id,snapshot,scope='all') {
       off[bucket]=snapshot.off[bucket];
     }
   }
-  return {label,counts,removed,target:{buckets,off}};
+  return {label,counts,removed,rows:preview,target:{buckets,off}};
 }
 function simpleFlatGroupCountText(plan,scope) {
   return ['vpn','direct','zapret'].filter(k=>scope==='all'||scope===k).map(k=>{
     const c=plan.counts[k];return simpleDestinations[k]+': '+c.active+' активных, '+c.off+' выключенных';
   }).join('; ');
+}
+
+function simpleFlatGroupPreviewHTML(plan,scope) {
+  const summary=esc(simpleFlatGroupCountText(plan,scope)+'. Всего '+plan.removed+' правил, включая скрытые строки. Другие группы сохранятся.');
+  const rows=plan.rows.map(({bucket,raw,on})=>
+    '<span class="zm-flat-delete-row" data-delete-preview-row data-route="'+esc(bucket)+'" data-state="'+(on?'active':'off')+'"><span>'+esc(simpleDestinations[bucket]+' · '+(on?'активно':'выключено'))+'</span><code>'+esc(raw)+'</code></span>').join('');
+  return summary+'<span class="zm-flat-delete-preview" role="region" aria-label="Полный список удаляемых правил" tabindex="0">'+rows+'</span>';
 }
 
 function simpleFlatDisclosure(type, id, label, count, body, scope, index, length) {
@@ -959,7 +972,7 @@ ZM.page('simple', {
       if(!current()||btn.disabled||!draft.dialog?.isConnected||!draft.dialog.contains(btn)||modal?.hidden||modal?.inert)return;
       const plan=simpleFlatGroupPlan(draft.type,draft.id,draft.baseline,scope);
       if(!plan?.removed)return;
-      const yes=await ZM.confirm('Удалить группу '+plan.label+'?',esc(simpleFlatGroupCountText(plan,scope)+'. Всего '+plan.removed+' правил, включая скрытые строки. Другие группы сохранятся.'),'Удалить и применить',true);
+      const yes=await ZM.confirm('Удалить группу '+plan.label+'?',simpleFlatGroupPreviewHTML(plan,scope),'Удалить и применить',true);
       if(!yes||!current()){if(simpleFlatGroupDraft===draft)simpleFlatGroupDraft=null;return;}
       simpleFlatGroupDraft=null;
       await simpleCommit(null,'Удаление группы маршрутов',false,{kind:'delete',receipt:'',target:plan.target});

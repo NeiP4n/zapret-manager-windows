@@ -5265,3 +5265,15 @@ body:has(#toasts > .toast) > #zm-scroll-location { visibility:hidden; }
 /* Flat visual ordering: dedicated controls, never a routing action. */
 .zm-flat-order-controls { display:inline-flex; flex:0 0 auto; align-items:center; gap:3px; }
 .zm-flat-order-move { inline-size:26px; min-inline-size:26px; block-size:26px; padding:2px; flex:none; }
+
+/* The final destructive confirmation exposes the complete raw plan.
+   Bound only the viewport, never the number of listed rules. */
+.zm-flat-delete-preview {
+  display:block; max-block-size:min(40vh,18rem); overflow:auto;
+  margin-block-start:8px; padding:6px; border:1px solid var(--line);
+  border-radius:6px; text-align:start; min-inline-size:0;
+}
+.zm-flat-delete-row { display:block; padding:4px; min-inline-size:0; overflow-wrap:anywhere; }
+.zm-flat-delete-row + .zm-flat-delete-row { border-block-start:1px solid var(--line); }
+.zm-flat-delete-row > span { display:block; font-size:.8em; color:var(--muted); }
+.zm-flat-delete-row > code { display:block; white-space:pre-wrap; overflow-wrap:anywhere; }

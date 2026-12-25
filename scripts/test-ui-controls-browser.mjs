@@ -13,6 +13,7 @@ import { runGridFrameChecks } from './ui-grid-frame-regressions.mjs';
 import { checkResources } from './ui-resources-regression.mjs';
 import { checkSystemGeometry } from './ui-system-geometry.mjs';
 import { checkFlatReorder, checkFlatReload, checkFlatKeyboardAndGeometry } from './ui-flat-reorder-regression.mjs';
+import { checkFlatDeletePreview } from './ui-flat-delete-preview.mjs';
 import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
 function fixture() {
@@ -964,6 +965,7 @@ try {
       return errors.length?errors:true;
     }finally{ZM.api=original;}
   })()`);
+  await diagnostic.run('exact full raw delete preview',()=>checkFlatDeletePreview({rpc,evaluate}));
   await check('styled native checkbox, mixed state and reduced motion', `(()=>{
     const d=document.createElement('details');d.className='zm-disclosure';d.innerHTML='<summary>Test</summary><label class="zm-check-row"><input type="checkbox">Test</label>';
     document.body.append(d);d.open=true;const c=d.querySelector('input');c.indeterminate=true;

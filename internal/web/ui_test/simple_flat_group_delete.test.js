@@ -29,7 +29,7 @@ function fixture(opts={}){
       return {job:args.group_edit.kind==='delete'?'fixture-delete':'fixture-undo'};
     }
   };
-  const ctx=vm.createContext({window:{},ZM,esc:String,routeDisplayName:String,document:{getElementById:()=>null,querySelector:()=>null,querySelectorAll:()=>[]}});
+  const ctx=vm.createContext({window:{},ZM,esc:s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),routeDisplayName:String,document:{getElementById:()=>null,querySelector:()=>null,querySelectorAll:()=>[]}});
   for(const name of ['route_presets.js','p_simple.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../ui',name),'utf8'),ctx,{filename:name});
   ctx.routeKey=x=>ctx.window.ZMRoutePresets.normalizeDomain(x);
   vm.runInContext('simpleStatus='+JSON.stringify(backend)+';simpleRouteState=ZMRoutePresets.parseBuckets(simpleStatus.buckets,simpleStatus.buckets_off);',ctx);
@@ -98,4 +98,38 @@ test('backup failure or mismatching readback never grants a group undo receipt',
     const f=fixture({[mode]:true});f.open();await f.apply('vpn');
     assert.equal(f.state(),null,mode);
   }
+});
+test('exact catalog identity remains unchanged and suffix picks longest boundary',()=>{
+  const f=fixture(),run=x=>vm.runInContext(x,f.ctx);
+  const exact=run('Object.values(ZMRoutePresets.bundles).flatMap(b=>[...b.domains,...(b.apps||[])]).map(x=>[x,simpleRulePack(x)?.id||null,ZMRoutePresets.classifyTarget(x)?.bundle||null])');
+  assert.ok(exact.length>=307);for(const [x,a,b] of exact)assert.equal(a,b,x);
+  const classify=x=>run('simpleRulePack('+JSON.stringify(x)+')?.id||null');
+  for(const [x,id] of [['gateway.discord.com','discord'],['gateway.youtube.com','youtube'],['gateway.music.youtube.com','youtubemusic'],['gateway.deadbydaylight.com','dbd']])assert.equal(classify(x),id,x);
+  for(const x of ['notdiscord.com','evil-discord.com','discord.com.evil.example','https://discord.com','discord.com:443','discord.com.exe'])assert.equal(classify(x),null,x);
+  assert.equal(classify('"C:\\Apps\\DeadByDaylight-Win64-Shipping.exe"'),classify('DeadByDaylight-Win64-Shipping.exe'));
+});
+test('suffix deletion previews every raw occurrence, route and off state before confirmation',async()=>{
+  const rows=['discord.com','  GATEWAY.Discord.com  ',...Array.from({length:45},(_,i)=>'n'+i+'.discord.com')];
+  const unrelated=['notdiscord.com','discord.com.evil.example','C:\\Apps\\OTHER.EXE','other.exe'];
+  const b=lanes([...rows,...unrelated].join('\n'),'direct.discord.com','zapret.discord.com');
+  const o=lanes('gateway.discord.com\nn44.discord.com','direct.discord.com');
+  const f=fixture({buckets:b,off:o,cancel:true});
+  const p=f.plan('bundle','discord','vpn');
+  assert.equal(p.removed,47);
+  assert.deepEqual(p.counts.vpn,{active:45,off:2,total:47});
+  assert.deepEqual(p.rows,rows.map((raw,i)=>({bucket:'vpn',raw,on:i!==1&&i!==46})));
+  assert.deepEqual(p.target.buckets,lanes(unrelated.join('\n'),'direct.discord.com','zapret.discord.com'));
+  assert.deepEqual(p.target.off,lanes('','direct.discord.com',''));
+  f.open('bundle','discord');await f.apply('vpn');
+  assert.equal(f.writes.length,0);
+  const html=f.confirms[0][1];assert.equal((html.match(/data-delete-preview-row/g)||[]).length,47);
+  assert.match(html,/  GATEWAY\.Discord\.com  /);
+  assert.doesNotMatch(html,/direct\.discord\.com|zapret\.discord\.com|notdiscord\.com/);
+});
+test('all route preview includes exact raw custom text safely escaped',async()=>{
+  const f=fixture({buckets:lanes('custom<script>','another.example','last.example'),off:lanes('custom<script>'),cancel:true});
+  const p=f.plan('category','custom','all');
+  assert.deepEqual(p.rows,[{bucket:'vpn',raw:'custom<script>',on:false},{bucket:'direct',raw:'another.example',on:true},{bucket:'zapret',raw:'last.example',on:true}]);
+  f.open('category','custom');await f.apply('all');
+  const html=f.confirms[0][1];assert.match(html,/custom&lt;script&gt;/);assert.doesNotMatch(html,/<script>/);assert.equal(f.writes.length,0);
 });
