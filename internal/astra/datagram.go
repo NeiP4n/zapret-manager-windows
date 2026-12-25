@@ -3,6 +3,7 @@ package astra
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -37,31 +38,49 @@ func startDatagram() (*Datagram, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The return port must be available to both the TCP and UDP sides of
-	// the managed listener. Only reserve it while constructing the config.
-	var exit netip.AddrPort
-	for i := 0; i < 8; i++ {
-		candidate, e := bindDatagram()
-		if e != nil {
-			break
-		}
-		ep := candidate.LocalAddr().(*net.UDPAddr).AddrPort()
-		tcp, e := net.Listen("tcp4", ep.String())
-		candidate.Close()
-		if e == nil {
-			tcp.Close()
-			exit = ep
-			break
-		}
-	}
-	if !exit.IsValid() {
+	exit, err := probeDatagramExit(
+		func(ep netip.AddrPort) (net.Listener, error) { return net.Listen("tcp4", ep.String()) },
+		func(ep netip.AddrPort) (*net.UDPConn, error) {
+			return net.ListenUDP("udp4", net.UDPAddrFromAddrPort(ep))
+		},
+	)
+	if err != nil {
 		in.Close()
-		return nil, errors.New("нет порта для UDP ASTRA")
+		return nil, err
 	}
 	d := &Datagram{in: in, exit: exit, Password: rand.Text(), peers: make(map[netip.AddrPort]*net.UDPConn)}
 	d.wg.Add(1)
 	go d.receive()
 	return d, nil
+}
+
+// A managed mixed listener needs the same port for TCP and UDP. Ask the
+// kernel for a TCP ephemeral port first (the TCP and UDP available ranges
+// can differ), then check UDP while that TCP listener is still reserved.
+// A transient rejection must not poison the next attempt. This is a probe,
+// not a reservation across the later external managed-listener handoff.
+const datagramExitAttempts = 32
+
+func probeDatagramExit(tcpListen func(netip.AddrPort) (net.Listener, error), udpListen func(netip.AddrPort) (*net.UDPConn, error)) (netip.AddrPort, error) {
+	var failures []error
+	for attempt := 1; attempt <= datagramExitAttempts; attempt++ {
+		tcp, err := tcpListen(netip.AddrPortFrom(localUDP, 0))
+		if err != nil {
+			failures = append(failures, fmt.Errorf("attempt %d TCP allocate: %w", attempt, err))
+			continue
+		}
+		ep := tcp.Addr().(*net.TCPAddr).AddrPort()
+		udp, err := udpListen(ep)
+		if err != nil {
+			tcp.Close()
+			failures = append(failures, fmt.Errorf("attempt %d UDP probe: %w", attempt, err))
+			continue
+		}
+		udp.Close()
+		tcp.Close()
+		return ep, nil
+	}
+	return netip.AddrPort{}, fmt.Errorf("нет порта для UDP ASTRA (%d попыток): %w", datagramExitAttempts, errors.Join(failures...))
 }
 
 func (d *Datagram) Ports() (uint16, uint16) {
