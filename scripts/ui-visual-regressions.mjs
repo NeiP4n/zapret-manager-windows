@@ -134,17 +134,83 @@ export async function runVisualRegressions({rpc,evaluate}) {
       return {confirmed,draft,switched:document.getElementById('rl-name')?.value};
     }finally{routeLists=saved;ZM.closeModal();}
   },r=>{assert.ok(r.confirmed,JSON.stringify(r));assert.deepEqual(r.draft,{name:'Unsaved',items:'audit.example',route:'direct',id:''});assert.equal(r.switched,'Existing');});
-  await check('V-009 replacing a running job dialog cannot report a successful operation',async()=>{
-    const api=ZM.api.bind(ZM);try{
-      ZM.uiMode='advanced';await ZM.go('system');let logReads=0;
-      ZM.api=(c,a,o)=>c==='audit_job'?Promise.resolve({job:'audit-job'}):c==='log_tail'?(logReads++,Promise.resolve({lines:[],state:{exists:true,running:true}})):api(c,a,o);
-      const pending=ZM.call('audit_job',{}, {reload:false,mode:'auto'});
-      await new Promise(r=>setTimeout(r,60));
-      ZM.modal('<h3>Другой диалог</h3><button data-x="no">Отмена</button>');
-      const result=await Promise.race([pending,new Promise(r=>setTimeout(()=>r('pending'),500))]);
-      return {logReads,result,active:ZM.activeJobCount};
-    }finally{ZM.closeModal();ZM.api=api;}
-  },r=>{assert.ok(r.logReads>=1);assert.equal(r.result,null,JSON.stringify(r));assert.equal(r.active,0);});
+  await check('V-009 replacing a running job dialog cannot report success early or cancel the job',async()=>{
+    const api=ZM.api,toast=ZM.toast;
+    const cases=[];
+    const waitFor=async(predicate,label)=>{
+      const deadline=Date.now()+5000;
+      while(!predicate()){
+        if(Date.now()>deadline)throw Error('Timed out: '+label);
+        await new Promise(r=>setTimeout(r,20));
+      }
+    };
+    for(const failed of [false,true]){
+      ZM.uiMode='advanced';await ZM.go('system');
+      const job='audit-job-'+(failed?'fail':'ok'), calls=[], notices=[];
+      let terminal=false, settled=false, result, pending;
+      try{
+        ZM.api=async(c,a,o)=>{
+          if(c==='audit_job'){calls.push({c});return {job};}
+          if(c==='jobs_cancel'){calls.push({c,job:a?.job});return {};}
+          if(c==='job_status'){
+            calls.push({c,job:a?.job,terminal});
+            return {exists:true,running:!terminal,started:'audit-start',failed:terminal&&failed,
+              error:terminal&&failed?'audit terminal failure':''};
+          }
+          if(c==='log_tail'){
+            calls.push({c,job:a?.job});
+            return {lines:[],state:{exists:true,running:true}};
+          }
+          return api.call(ZM,c,a,o);
+        };
+        ZM.toast=function(message,kind){notices.push({message,kind});return toast.call(ZM,message,kind);};
+        pending=ZM.call('audit_job',{}, {reload:false,mode:'auto'}).then(value=>{result=value;settled=true;});
+        await waitFor(()=>calls.some(c=>c.c==='job_status')&&calls.some(c=>c.c==='log_tail')&&document.querySelector('#modal #jlog'),'initial job dialog/status');
+        const initial={active:ZM.activeJobCount,settled,logReads:calls.filter(c=>c.c==='log_tail').length};
+        ZM.modal('<h3 id="audit-replacement">Другой диалог</h3><button data-x="no">Отмена</button>');
+        const statusAtReplace=calls.filter(c=>c.c==='job_status').length;
+        // A *new* authoritative running poll after replacement proves
+        // the watcher survives independently of the dismissed log dialog.
+        await waitFor(()=>calls.filter(c=>c.c==='job_status').length>statusAtReplace||settled,'running status after replacement');
+        const whileRunning={active:ZM.activeJobCount,settled,replaced:!!document.querySelector('#audit-replacement'),
+          statusReads:calls.filter(c=>c.c==='job_status').length,logReads:calls.filter(c=>c.c==='log_tail').length};
+        terminal=true;
+        await waitFor(()=>settled,'terminal status result');
+        cases.push({failed,job,initial,whileRunning,result,active:ZM.activeJobCount,
+          replacementStillOpen:!!document.querySelector('#audit-replacement'),statusAtReplace,calls,notices});
+      }finally{
+        // Drain the mocked worker before restoring the fixture API so a
+        // failed assertion cannot leak an unfinished watcher into V-010.
+        terminal=true;
+        if(pending&&!settled)await Promise.race([pending,new Promise(r=>setTimeout(r,6000))]);
+        ZM.closeModal();ZM.api=api;ZM.toast=toast;
+      }
+    }
+    return cases;
+  },cases=>{
+    assert.equal(cases.length,2);
+    for(const c of cases){
+      assert.equal(c.initial.active,1,JSON.stringify(c));
+      assert.equal(c.initial.settled,false,JSON.stringify(c));
+      assert.ok(c.initial.logReads>=1,JSON.stringify(c));
+      assert.equal(c.whileRunning.active,1,JSON.stringify(c));
+      assert.equal(c.whileRunning.settled,false,JSON.stringify(c));
+      assert.ok(c.whileRunning.replaced&&c.replacementStillOpen,JSON.stringify(c));
+      assert.ok(c.whileRunning.statusReads>c.statusAtReplace,JSON.stringify(c));
+      assert.equal(c.whileRunning.logReads,c.initial.logReads,JSON.stringify(c));
+      assert.equal(c.calls.filter(x=>x.c==='audit_job').length,1,JSON.stringify(c));
+      assert.equal(c.calls.filter(x=>x.c==='jobs_cancel').length,0,JSON.stringify(c));
+      assert.ok(c.calls.filter(x=>x.c!=='audit_job').every(x=>x.job===c.job),JSON.stringify(c));
+      const statuses=c.calls.filter(x=>x.c==='job_status');
+      assert.ok(statuses.length>=3&&!statuses[0].terminal&&!statuses[1].terminal&&statuses.at(-1).terminal,JSON.stringify(c));
+      assert.equal(c.active,0,JSON.stringify(c));
+      if(c.failed){
+        assert.equal(c.result,null,JSON.stringify(c));
+        assert.ok(c.notices.some(n=>n.kind==='err'&&n.message==='audit terminal failure'),JSON.stringify(c));
+      }else assert.deepEqual(c.result,{job:c.job},JSON.stringify(c));
+      assert.ok(!c.notices.some(n=>n.kind==='ok'),JSON.stringify(c));
+    }
+  });
   await size(320);
   await check('V-010 simple appearance intro wraps at maximum typography in both themes and every layout',async()=>{
     const result=[];
