@@ -327,8 +327,21 @@ func AutoBackup(reason string) error {
 }
 
 func autoBackupLocked(reason string) error {
-	if _, err := createBackupLocked("Автобэкап: "+reason, true, reason); err != nil {
-		return err
+	_, err := autoBackupInfoLocked(reason)
+	return err
+}
+
+// AutoBackupInfo retains the same verified backup and pruning policy while
+// exposing this operation's specific archive for a bound undo receipt.
+func AutoBackupInfo(reason string) (BackupInfo, error) {
+	AppearanceMu.Lock()
+	defer AppearanceMu.Unlock()
+	return autoBackupInfoLocked(reason)
+}
+func autoBackupInfoLocked(reason string) (BackupInfo, error) {
+	info, err := createBackupLocked("Автобэкап: "+reason, true, reason)
+	if err != nil {
+		return BackupInfo{}, err
 	}
 	var autos []BackupInfo
 	for _, b := range ListBackups() {
@@ -342,7 +355,7 @@ func autoBackupLocked(reason string) error {
 			_ = DeleteBackup(b.File)
 		}
 	}
-	return nil
+	return info, nil
 }
 
 // ListBackups returns the stored copies, newest first.

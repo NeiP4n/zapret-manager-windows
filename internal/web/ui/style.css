@@ -5244,3 +5244,8 @@ body:has(#toasts > .toast) > #zm-scroll-location { visibility:hidden; }
 .astra-traffic #astra-state { overflow-wrap: anywhere; }
 .astra-traffic .zm-actions { flex-wrap: wrap; }
 .astra-traffic :is(#astra-programs,#astra-solo-info,#astra-mode-info)[hidden] { display: none; }
+
+/* Explicit group deletion in the flat editor; leave the disclosure and
+   rule rows independent at narrow widths. */
+.zm-flat-group-delete { flex:0 0 auto; padding:2px 6px; min-inline-size:0; }
+.zm-flat-group-delete svg { inline-size:14px; block-size:14px; }

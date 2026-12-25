@@ -1204,6 +1204,25 @@ func register() {
 		if err != nil {
 			return nil, err
 		}
+		if raw, present := a["group_edit"]; present {
+			if err := exactGroupRuleShape(a); err != nil {
+				return nil, err
+			}
+			kind, receipt, err := decodeGroupRuleEdit(raw)
+			if err != nil {
+				return nil, err
+			}
+			if err := routing.ValidateGroupRuleEdit(kind, receipt, b, off, expected); err != nil {
+				return nil, err
+			}
+			id, err := app.StartGroupedJobContext(ctx, "routing", "Групповая операция маршрутов", func(j *app.Job) error {
+				return routing.VPNGroupRuleEdit(j.Ctx(), kind, receipt, j.Name, b, off, expected)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("маршрутизация уже выполняется — дождитесь окончания")
+			}
+			return M{"job": id}, nil
+		}
 		return job(ctx, "routing", "Маршрутизация VPN", func(j *app.Job) error {
 			return routing.VPNSetBucketsChecked(j.Ctx(), b, off, expected)
 		})
@@ -1249,6 +1268,39 @@ func register() {
 	reg("vpn_foreign_off", func(ctx context.Context, a Args) (any, error) {
 		return nil, routing.SetForeignOff(a.B("off"))
 	})
+}
+
+func exactGroupRuleShape(a Args) error {
+	for _, name := range []string{"buckets", "off"} {
+		value, ok := a[name].(map[string]any)
+		if !ok || len(value) != 3 {
+			return fmt.Errorf("неполный точный список групповой операции")
+		}
+		for _, lane := range []string{"vpn", "direct", "zapret"} {
+			if _, ok := value[lane].(string); !ok {
+				return fmt.Errorf("неполный точный список групповой операции")
+			}
+		}
+	}
+	return nil
+}
+
+// A distinct, validated marker opts into the restricted group transaction.
+// The normal save path never interprets or broadens its meaning.
+func decodeGroupRuleEdit(raw any) (kind, receipt string, err error) {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) != 2 {
+		return "", "", fmt.Errorf("неверная групповая операция")
+	}
+	kind, ok = m["kind"].(string)
+	if !ok || (kind != routing.GroupRulesDelete && kind != routing.GroupRulesRestore) {
+		return "", "", fmt.Errorf("неизвестная групповая операция")
+	}
+	receipt, ok = m["receipt"].(string)
+	if !ok || (kind == routing.GroupRulesDelete && receipt != "") || (kind == routing.GroupRulesRestore && receipt == "") {
+		return "", "", fmt.Errorf("неверный идентификатор восстановления")
+	}
+	return kind, receipt, nil
 }
 
 // Decode both lists before starting a job: malformed data must never

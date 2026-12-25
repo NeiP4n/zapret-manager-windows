@@ -552,25 +552,56 @@ try {
     routeLists={lists:[],aliases:{}};localStorage.removeItem(ROUTE_LIST_KEY);
     await ZM.refresh();return ok;
   })()`);
-  // Keep the accepted group-level capability as a strict assertion,
-  // even when one editor is missing it. The advanced path must still be
-  // checked independently and cancellation must not mutate either state.
-  await check('route group deletion is available in both editors and respects cancellation', `(async()=>{
-    const confirm=ZM.confirm,save=saveSharedRouteState,failures=[];
+  await check('simple group deletion selects a route, preserves aliases, cancels and undoes exactly', `(async()=>{
+    const api=ZM.api,call=ZM.call,confirm=ZM.confirm,priorUndo=simpleUndo,priorTxn=simpleRuleTxn;
+    const priorQuery=simpleFilterQuery,priorFilter=simpleFilterRoute,priorLimit=simpleFlatLimit;
+    const original={vpn:'YouTube.com\\nC:\\\\Apps\\\\GAME.EXE\\ngame.exe\\ndiscord.com\\ngooglevideo.com',direct:'ytimg.com\\nkeep.example',zapret:'youtube.com'};
+    const off={vpn:'game.exe\\ngooglevideo.com',direct:'ytimg.com',zapret:''};
+    let st={installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{...original},buckets_off:{...off},subs:[],traffic_mode:'vpn'};
+    const writes=[],events=[];let yes=false,confirms=0;
+    const wait=async predicate=>{for(let i=0;i<60;i++){if(predicate())return true;await new Promise(r=>setTimeout(r,25));}return false;};
+    const open=()=>document.querySelector('[data-act=simpleFlatGroupDeleteOpen][data-group-type=category][data-group-id=video]').click();
+    try {
+      ZM.api=(c,a,o)=>{if(c==='vpn_status'){events.push(c);return Promise.resolve(st);}if(c==='backup_create')throw Error('duplicate client group backup');return api.call(ZM,c,a,o);};
+      ZM.call=async(c,a)=>{if(c!=='vpn_buckets')throw Error('unexpected command '+c);events.push(c);writes.push(JSON.parse(JSON.stringify(a)));st={...st,buckets:a.buckets,buckets_off:a.off};return {job:a.group_edit.kind==='delete'?'fixture-delete':'fixture-undo'};};
+      ZM.confirm=async()=>{confirms++;return yes;};
+      simpleUndo=null;simpleRuleTxn=null;simpleFilterQuery='';simpleFilterRoute='';simpleFlatLimit=40;
+      ZM.uiMode='simple';await ZM.go('simple');simplePaintFlat();events.length=0;
+      open();const choose=()=>document.querySelector('#modal [data-act=simpleFlatGroupDeleteApply][data-scope=vpn]');
+      if(!choose()||!document.querySelector('#modal [data-scope=all]'))return 'explicit group route choice missing';
+      choose().click();if(!await wait(()=>confirms===1)||writes.length||events.length)return 'cancel mutated group';
+      ZM.closeModal();open();yes=true;choose().click();
+      if(!await wait(()=>!simpleApplying&&writes.length===1))return 'group deletion not completed';
+      const first=writes[0], wanted={vpn:'C:\\\\Apps\\\\GAME.EXE\\ngame.exe\\ndiscord.com',direct:original.direct,zapret:original.zapret};
+      const wantedOff={vpn:'game.exe',direct:off.direct,zapret:''};
+      if(JSON.stringify(first.group_edit)!==JSON.stringify({kind:'delete',receipt:''})||JSON.stringify(first.expected)!==JSON.stringify({buckets:original,off})||
+          JSON.stringify(st.buckets)!==JSON.stringify(wanted)||JSON.stringify(st.buckets_off)!==JSON.stringify(wantedOff)||
+          events.join(',')!=='vpn_status,vpn_buckets,vpn_status'||simpleUndo?.groupReceipt!=='fixture-delete')return {first,events,txn:simpleRuleTxn};
+      const undo=document.querySelector('[data-act=simpleUndo]');if(!undo)return 'group undo missing';
+      undo.click();if(!await wait(()=>!simpleApplying&&writes.length===2))return 'group undo not completed';
+      return JSON.stringify(writes[1].group_edit)===JSON.stringify({kind:'restore',receipt:'fixture-delete'})&&
+        JSON.stringify(writes[1].expected)===JSON.stringify({buckets:wanted,off:wantedOff})&&
+        JSON.stringify(st.buckets)===JSON.stringify(original)&&JSON.stringify(st.buckets_off)===JSON.stringify(off)&&!simpleUndo;
+    }finally{
+      ZM.closeModal();ZM.api=api;ZM.call=call;ZM.confirm=confirm;simpleUndo=priorUndo;simpleRuleTxn=priorTxn;
+      simpleFilterQuery=priorQuery;simpleFilterRoute=priorFilter;simpleFlatLimit=priorLimit;
+    }
+  })()`);
+  await check('advanced route group deletion respects cancellation and preserves other rules', `(async()=>{
+    const confirm=ZM.confirm,save=saveSharedRouteState,api=ZM.api,oldState=vpnBkState,oldDirty=vpnBkDirty;
     try{
-      for(const page of ['simple','vpn']){
-        ZM.uiMode=page==='simple'?'simple':'advanced';await ZM.go(page);
-        const button=document.querySelector('[data-act=routeGroupDelete][data-bucket=vpn]');
-        if(!button){failures.push('missing delete: '+page);continue;}
-        const before=JSON.stringify(routeListSource());let saved=null;
-        saveSharedRouteState=async next=>{saved=next;return true;};
-        ZM.confirm=async()=>false;await deleteRouteGroup(button);
-        if(saved||JSON.stringify(routeListSource())!==before){failures.push('cancel changed '+page);continue;}
-        ZM.confirm=async()=>true;await deleteRouteGroup(button);
-        if(!saved||saved.vpn.length>=routeListSource().vpn.length)failures.push('group not removed: '+page);
-      }
-      return failures.length===0||failures;
-    }finally{ZM.confirm=confirm;saveSharedRouteState=save;}
+      ZM.api=(c,a,o)=>c==='vpn_status'?Promise.resolve({installed:true,enabled:true,nodes:[],subs:[],buckets:{vpn:'youtube.com\\ndiscord.com\\nkeep.example',direct:'googlevideo.com',zapret:''},buckets_off:{vpn:'discord.com',direct:'',zapret:''}}):api.call(ZM,c,a,o);
+      ZM.uiMode='advanced';vpnBkState=null;vpnBkDirty=false;await ZM.go('vpn');
+      const button=document.querySelector('[data-act=routeGroupDelete][data-bucket=vpn][data-group=video]');
+      if(!button)return 'advanced group delete missing';
+      const before=JSON.stringify(routeListSource());let saved=null;
+      saveSharedRouteState=async next=>{saved=next;return true;};
+      ZM.confirm=async()=>false;await deleteRouteGroup(button);
+      if(saved||JSON.stringify(routeListSource())!==before)return 'cancel changed advanced';
+      ZM.confirm=async()=>true;await deleteRouteGroup(button);
+      return saved?.vpn?.map(x=>x.text).join(',')==='discord.com,keep.example'&&
+        saved.vpn[0].on===false&&saved.direct[0].text==='googlevideo.com';
+    }finally{ZM.api=api;ZM.confirm=confirm;saveSharedRouteState=save;vpnBkState=oldState;vpnBkDirty=oldDirty;}
   })()`);
   await rpc('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await check('shared traffic controls and rule actions', `(async()=>{

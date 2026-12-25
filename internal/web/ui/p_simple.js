@@ -90,11 +90,58 @@ function simpleRulePack(text) {
 const simpleFlatClosed = new Set();
 const simpleFlatHasFilter = () => !!(simpleFilterQuery.trim() || simpleFilterRoute);
 
+// Delete only the semantic group displayed by this flat editor. Counts
+// and deletion use the whole exact server snapshot, not the visible batch
+// or the coalesced process projection. Unrelated aliases and their off
+// state must remain byte-for-byte unchanged.
+let simpleFlatGroupDraft = null;
+function simpleFlatGroupLabel(type,id) {
+  if(type==='category')return id==='custom'?'Свои правила':Object.hasOwn(ZMRoutePresets.groups,id)?ZMRoutePresets.groups[id].title:null;
+  if(type==='bundle'&&Object.hasOwn(ZMRoutePresets.bundles,id))return ZMRoutePresets.bundles[id].title;
+  return null;
+}
+function simpleFlatGroupMatches(type,id,row) {
+  const text=String(row||'').trim();
+  if(!text||text.startsWith('#'))return false;
+  const pack=simpleRulePack(text);
+  return type==='category'?(pack?.category||'custom')===id:type==='bundle'&&pack?.id===id;
+}
+function simpleFlatGroupPlan(type,id,snapshot,scope='all') {
+  const label=simpleFlatGroupLabel(type,id);
+  if(!label||!snapshot||!(scope==='all'||Object.hasOwn(simpleDestinations,scope)))return null;
+  const buckets={},off={},counts={};
+  let removed=0;
+  const key=line=>String(line).trim().toLowerCase();
+  for(const bucket of ['vpn','direct','zapret']){
+    const rows=snapshot.buckets[bucket].split('\n'),offRows=snapshot.off[bucket].split('\n');
+    const disabled=new Set(offRows.map(key).filter(Boolean));
+    const matched=rows.filter(row=>simpleFlatGroupMatches(type,id,row));
+    const inactive=matched.filter(row=>disabled.has(key(row))).length;
+    counts[bucket]={active:matched.length-inactive,off:inactive,total:matched.length};
+    if(scope==='all'||scope===bucket){
+      const removedKeys=new Set(matched.map(key));
+      buckets[bucket]=rows.filter(row=>!simpleFlatGroupMatches(type,id,row)).join('\n');
+      off[bucket]=offRows.filter(row=>!removedKeys.has(key(row))).join('\n');
+      removed+=matched.length;
+    }else{
+      buckets[bucket]=snapshot.buckets[bucket];
+      off[bucket]=snapshot.off[bucket];
+    }
+  }
+  return {label,counts,removed,target:{buckets,off}};
+}
+function simpleFlatGroupCountText(plan,scope) {
+  return ['vpn','direct','zapret'].filter(k=>scope==='all'||scope===k).map(k=>{
+    const c=plan.counts[k];return simpleDestinations[k]+': '+c.active+' активных, '+c.off+' выключенных';
+  }).join('; ');
+}
+
 function simpleFlatDisclosure(type, id, label, count, body) {
   const key = type+':'+id;
   const open = simpleFlatHasFilter() || !simpleFlatClosed.has(key);
   return '<details class="zm-flat-'+type+'" data-flat-'+type+'="'+esc(id)+'" data-flat-disclosure="'+esc(key)+'"'+(open?' open':'')+'>'+
-    '<summary><span class="zm-flat-heading">'+esc(label)+'</span><span class="zm-flat-group-count" aria-hidden="true">'+count+'</span></summary>'+
+    '<summary><span class="zm-flat-heading">'+esc(label)+'</span><span class="zm-flat-group-count" aria-hidden="true">'+count+'</span>'+
+    '<button type="button" class="btn sm dng zm-flat-group-delete" data-act="simpleFlatGroupDeleteOpen" data-group-type="'+esc(type)+'" data-group-id="'+esc(id)+'" title="'+(simpleFlatHasFilter()?'Снимите фильтр для удаления группы':'Удалить правила группы')+'" aria-label="Удалить группу '+esc(label)+'" '+(simpleApplying||simpleFlatHasFilter()?'disabled':'')+'>'+ZMRoutePresets.icon('close')+'</button></summary>'+
     '<div class="zm-flat-group-body">'+body+'</div></details>';
 }
 
@@ -550,11 +597,11 @@ function simpleRulesStatusHTML() {
   </div>`;
 }
 
-async function simpleCommit(nextState, title = 'Маршрут', restoring = false) {
+async function simpleCommit(nextState, title = 'Маршрут', restoring = false, groupEdit = null) {
   if (simpleApplying || ZM.cur!=='simple' || !simpleRouteState) return false;
   const navigation=ZM.navigationEpoch;
   const current=()=>ZM.cur==='simple'&&ZM.navigationEpoch===navigation;
-  const routeWanted=ZMRoutePresets.serializeBuckets(nextState);
+  const routeWanted=groupEdit?.target||ZMRoutePresets.serializeBuckets(nextState);
   const known=simpleRulesSnapshot(simpleStatus);
   const priorUndo=simpleUndo;
   const paint=()=>{
@@ -584,14 +631,16 @@ async function simpleCommit(nextState, title = 'Маршрут', restoring = fal
       simpleRouteState=ZMRoutePresets.parseBuckets(before.buckets,before.off);
       throw Error('Правила изменились в другом окне. Изменение не отправлено.');
     }
-    progress.set('Создаём резервную копию маршрутов…');
-    const saved=await ZM.api('backup_create',{scope:'simple-rules'});
-    if(!saved || (!saved.ok&&!saved.file))throw Error('Резервная копия не подтверждена.');
+    if(!groupEdit) {
+      progress.set('Создаём резервную копию маршрутов…');
+      const saved=await ZM.api('backup_create',{scope:'simple-rules'});
+      if(!saved || (!saved.ok&&!saved.file))throw Error('Резервная копия не подтверждена.');
+    } // Group jobs create and verify one bound backup server-side before write.
     if(!current())throw Error('Страница была переключена. Изменение не отправлено.');
     let failure='';
     progress.set('Применяем правила маршрутов…');
     dispatched=true;
-    const result=await ZM.call('vpn_buckets',{...routeWanted,expected:before},{
+    const result=await ZM.call('vpn_buckets',{...routeWanted,expected:before,...(groupEdit?{group_edit:{kind:groupEdit.kind,receipt:groupEdit.receipt}}:{})},{
       title,mode:'silent',reload:false,feedback:false,
       onFailure:async terminal=>{failure=String(terminal.error||'Ошибка применения правил.');return true;},
     });
@@ -603,7 +652,17 @@ async function simpleCommit(nextState, title = 'Маршрут', restoring = fal
       simpleStatus=after;
       simpleRouteState=ZMRoutePresets.parseBuckets(actual.buckets,actual.off);
     }
-    if(matched){
+    if(groupEdit){
+      // A receipt exists only for a successful, read-back-confirmed delete.
+      // Never restore through the ordinary alias-normalizing save path.
+      if(matched&&result?.job&&!result.recovered){
+        simpleUndo=restoring?null:{previous:before,expected:actual,groupReceipt:result.job};
+      }else if(!restoring&&dispatched){
+        simpleUndo=null;
+      }else if(restoring&&matched){
+        simpleUndo=null;
+      }
+    }else if(matched){
       if(restoring){
         simpleUndo=result&&!result.recovered?null:{previous:priorUndo.previous,expected:actual};
       }else simpleUndo={previous:before,expected:actual};
@@ -649,7 +708,7 @@ ZM.page('simple', {
   cancelStatusRead() {
     const request=this.statusRequest;this.statusRequest=null;request?.controller?.abort();
   },
-  unmounted() { this.cancelStatusRead(); },
+  unmounted() { this.cancelStatusRead(); simpleFlatGroupDraft=null; },
   async render() {
     this.cancelStatusRead();
     const navigation=ZM.navigationEpoch,render=ZM.renderEpoch;
@@ -810,6 +869,33 @@ ZM.page('simple', {
       const yes=await ZM.confirm('Изменить основной режим?',esc((simpleDestinations[current]||'Автоматически')+' → '+simpleDestinations[next]+'.'+note),'Применить режим');
       if(!yes||ZM.cur!=='simple'||ZM.navigationEpoch!==nav||simpleApplying||(simpleStatus?.traffic_mode||'')!==current)return;
       return this.act.vpnMode.call(this,{dataset:{mode:next}});
+    },
+    simpleFlatGroupDeleteOpen(btn) {
+      if(simpleApplying||simpleFlatHasFilter()||ZM.cur!=='simple'||btn.disabled)return;
+      const type=btn.dataset.groupType,id=btn.dataset.groupId,baseline=simpleRulesSnapshot(simpleStatus);
+      const plan=simpleFlatGroupPlan(type,id,baseline);
+      if(!plan?.removed)return;
+      simpleFlatGroupDraft={type,id,source:simpleRouteState,baseline,nav:ZM.navigationEpoch};
+      // Explicit per-route choice; no destructive default. A separate button
+      // chooses all routes only when the user explicitly wants that.
+      const options=['vpn','direct','zapret'].filter(k=>plan.counts[k].total).map(k=>
+        '<button type="button" class="btn" data-act="simpleFlatGroupDeleteApply" data-scope="'+k+'">'+esc(simpleFlatGroupCountText(plan,k))+'</button>').join('');
+      simpleFlatGroupDraft.dialog=ZM.modal('<h3>Удалить группу '+esc(plan.label)+'?</h3><p>Выберите маршрут. Всего '+plan.removed+' правил, включая выключенные и скрытые за «Показать ещё».</p>'+
+        '<div class="zm-actions">'+options+'</div><p class="hint">'+esc(simpleFlatGroupCountText(plan,'all'))+'</p>'+
+        '<div class="zm-actions"><button type="button" class="btn" data-x="no">Отмена</button><button type="button" class="btn dng" data-act="simpleFlatGroupDeleteApply" data-scope="all">Все маршруты · '+plan.removed+'</button></div>');
+    },
+    async simpleFlatGroupDeleteApply(btn) {
+      const draft=simpleFlatGroupDraft,scope=btn.dataset.scope;
+      const current=()=>draft&&simpleFlatGroupDraft===draft&&!simpleApplying&&!simpleFlatHasFilter()&&ZM.cur==='simple'&&ZM.navigationEpoch===draft.nav&&
+        simpleRouteState===draft.source&&simpleBucketsMatch(simpleStatus,draft.baseline);
+      const modal=draft?.dialog?.closest('#modal');
+      if(!current()||btn.disabled||!draft.dialog?.isConnected||!draft.dialog.contains(btn)||modal?.hidden||modal?.inert)return;
+      const plan=simpleFlatGroupPlan(draft.type,draft.id,draft.baseline,scope);
+      if(!plan?.removed)return;
+      const yes=await ZM.confirm('Удалить группу '+plan.label+'?',esc(simpleFlatGroupCountText(plan,scope)+'. Всего '+plan.removed+' правил, включая скрытые строки. Другие группы сохранятся.'),'Удалить и применить',true);
+      if(!yes||!current()){if(simpleFlatGroupDraft===draft)simpleFlatGroupDraft=null;return;}
+      simpleFlatGroupDraft=null;
+      await simpleCommit(null,'Удаление группы маршрутов',false,{kind:'delete',receipt:'',target:plan.target});
     },
     async simpleFlatChange(el) {
       const from=el.dataset.bucket, index=Number(el.dataset.i), to=el.value;
@@ -980,7 +1066,10 @@ ZM.page('simple', {
     async simpleUndo() {
       if (!simpleUndo || simpleApplying) return;
       const {previous}=simpleUndo;
-      await simpleCommit(ZMRoutePresets.parseBuckets(previous.buckets,previous.off), 'Возврат прошлых правил', true);
+      if(simpleUndo.groupReceipt) {
+        const receipt=simpleUndo.groupReceipt;
+        await simpleCommit(null,'Возврат группы маршрутов',true,{kind:'restore',receipt,target:previous});
+      }else await simpleCommit(ZMRoutePresets.parseBuckets(previous.buckets,previous.off), 'Возврат прошлых правил', true);
     },
   },
 });

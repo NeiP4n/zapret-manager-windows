@@ -151,3 +151,24 @@ func TestBackendRejectUnsafeProcessRouteBeforeJob(t *testing.T) {
 		t.Fatalf("invalid request scheduled: result=%v error=%v", res, err)
 	}
 }
+
+// Group markers and incomplete snapshots must fail synchronously, before
+// scheduling a routing job. Never execute a valid mutation on a live PC.
+func TestBackendGroupEditRejectsMalformedBeforeJob(t *testing.T) {
+	registerAll()
+	for _, body := range []string{
+		`{"buckets":{},"off":{},"group_edit":{"kind":"delete","receipt":""}}`,
+		`{"buckets":{"vpn":"","direct":"","zapret":""},"off":{"vpn":"","direct":"","zapret":""},"group_edit":{"kind":"delete","receipt":""}}`,
+		`{"buckets":{"vpn":"","direct":"","zapret":""},"off":{"vpn":"","direct":"","zapret":""},"group_edit":{"kind":"restore","receipt":"forged"},"expected":{"buckets":{"vpn":"","direct":"","zapret":""},"off":{"vpn":"","direct":"","zapret":""}}}`,
+		`{"buckets":{"vpn":"","direct":"","zapret":""},"off":{"vpn":"","direct":"","zapret":""},"group_edit":{"kind":"unknown","receipt":""}}`,
+	} {
+		var a Args
+		if err := json.Unmarshal([]byte(body), &a); err != nil {
+			t.Fatal(err)
+		}
+		res, err := routes["vpn_buckets"](context.Background(), a)
+		if err == nil || res != nil {
+			t.Fatalf("invalid group job scheduled: %v %v", res, err)
+		}
+	}
+}
