@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { runReleaseRegressions } from './ui-release-regressions.mjs';
 import { runVisualRegressions } from './ui-visual-regressions.mjs';
+import { createDiagnosticRunner } from './browser-diagnostic-runner.mjs';
 
 function fixture() {
   const status = {
@@ -87,23 +88,15 @@ try {
   }
   assert.ok(ready, 'SPA did not start');
   await evaluate('clearInterval(ZM.timer)');
-  await runReleaseRegressions({rpc,evaluate});
-  // The actual embedded UI with local fixtures, never a real backend.
-  // Diagnostic mode records every failed assertion (and exits nonzero).
-  // Normal release QA still stops at the first failure.
-  const diagnosticFailures=[];
-  const check = async (label, expression) => {
-    try {
-      const result = await evaluate(expression);
-      assert.equal(result, true, label + ': ' + JSON.stringify(result));
-      console.log('PASS ' + label);
-    } catch(error) {
-      if(process.env.UI_DIAGNOSTIC_ALL!=='1')throw error;
-      diagnosticFailures.push(label+': '+error.message);
-      console.error('FAIL '+label+': '+error.message);
-      process.exitCode=1;
-    }
-  };
+  const diagnostic=createDiagnosticRunner({collect:process.env.UI_DIAGNOSTIC_ALL==='1'});
+  await diagnostic.run('release regression suite',()=>runReleaseRegressions({rpc,evaluate}));
+  // In diagnostic mode independently failing gates are retained and
+  // reported; strict mode preserves the first failure.
+  const check=async(label,expression)=>diagnostic.run(label,async()=>{
+    const result=await evaluate(expression);
+    assert.equal(result,true,label+': '+JSON.stringify(result));
+    console.log('PASS '+label);
+  });
   await check('icon editor restores the applied design and can reload it', `(async()=>{
     const api=ZM.api,preview=ZMAppIcon.previewURL,previous=ZMAppIcon.current();
     const src=document.createElement('canvas');src.width=src.height=256;
@@ -341,6 +334,8 @@ try {
       buttons.every(e=>inside(e.getBoundingClientRect(),b))&&aligned||
       {card:[a.left,a.right],computer:[c.left,c.right],page:[p.left,p.right],parent:card.parentElement.className,justify:getComputedStyle(actions).justifyContent};
   })()`);
+  await diagnostic.run('disclosure interaction setup',async()=>{
+    try {
   await evaluate(`(()=>{
     const box=document.createElement('section');box.id='disclosure-test';
     box.style.cssText='position:fixed;top:10px;left:10px;width:300px;z-index:30000';
@@ -360,6 +355,8 @@ try {
     const ok=getComputedStyle(s).outlineStyle!=='none' && parseFloat(getComputedStyle(s).marginBottom)>=8;
     box.remove();return ok;
   })()`);
+    } finally {await evaluate("document.getElementById('disclosure-test')?.remove()");}
+  });
   await rpc('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,deviceScaleFactor:1,mobile:false});
   await check('cards and sidebar choices stay inside their bounds in every density', `(async()=>{
     const root=document.documentElement,old=root.dataset.blockLayout;
@@ -483,6 +480,7 @@ try {
       resolve(changed&&reset);
     }));
   })()`);
+  await diagnostic.run('sidebar real pointer interaction',async()=>{
   // Exercise real pointer capture while the workspace crosses grid breakpoints.
   await evaluate(`(async()=>{document.documentElement.dataset.sidebar='left';await ZM.go('appearance');window.scrollTo(0,0);await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));})()`);
   const gripPoint=await evaluate(`(()=>{const r=document.querySelector('.sidebar-resize').getBoundingClientRect();return {x:r.x+r.width/2,y:Math.max(20,r.y+20)};})()`);
@@ -502,6 +500,7 @@ try {
     document.querySelector('.sidebar-resize').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     return stable&&!root.classList.contains('sidebar-resizing');
   })()`);
+  });
   await check('application monitor, overlay controls and contextual guides', `(async()=>{
     const original=ZM.api.bind(ZM); let saved;
     ZM.api=async(cmd,args)=>{
@@ -629,6 +628,8 @@ try {
       simpleFilterQuery=priorQuery;simpleFilterRoute=priorFilter;simpleFlatLimit=priorLimit;ZM.uiMode='advanced';
     }
   })()`);
+  await diagnostic.run('ping preview pointer drag',async()=>{
+    try {
   await evaluate(`(async()=>{
     window.__monitorApi=ZM.api.bind(ZM);
     ZM.api=async(cmd,args)=>cmd==='ping_overlay_get'?{target:'1.1.1.1',font:'Arial',size:18,x:300,y:300}:
@@ -644,8 +645,11 @@ try {
   await rpc('Input.dispatchMouseEvent',{type:'mouseReleased',x:pingDrag.x+pingDrag.dx,y:pingDrag.y,button:'left',buttons:0,clickCount:1});
   assert.ok(Number(await evaluate(`document.getElementById('ping-x').value`))>Number(pingDrag.value),'ping moved');
   assert.equal(await evaluate(`window.getSelection().toString()`),'');
-  await evaluate(`(async()=>{await ZM.go('system');ZM.api=window.__monitorApi;})()`);
   console.log('PASS ping preview pointer drag without text selection');
+    }finally{
+      await evaluate(`(async()=>{if(window.__monitorApi)ZM.api=window.__monitorApi;await ZM.go('system');})()`);
+    }
+  });
   await check('back to categories actually scrolls the document', `(async()=>{
     for(const mode of ['advanced','simple']){
       ZM.uiMode=mode;ZM.pages.zapret.tab='str';ZM.pages.zapret.simpleAdvancedOpen=true;await ZM.go('zapret');
@@ -1060,7 +1064,9 @@ try {
   for(const width of [320,768,1280]) {
     await rpc('Emulation.setDeviceMetricsOverride',{width,height:720,deviceScaleFactor:1,mobile:false});
     for(const compact of [false,true])for(const id of await evaluate('Object.keys(ZM.pages)')){
-      const result=await evaluate(`(async()=>{
+      await diagnostic.run('Guide '+id+' width='+width+' compact='+compact,async()=>{
+        try {
+        const result=await evaluate(`(async()=>{
         ZM.uiMode=${JSON.stringify(id==='simple'?'simple':'advanced')};await ZM.go(${JSON.stringify(id)});
         document.documentElement.classList.toggle('zm-compact',${compact});
         if(ZM.cur==='architecture')return document.getElementById('guide-open').hidden&&!!document.querySelector('.codex-architecture-path')&&!!document.querySelector('#codex-architecture-content h2')?true:'architecture missing';
@@ -1077,7 +1083,12 @@ try {
         open.click();if(d.scrollTop!==0)return 'old guide scroll';close.click();
         return true;
       })()`);
-      assert.equal(result,true,'Guide '+id+' width='+width+' compact='+compact+': '+result);guideCount++;
+        assert.equal(result,true,'Guide '+id+' width='+width+' compact='+compact+': '+result);
+        }finally{
+          await evaluate("(()=>{const d=document.getElementById('page-guide');if(d?.open)d.close();})()");
+        }
+      });
+      guideCount++;
     }
   }
   console.log('Checked '+guideCount+' detailed guide combinations');
@@ -1140,8 +1151,11 @@ try {
     for(const mode of ['simple','advanced']){
       await evaluate(`ZM.uiMode='${mode}'; document.documentElement.classList.toggle('zm-compact',${compact}); void 0`);
       for(const id of ids){
+        await diagnostic.run('page matrix '+id+' '+mode+' '+width+' compact='+compact,async()=>{
         const result=await evaluate(`(async()=>{await ZM.go(${JSON.stringify(id)});document.documentElement.classList.toggle('zm-compact',${compact});const p=document.getElementById('page');return {width:document.documentElement.scrollWidth,viewport:innerWidth,text:p.innerText.slice(0,120)}})()`);
         if(result.width>result.viewport+1||result.text.startsWith('Ошибка')) errors.push({id,mode,compact,width,...result});
+
+        });
         count++;
       }
     }
@@ -1151,6 +1165,7 @@ try {
   for(const width of [320,768,1280])for(const position of ['left','right','top','bottom']){
     await rpc('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
     for(const mode of ['simple','advanced'])for(const id of ids){
+      await diagnostic.run('sidebar matrix '+id+' '+mode+' '+width+' '+position,async()=>{
       const result=await evaluate(`(async()=>{
         ZM.uiMode='${mode}';document.documentElement.dataset.sidebar='${position}';await ZM.go(${JSON.stringify(id)});
         document.documentElement.dataset.sidebar='${position}';ZM.nav();
@@ -1161,14 +1176,16 @@ try {
         }
         return document.documentElement.scrollWidth<=innerWidth+1&&!p.innerText.startsWith('Ошибка') || {scrollWidth:document.documentElement.scrollWidth,innerWidth,text:p.innerText.slice(0,100),overflow:Array.from(document.querySelectorAll('body *')).filter(e=>e.getBoundingClientRect().right>innerWidth+1).slice(0,4).map(e=>({tag:e.tagName,id:e.id,cls:String(e.className),text:e.textContent.slice(0,40)}))};
       })()`);
-      if(result!==true)errors.push({id,mode,width,position,result});sidebarCount++;
+      if(result!==true)errors.push({id,mode,width,position,result});
+      });
+      sidebarCount++;
     }
   }
   console.log('Checked '+sidebarCount+' sidebar/page combinations');
 
   if(errors.length){console.error(JSON.stringify(errors.slice(0,12)));process.exitCode=1;}
-  await runVisualRegressions({rpc,evaluate});
-  if(diagnosticFailures.length)throw Error(diagnosticFailures.join('\n'));
+  await diagnostic.run('visual regression suite',()=>runVisualRegressions({rpc,evaluate}));
+  diagnostic.finish();
 } finally {
   ws?.close();
   chrome.kill();
