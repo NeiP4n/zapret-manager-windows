@@ -3,6 +3,7 @@ package routing
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -128,6 +129,37 @@ func TestPolicyWriteFailure(t *testing.T) {
 	}
 	if _, err := writeScopeFile(p, "example.com\n"); err == nil {
 		t.Fatal("write error must propagate")
+	}
+}
+
+// A genuine atomic write failure must preserve the prior scope bytes and
+// report a write error. On POSIX, the directory (not the file mode)
+// controls rename; no real policy path is used by this test.
+func TestPolicyWriteFailurePreservesExistingBytes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scope.txt")
+	const stale = "old.example.com\n"
+	if err := os.WriteFile(path, []byte(stale), 0644); err != nil {
+		t.Fatal(err)
+	}
+	blocked, mode, restore := path, os.FileMode(0444), os.FileMode(0644)
+	if runtime.GOOS != "windows" {
+		blocked, mode, restore = dir, 0555, 0700
+	}
+	if err := os.Chmod(blocked, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if e := os.Chmod(blocked, restore); e != nil {
+			t.Error(e)
+		}
+	})
+	changed, err := writeScopeFile(path, "new.example.com\n")
+	if changed || err == nil || !strings.Contains(err.Error(), "записать файл политики") {
+		t.Fatalf("fixture must produce a genuine scope write failure: changed=%v err=%v", changed, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != stale {
+		t.Fatalf("failed scope write changed existing bytes: %q, %v", got, err)
 	}
 }
 

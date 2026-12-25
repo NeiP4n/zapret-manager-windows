@@ -192,20 +192,35 @@ func TestTrafficModeApplyAndRestartFailures(t *testing.T) {
 			t.Fatalf("VPN must restore a valid scoped preference: %+v", st)
 		}
 
-		// Inject a scope WRITE failure while a previously enabled process
-		// is running. Leave the old scope intact to test the stale-file case.
+		// In the simulated (non-Windows) API path, a read-only regular
+		// file does not prevent an atomic rename. Replacing the scope
+		// with a directory reliably fails the policy read, not earlier
+		// config persistence. Restore the exact stale scope before
+		// asserting the failed-policy launch gate. The true write
+		// failure with retained bytes is covered by routing's unit test.
 		c = routing.Load()
 		c.VPN.Buckets.Zapret = "new.example.com"
 		if err := app.NewKV("routing").Save(&c); err != nil { t.Fatal(err) }
-		// Read-only scope file: atomic rename over it fails on Windows
-		// (unique temp names made the old fixed .zmtmp block ineffective).
 		block := zapret.ScopeHostlistPath()
-		if err := os.Chmod(block, 0444); err != nil { t.Fatal(err) }
-		t.Cleanup(func(){ _ = os.Chmod(block, 0644) })
+		stale, err := os.ReadFile(block)
+		if err != nil { t.Fatal(err) }
+		if err := os.Remove(block); err != nil { t.Fatal(err) }
+		restored := false
+		restoreScope := func() {
+			if restored { return }
+			if err := os.Remove(block); err != nil && !os.IsNotExist(err) { t.Error(err); return }
+			if err := app.WriteFileAtomic(block, stale); err != nil { t.Error(err); return }
+			restored = true
+		}
+		t.Cleanup(restoreScope)
+		if err := os.Mkdir(block, 0700); err != nil { t.Fatal(err) }
 		st := modeJob(routing.TrafficModeDirect)
-		_ = os.Chmod(block, 0644)
-		if !st.Failed || !strings.Contains(st.Error, "записать файл политики") {
-			t.Fatalf("scope write failure not surfaced: %+v", st)
+		restoreScope()
+		if !st.Failed || !strings.Contains(st.Error, "прочитать файл политики") {
+			t.Fatalf("scope read failure not surfaced: %+v", st)
+		}
+		if got, err := os.ReadFile(block); err != nil || string(got) != string(stale) {
+			t.Fatalf("stale scope not restored: %v", err)
 		}
 		assertStopped()
 		if err := zapret.Restart(); !two && err == nil {

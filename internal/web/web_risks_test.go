@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -90,11 +92,28 @@ func TestValidateUpdateExeRejectsGarbage(t *testing.T) {
 func TestValidateUpdateExeAcceptsRealPE(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
-	b, err := os.ReadFile(self)
-	if err != nil || len(b) < 1<<20 {
-		t.Skip("test binary too small/unreadable")
+	exe := self
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		// The host test executable is not a Windows AMD64 PE. Compile
+		// an actual executable, without networking or executing it.
+		dir := t.TempDir()
+		src := filepath.Join(dir, "main.go")
+		exe = filepath.Join(dir, "fixture.exe")
+		if err := os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "build", "-trimpath", "-o", exe, src)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0", "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local", "GOFLAGS=-buildvcs=false")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile Windows PE fixture: %v: %s", err, out)
+		}
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := validateUpdateExe(b); err != nil {
 		t.Fatalf("real PE rejected: %v", err)

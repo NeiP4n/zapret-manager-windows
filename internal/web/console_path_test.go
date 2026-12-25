@@ -3,30 +3,51 @@ package web
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
+// Keep Windows path spelling and drive roots on Windows; exercise the
+// same planner, quoting, delimiter, comparison and rejection assertions
+// with native absolute paths when the test process runs elsewhere.
+func consoleFixtureRoot(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return "C:\\"
+	}
+	return t.TempDir()
+}
+
 func TestConsolePathPlan(t *testing.T) {
-	dir := "C:\\Program Files\\ZapretManager CLI"
-	expand := func(x string) string { return strings.ReplaceAll(x, "%ProgramFiles%", "C:\\Program Files") }
+	root := consoleFixtureRoot(t)
+	program := filepath.Join(root, "Program Files")
+	dir := filepath.Join(program, "ZapretManager CLI")
+	tools := filepath.Join(root, "Tools")
+	sys := filepath.Join("%SystemRoot%", "System32")
+	quoted := "\"" + filepath.Join("%ProgramFiles%", "ZapretManager CLI") + string(os.PathSeparator) + "\""
+	expand := func(x string) string { return strings.ReplaceAll(x, "%ProgramFiles%", program) }
 	for _, tt := range []struct {
 		raw, want string
 		has       bool
 	}{
 		{"", dir, false},
-		{"%SystemRoot%\\System32;C:\\Tools", "%SystemRoot%\\System32;C:\\Tools;" + dir, false},
-		{"C:\\Tools;", "C:\\Tools;" + dir, false},
-		{"C:\\Tools;\"%ProgramFiles%\\ZapretManager CLI\\\"", "C:\\Tools;\"%ProgramFiles%\\ZapretManager CLI\\\"", true},
-		{"c:\\program files\\zapretmanager cli", "c:\\program files\\zapretmanager cli", true},
+		{sys + ";" + tools, sys + ";" + tools + ";" + dir, false},
+		{tools + ";", tools + ";" + dir, false},
+		{tools + ";" + quoted, tools + ";" + quoted, true},
+		{strings.ToLower(dir), strings.ToLower(dir), true},
 	} {
 		got, has, err := consolePathPlan(tt.raw, dir, expand)
 		if err != nil || got != tt.want || has != tt.has {
 			t.Fatalf("%q => %q,%t,%v; expected %q,%t", tt.raw, got, has, err, tt.want, tt.has)
 		}
 	}
-	for _, target := range []string{"foo\\bar", "C:\\good;C:\\other", "C:\\bad%path", "C:\\bad\npath"} {
+	for _, target := range []string{
+		filepath.Join("foo", "bar"), filepath.Join(root, "good") + ";" + filepath.Join(root, "other"),
+		filepath.Join(root, "bad%path"), filepath.Join(root, "bad\npath"),
+	} {
 		if _, _, err := consolePathPlan("", target, expand); err == nil {
 			t.Fatalf("unsafe target %q accepted", target)
 		}
@@ -37,19 +58,22 @@ func TestConsolePathPlan(t *testing.T) {
 }
 
 func TestConsolePathRemove(t *testing.T) {
-	dir := "C:\\Users\\Example\\AppData\\Local\\ZapretManager\\CLI"
-	expand := func(x string) string {
-		return strings.ReplaceAll(x, "%LOCALAPPDATA%", "C:\\Users\\Example\\AppData\\Local")
-	}
-	raw := "C:\\Tools;\"%LOCALAPPDATA%\\ZapretManager\\CLI\";C:\\Windows"
+	root := consoleFixtureRoot(t)
+	local := filepath.Join(root, "Users", "Example", "AppData", "Local")
+	dir := filepath.Join(local, "ZapretManager", "CLI")
+	tools, windows := filepath.Join(root, "Tools"), filepath.Join(root, "Windows")
+	expand := func(x string) string { return strings.ReplaceAll(x, "%LOCALAPPDATA%", local) }
+	quoted := "\"" + filepath.Join("%LOCALAPPDATA%", "ZapretManager", "CLI") + "\""
+	raw := tools + ";" + quoted + ";" + windows
+	want := tools + ";" + windows
 	got, found, err := removeConsolePathEntry(raw, dir, expand)
-	if err != nil || !found || got != "C:\\Tools;C:\\Windows" {
+	if err != nil || !found || got != want {
 		t.Fatalf("remove = %q, %t, %v", got, found, err)
 	}
-	if got, found, err = removeConsolePathEntry("C:\\Tools;C:\\Windows", dir, expand); err != nil || found || got != "C:\\Tools;C:\\Windows" {
+	if got, found, err = removeConsolePathEntry(want, dir, expand); err != nil || found || got != want {
 		t.Fatalf("absent entry changed PATH: %q, %t, %v", got, found, err)
 	}
-	if _, _, err = removeConsolePathEntry(raw, "foo\\bar", expand); err == nil {
+	if _, _, err = removeConsolePathEntry(raw, filepath.Join("foo", "bar"), expand); err == nil {
 		t.Fatal("unsafe target accepted")
 	}
 }
@@ -70,10 +94,12 @@ func TestConsoleDirEnv(t *testing.T) {
 }
 
 func TestConsoleInstallFlow(t *testing.T) {
-	dir := "C:\\Program Files\\ZapretManager CLI"
+	root := consoleFixtureRoot(t)
+	dir := filepath.Join(root, "Program Files", "ZapretManager CLI")
+	windows := filepath.Join(root, "Windows")
 	installed, blocked, writeFails := false, false, false
 	installs, writes := 0, 0
-	value := machineConsolePath{value: "C:\\Windows", kind: 1, existed: true}
+	value := machineConsolePath{value: windows, kind: 1, existed: true}
 	h := consolePathOps{
 		load: func() ([]byte, error) { return []byte("fixture"), nil },
 		status: func([]byte) (string, bool, error) {
@@ -117,9 +143,9 @@ func TestConsoleInstallFlow(t *testing.T) {
 	if _, e := h.appendPath(); e != nil || installs != 1 || writes != 1 {
 		t.Fatal("repeat changed state")
 	}
-	value.value = "C:\\Windows"
+	value.value = windows
 	writeFails = true
-	if _, e := h.appendPath(); e == nil || !installed || value.value != "C:\\Windows" {
+	if _, e := h.appendPath(); e == nil || !installed || value.value != windows {
 		t.Fatal("failed registry edit claimed success or modified PATH")
 	}
 	extra := h

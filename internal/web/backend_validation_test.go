@@ -1,10 +1,13 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -24,14 +27,32 @@ func TestBackendSettingsAPIWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := app.S()
-	// Read-only settings file: the atomic rename over it fails on
-	// Windows (unique temp names made the old fixed .zmtmp block
-	// ineffective), while the persisted content stays readable.
+	// Windows denies replacing a read-only destination. POSIX rename
+	// instead checks the directory's permissions, so use a read-only
+	// parent in this private, nonprivileged test fixture.
 	settingsFile := app.P("state", "settings.json")
-	if err := os.Chmod(settingsFile, 0o444); err != nil {
+	rawBefore, err := os.ReadFile(settingsFile)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(settingsFile, 0o644) })
+	blocked, mode, restore := settingsFile, os.FileMode(0444), os.FileMode(0644)
+	if runtime.GOOS != "windows" {
+		blocked, mode, restore = filepath.Dir(settingsFile), 0555, 0755
+	}
+	if err := os.Chmod(blocked, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if e := os.Chmod(blocked, restore); e != nil {
+			t.Error(e)
+		}
+	})
+	// Prove the fixture actually blocks the same atomic writer without
+	// changing the original bytes, rather than silently accepting a
+	// privileged test runner or the wrong platform permission semantics.
+	if err := app.WriteFileAtomic(settingsFile, rawBefore); err == nil {
+		t.Fatal("fixture did not block atomic settings replacement")
+	}
 	registerAll()
 	for _, tc := range []struct {
 		name string
@@ -54,6 +75,9 @@ func TestBackendSettingsAPIWriteFailure(t *testing.T) {
 	app.ReloadSettings()
 	if !reflect.DeepEqual(app.S(), before) {
 		t.Fatal("failed API write changed persisted settings")
+	}
+	if rawAfter, err := os.ReadFile(settingsFile); err != nil || !bytes.Equal(rawAfter, rawBefore) {
+		t.Fatalf("failed API write changed exact settings bytes: %v", err)
 	}
 }
 
