@@ -113,6 +113,32 @@ export async function runReleaseRegressions({rpc,evaluate}) {
       return {advanced:!!advanced,simple:!!simple,advancedWrites,writes,backups};
     }finally{ZM.api=api;ZM.call=call;ZM.confirm=confirm;vpnBkState=oldState;vpnBkDirty=oldDirty;}
   },r=>{assert.deepEqual(r,{advanced:true,simple:true,advancedWrites:0,writes:1,backups:1});});
+  await check('INTEG-SIMPLE-ALIAS flat process move preserves selected off-state and exact transaction',async()=>{
+    const api=ZM.api,call=ZM.call,confirm=ZM.confirm,oldMode=ZM.uiMode;
+    const original={vpn:'C:\\Apps\\GAME.EXE\nother.example',direct:'game.exe',zapret:'keep.example'};
+    const originalOff={vpn:'other.example',direct:'game.exe',zapret:''};
+    let st={installed:true,enabled:true,running:true,ready:true,nodes:[{bad:false}],buckets:{...original},buckets_off:{...originalOff},subs:[],traffic_mode:'vpn'};
+    const events=[],writes=[],confirms=[];
+    try {
+      ZM.api=(c,a,o)=>{if(c==='vpn_status'){events.push(c);return Promise.resolve(st);}if(c==='backup_create'){events.push(c);return Promise.resolve({ok:true,file:'fixture.json'});}return api.call(ZM,c,a,o);};
+      ZM.call=async(c,a)=>{if(c!=='vpn_buckets')throw Error('unexpected command '+c);events.push(c);writes.push(JSON.parse(JSON.stringify(a)));st={...st,buckets:a.buckets,buckets_off:a.off};return {job:'fixture-job'};};
+      ZM.confirm=async(...args)=>{confirms.push(args);return true;};
+      ZM.uiMode='simple'; await ZM.go('simple');simpleFilterRoute='';simpleFilterQuery='';simplePaintFlat();events.length=0;
+      const row=document.querySelector('[data-flat-route="direct"][data-flat-key="game.exe"]');
+      const sel=row?.querySelector('select[data-chg="simpleFlatChange"]');
+      if(!sel)throw Error('disabled process flat row not rendered');
+      const zapret=sel.querySelector('option[value="zapret"]');
+      sel.value='vpn';await ZM.pages.simple.act.simpleFlatChange.call(ZM.pages.simple,sel);
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+      return {events,writes,confirms:confirms.length,zapretDisabled:!!zapret?.disabled,storage:simpleRuleTxn?.storage,runtime:simpleRuleTxn?.runtime,
+        undo:!!simpleUndo,stale:!!document.querySelector('[data-flat-key="'+CSS.escape('C:\\Apps\\GAME.EXE')+'"]'),selected:!!document.querySelector('[data-flat-route="vpn"][data-flat-key="game.exe"].is-off')};
+    }finally{ZM.api=api;ZM.call=call;ZM.confirm=confirm;ZM.uiMode=oldMode;}
+  },r=>{assert.equal(r.confirms,1);assert.deepEqual(r.events,['vpn_status','backup_create','vpn_buckets','vpn_status']);assert.equal(r.writes.length,1);
+    assert.deepEqual(r.writes[0].expected,{buckets:{vpn:'C:\\Apps\\GAME.EXE\nother.example',direct:'game.exe',zapret:'keep.example'},off:{vpn:'other.example',direct:'game.exe',zapret:''}});
+    assert.deepEqual(r.writes[0].buckets,{vpn:'other.example\ngame.exe',direct:'',zapret:'keep.example'});
+    assert.deepEqual(r.writes[0].off,{vpn:'other.example\ngame.exe',direct:'',zapret:''});
+    assert.equal(r.storage,'confirmed');assert.equal(r.runtime,'applied');assert.equal(r.zapretDisabled,true);assert.equal(r.undo,true);assert.equal(r.stale,false);assert.equal(r.selected,true);
+  });
   await check('B-008 primary button has legible user accent contrast',async()=>{
     ZM.uiMode='advanced';await ZM.go('system');ZM.applyTheme('dark');
     const button=document.createElement('button');button.className='btn pri';button.textContent='Audit';document.getElementById('page').append(button);

@@ -818,21 +818,28 @@ ZM.page('simple', {
       const source=simpleRouteState, entry=source?.[from]?.[index], baseline=simpleRulesSnapshot(simpleStatus);
       if(!entry||!baseline||(to==='zapret'&&ZMRoutePresets.isProcess(entry.text)))return;
       const packed=ZMRoutePresets.serializeBuckets(source);
-      if(!simpleBucketsMatch({buckets:baseline.buckets,buckets_off:baseline.off},packed)) {
+      // The visible list coalesces same-process aliases. Compare against
+      // the same projection, but preserve the exact server snapshot for
+      // simpleCommit's optimistic compare-and-swap and undo backup.
+      const projection=ZMRoutePresets.serializeBuckets(ZMRoutePresets.parseBuckets(baseline.buckets,baseline.off));
+      if(!simpleBucketsMatch({buckets:projection.buckets,buckets_off:projection.off},packed)) {
         ZM.toast('Правила изменились. Обновляю список.','err');await simpleRefresh().catch(()=>{});return;
       }
       const nav=ZM.navigationEpoch;
       const delta=entry.text+': '+simpleDestinations[from]+' → '+simpleDestinations[to]+'.';
-      const note=!entry.on?' Правило останется выключенным.':simpleStatus.traffic_mode==='direct'||simpleStatus.direct_all?' В режиме «Напрямую» исключение не заработает, пока режим не изменится.':'';
+      const alias=ZMRoutePresets.isProcess(entry.text);
+      const duplicateAlias=alias&&Object.values(source).some(rows=>rows.some(row=>row!==entry&&routeKey(row.text)===routeKey(entry.text)));
+      const note=(!entry.on?' Правило останется выключенным.':simpleStatus.traffic_mode==='direct'||simpleStatus.direct_all?' В режиме «Напрямую» исключение не заработает, пока режим не изменится.':'')+(duplicateAlias?' Остальные записи этого же приложения будут удалены.':'');
       const yes=await ZM.confirm('Изменить маршрут?',esc(delta+note),'Сохранить маршрут');
       if(!yes||ZM.cur!=='simple'||ZM.navigationEpoch!==nav||simpleApplying||simpleRouteState!==source||!simpleBucketsMatch(simpleStatus,baseline))return;
-      const next=Object.fromEntries(Object.keys(simpleDestinations).map(k=>[k,source[k].slice()]));
-      next[from].splice(index,1);
-      const duplicate=next[to].findIndex(x=>routeKey(x.text)===routeKey(entry.text));
-      if(duplicate<0)next[to].push(entry);
-      else {
+      // Domains retain the old duplicate guard. Equivalent executable paths
+      // represent one selector; explicitly moving the selected row must remove
+      // its stale aliases and preserve that row's on/off state.
+      if(!alias&&source[to].some(x=>routeKey(x.text)===routeKey(entry.text))){
         ZM.toast('Такое правило уже есть в этом маршруте. Ничего не изменилось.','err');return;
       }
+      const next=ZMRoutePresets.placeEntry(source,from,index,to);
+      if(!next)return;
       if(await simpleCommit(next,'Изменение маршрута') && ZM.cur==='simple')this.focusEntry(to,entry.text);
     },
 
