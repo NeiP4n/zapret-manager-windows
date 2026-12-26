@@ -39,24 +39,30 @@ func startDatagram() (*Datagram, error) {
 	}
 	// The return port must be available to both the TCP and UDP sides of
 	// the managed listener. Only reserve it while constructing the config.
+	// On Windows, consecutive UDP ports can fall inside an entire TCP
+	// exclusion range (and vice versa). Let the OS choose a free TCP port
+	// first and try the same port for UDP while the TCP listener is held.
 	var exit netip.AddrPort
-	for i := 0; i < 8; i++ {
-		candidate, e := bindDatagram()
+	var lastErr error
+	for range 256 {
+		tcp, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: localUDP.AsSlice()})
 		if e != nil {
+			lastErr = e
 			break
 		}
-		ep := candidate.LocalAddr().(*net.UDPAddr).AddrPort()
-		tcp, e := net.Listen("tcp4", ep.String())
-		candidate.Close()
+		ep := tcp.Addr().(*net.TCPAddr).AddrPort()
+		candidate, e := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(ep))
+		tcp.Close()
 		if e == nil {
-			tcp.Close()
+			candidate.Close()
 			exit = ep
 			break
 		}
+		lastErr = e
 	}
 	if !exit.IsValid() {
 		in.Close()
-		return nil, errors.New("нет порта для UDP ASTRA")
+		return nil, errors.Join(errors.New("нет порта для UDP ASTRA"), lastErr)
 	}
 	d := &Datagram{in: in, exit: exit, Password: rand.Text(), peers: make(map[netip.AddrPort]*net.UDPConn)}
 	d.wg.Add(1)

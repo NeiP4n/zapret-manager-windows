@@ -129,8 +129,8 @@ try {
     return {panels:rect(p),photo:rect(card('appearance-media-drop')),start:rect(card('startup-wallpaper-preview')),trans:rect(card('appearance-media-opacity')),
       profile:rect(profile), left:rect(left),right:rect(right),gap:Math.abs(left.getBoundingClientRect().bottom-right.getBoundingClientRect().bottom),
       overflow:document.documentElement.scrollWidth>innerWidth||p.scrollWidth>p.clientWidth+1,
-      controls:['appearance-media-file','appearance-media-url','appearance-allow-local','startup-wallpaper-file','startup-wallpaper-remove','appearance-panel-transparency'].map(id=>document.querySelectorAll('#'+id).length),
-      auth:document.getElementById('appearance-allow-local').checked};
+      controls:['appearance-media-file','appearance-media-url','startup-wallpaper-url','startup-wallpaper-file','startup-wallpaper-remove','appearance-panel-transparency'].map(id=>document.querySelectorAll('#'+id).length),
+      auth:!!document.getElementById('appearance-allow-local')};
   })()`);
   const size=width=>rpc('Emulation.setDeviceMetricsOverride',{width,height:980,deviceScaleFactor:1,mobile:false});
   const snap=async(id)=>{const a=await rpc('Page.captureScreenshot',{format:'jpeg',quality:94});await writeFile('evidence/'+id+'.jpg',Buffer.from(a.data,'base64'));};
@@ -152,12 +152,12 @@ try {
     }
     assert.ok(!a.overflow,'fits '+JSON.stringify({width,ui,density,a}));
     assert.deepEqual(a.controls,[1,1,1,1,1,1]);
-    assert.equal(a.auth,false,'security setting untouched');
+    assert.equal(a.auth,false,'no local-address override exposed');
     assert.ok(Math.min(a.start.y,a.photo.y)>=Math.max(a.left.b,a.right.b),'wallpaper row follows settings stacks');
     assert.ok(a.profile.y>=Math.max(a.start.b,a.photo.b),'profiles after both editors');
     if(Math.abs(a.left.y-a.right.y)<2){
       assert.ok(a.photo.r<a.start.x && Math.abs(a.photo.y-a.start.y)<2,'editors aligned LTR in one row '+JSON.stringify(a));
-      assert.ok(a.photo.h>a.start.h+60 && a.photo.h-a.start.h<225,'natural card heights with small trailing slack '+JSON.stringify(a));
+      assert.ok(a.photo.h>0 && a.start.h>0 && Math.abs(a.photo.h-a.start.h)<60,'paired editors have similar heights '+JSON.stringify(a));
       assert.ok(a.gap<225,'no large blank below one stack '+JSON.stringify({width,ui,density,a}));
     }else{
       assert.ok(a.right.y>a.left.b && Math.abs(a.left.x-a.right.x)<2 && a.start.y>a.photo.b && Math.abs(a.start.x-a.photo.x)<2,'single-column reading order');

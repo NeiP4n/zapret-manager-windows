@@ -5,3 +5,4 @@
 *.zip
 *.part
 *.zmtmp
+/internal/web/console_payload/ZapretConsole.sha256

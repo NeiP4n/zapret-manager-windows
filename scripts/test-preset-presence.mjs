@@ -123,7 +123,7 @@ try {
   await wait();
   assert.match((await membership('vk'))[2],/Добавлен.*Через VPN/,'VPN uses its own saved buckets, including normalized rules');
   assert.equal((await membership('vk'))[1],'full');
-  assert.match((await membership('instagram'))[2],/частично.*1\/2.*выключенные/);
+  assert.match((await membership('instagram'))[2],/частично.*3\/5.*выключенные/);
   assert.match((await membership('facebook'))[2],/выключены.*Через VPN/);
   assert.equal((await membership('facebook'))[1],'disabled');
   assert.match((await membership('x'))[2],/Добавлен.*Напрямую/);
@@ -146,6 +146,9 @@ try {
     await writeFile(join(outDir,'catalog-status-'+width+'.png'),Buffer.from(img.data,'base64'));
   }
   await evaluate("ZM.pages.vpn.st=null");
+  await fill('#simplePresetRoute','vpn','change');
+  assert.equal((await membership('vk'))[1],'full','current editor remains authoritative without status');
+  await evaluate("vpnBkState=null");
   await fill('#simplePresetRoute','vpn','change');
   assert.equal(await evaluate("document.querySelector('[data-preset-membership-unavailable]').hidden"),false);
   assert.equal((await membership('vk'))[0],true);

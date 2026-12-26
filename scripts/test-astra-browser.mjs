@@ -57,7 +57,7 @@ try {
   if (origin) assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin));
   await page.route(/^https?:/, route => origin && new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   page.on('pageerror', e => errors.push(e.message));
-  await page.addInitScript({content:'window.__ZM_TEST_CLI_UNLOCKED=true;window.sendDiagnostic=window.fetch.bind(window);window.astraBrowserFixture='+Boolean(origin)+';('+fixture+')();('+astraFixture.toString()+')();'});
+  await page.addInitScript({content:'window.sendDiagnostic=window.fetch.bind(window);window.astraBrowserFixture='+Boolean(origin)+';('+fixture+')();('+astraFixture.toString()+')();'});
   await page.goto(origin || pathToFileURL(resolve('internal/web/ui/index.html')).href,{waitUntil:'networkidle'});
   await page.waitForFunction(()=>typeof ZM!=='undefined' && !!ZM.cur);
   await page.evaluate(async () => {clearInterval(ZM.timer); ZM.uiMode='advanced'; ZM.nav(); await ZM.go('system');});

@@ -2706,6 +2706,9 @@ details::details-content { transition:block-size .2s ease,content-visibility .2s
 :root #page.masonry-page > :is(#vpnTop,.zm-simple-feature-page,.monitor-layout,.architecture-page,.architecture-layout,.system-security-details,details,.tabs,.zm-section-footer,h2) { grid-column:1 / -1!important; }
 :root #page.masonry-page > .notice { grid-column:1 / -1!important; justify-self:start; }
 :root #page.masonry-page > :is(.vpn-summary-stack,.zapret-summary-stack,.zapret-controls-stack) { grid-column:span 2!important; }
+/* Even a reduced-motion transition from a native gap lasts one frame.
+   The 4px masonry rows already include spacing in each measured span. */
+#page.adaptive-grid, #page .adaptive-grid { transition-property:none!important; }
 /* Inner grids of logical groups: same whole-card masonry, DOM order. */
 :root[data-block-layout="adaptive"] :is(.zm-simple-more-body,.zm-simple-feature-page,.vpn-summary-stack,.zapret-summary-stack,.zapret-controls-stack).adaptive-grid,
 :root[data-block-layout="adaptive"] .zm-cards.adaptive-grid:not(#page > .zm-cards) {
@@ -3872,6 +3875,10 @@ a.zm-mini-health-row:hover{background:var(--hover)}
   .codex-arch-reading,.codex-architecture-path,.codex-architecture-example { padding:12px; }
   .codex-architecture-stage { gap:6px; }
   .codex-architecture-page h2 { font-size:1.26em; }
+  .codex-arch-reading :is(h2,h3,strong,button,label,li,span,small,p) { overflow-wrap:anywhere; }
+  .codex-architecture-example :is(.codex-lab-display,.codex-lab-log,button,label) {
+    max-inline-size:100%; min-inline-size:0; white-space:normal;
+  }
 }
 @media (prefers-reduced-motion:no-preference) {
   .codex-lab-display > *, .codex-architecture-stage > span { animation:codex-arch-reveal .18s ease-out; }
@@ -4160,6 +4167,7 @@ details[data-flat-disclosure]:not([open]) > .zm-flat-group-body { display:none; 
 /* Backup records keep readable fields even with a large custom monospace font. */
 :root #page[data-page=system] > .zm-card:has(> #bkp) { grid-column:1 / -1!important; }
 #bkp { container:backup-list / inline-size; min-inline-size:0; }
+#bkp .bkp-list + .bkp-auto { margin-block-start:12px; }
 #bkp .bkp-list { display:grid; gap:8px; padding:0; margin:0; list-style:none; }
 #bkp .bkp-record {
   display:grid; grid-template-columns:minmax(0,1fr); align-items:center;
@@ -5080,6 +5088,7 @@ body:has(#modal:not([hidden]), #page-guide[open]) > #zm-scroll-location { visibi
   max-width:100%;
   white-space:normal;
 }
+.system-console-setup-actions > .btn[hidden],
 .system-console-path > .btn[hidden] { display:none!important; }
 .system-console-path-command {
   display:flex;
@@ -5195,39 +5204,6 @@ body:has(#toasts > .toast) > #zm-scroll-location { visibility:hidden; }
 #page[data-page="system"] .system-console-terminal-guide { margin-top:.65rem; }
 #page[data-page="system"] .system-console-path > .system-console-setup-reason.is-blocked { color:var(--warn); }
 .system-console-setup-reason[hidden],.system-console-setup-status:empty { display:none!important; }
-
-/* Locked system panels: a grey hatched surface and inactive controls. */
-.system-panel-locked {
-  position: relative;
-  overflow: hidden;
-  color: color-mix(in srgb, var(--muted) 72%, var(--text));
-  background-color: color-mix(in srgb, var(--panel-surface, var(--panel)) 80%, #808080 20%);
-  background-image: repeating-linear-gradient(135deg, transparent 0 10px, color-mix(in srgb, var(--muted) 16%, transparent) 10px 12px);
-  border-color: color-mix(in srgb, var(--line) 65%, #808080 35%);
-  box-shadow: none;
-  filter: grayscale(.65) saturate(.35);
-  opacity: .8;
-}
-.system-panel-locked > :not(.system-lock-corners) { position: relative; z-index: 1; }
-.system-panel-locked h3 { color: color-mix(in srgb, var(--muted) 72%, var(--text)); }
-.system-lock-corners { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
-.system-lock-corners i {
-  position: absolute;
-  width: 72px;
-  height: 72px;
-  opacity: .55;
-  background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--muted) 26%, transparent) 7px 9px);
-}
-.system-lock-corners i:nth-child(1) { top: 0; left: 0; clip-path: polygon(0 0, 100% 0, 0 100%); }
-.system-lock-corners i:nth-child(2) { top: 0; right: 0; clip-path: polygon(100% 0, 100% 100%, 0 0); }
-.system-lock-corners i:nth-child(3) { bottom: 0; left: 0; clip-path: polygon(0 100%, 0 0, 100% 100%); }
-.system-lock-corners i:nth-child(4) { bottom: 0; right: 0; clip-path: polygon(100% 100%, 0 100%, 100% 0); }
-.system-panel-locked .system-lock-note { color: color-mix(in srgb, var(--muted) 80%, var(--text)); font-weight: 600; }
-.system-panel-locked .btn:disabled { opacity: .55; cursor: not-allowed; }
-.system-panel-locked .switch input:disabled + i { opacity: .5; cursor: not-allowed; }
-.system-panel-locked .hint,
-.system-panel-locked .system-console-label { color: color-mix(in srgb, var(--muted) 85%, transparent); }
-.system-panel-locked code { color: color-mix(in srgb, var(--muted) 85%, var(--text)); }
 
 .astra-traffic .astra-beta {
   padding: 2px 7px;

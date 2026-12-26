@@ -189,7 +189,7 @@ assert.match(await evaluate("document.querySelector('[data-preset-count=rutracke
   assert.equal(stats.notLoaded,0);
   assert.ok(stats.images>=40);
   await fill('#simplePresetSearch','ytimg','input'); await w();
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('.zm-preset-dialog [data-preset]')].map(e=>e.dataset.preset)"),['youtube']);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.zm-preset-dialog [data-preset]')].map(e=>e.dataset.preset)"),['youtube','youtubemusic']);
   await click('[data-preset=youtube]');
   await click('[data-preset-detail=youtube] summary'); await w();
   assert.ok(await evaluate("document.querySelector('[data-preset-detail=youtube]').textContent.includes('Альтернативные адреса') && document.querySelector('[data-preset-detail=youtube]').textContent.includes('Служебные домены')"));

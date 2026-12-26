@@ -30,22 +30,6 @@ function systemAntivirusCard() {
 }
 
 const SYSTEM_CONSOLE_COMMAND = 'zmc';
-// Temporary lock until the v1.4.0-beta.1 release includes zmc.exe.
-// Existing browser checks unlock only the UI copy through __ZM_TEST_CLI_UNLOCKED.
-const SYSTEM_CLI_LOCKED = window.__ZM_TEST_CLI_UNLOCKED !== true;
-
-function systemLockNote() {
-  return SYSTEM_CLI_LOCKED ? '<p class="hint system-lock-note" role="note">Временно недоступно: релиз CLI для этой версии ещё не опубликован.</p>' : '';
-}
-
-function systemLockCorners() {
-  return SYSTEM_CLI_LOCKED ? '<span class="system-lock-corners" aria-hidden="true"><i></i><i></i><i></i><i></i></span>' : '';
-}
-
-function systemLockPanel(panel) {
-  if (!SYSTEM_CLI_LOCKED || !panel) return;
-  for (const el of panel.querySelectorAll('button, input, select, textarea')) el.disabled = true;
-}
 
 function systemConsoleCommandsVisibility(details) {
   const portable = details.dataset.portable === 'true';
@@ -58,9 +42,8 @@ let systemUseASTRA = true;
 
 function systemConsoleSyncButtons(card) {
   for (const button of card.querySelectorAll('.system-console-setup-actions > button')) {
-    button.disabled = SYSTEM_CLI_LOCKED || systemConsoleOperationPending || (button.dataset.ready !== 'true' && !button.dataset.blockReason);
+    button.disabled = systemConsoleOperationPending || (button.dataset.ready !== 'true' && !button.dataset.blockReason);
   }
-  systemLockPanel(card);
 }
 
 function systemConsolePathUpdate(card, path) {
@@ -70,7 +53,9 @@ function systemConsolePathUpdate(card, path) {
   const commonReason = split ? '' : reason('blocked_reason');
   const installBlock = commonReason || reason('install_blocked_reason');
   const pathBlock = commonReason || reason('path_blocked_reason');
-  const ready = !!valid && !pathBlock && path.installed && path.in_path;
+  const portableAvailable = !!valid && path.portable_available === true;
+  const portableInPath = portableAvailable && path.portable_in_path === true;
+  const ready = portableInPath || (!!valid && !pathBlock && path.installed && path.in_path);
   const portable = !!valid && !ready && !!(pathBlock || installBlock);
   const details = card.querySelector('.system-console-details');
   card.dataset.consoleScope = path?.scope === 'user' ? 'user' : 'machine';
@@ -93,11 +78,10 @@ function systemConsolePathUpdate(card, path) {
   }
   const portableBtn = card.querySelector('[data-act="consolePortablePath"]');
   const portableRemoveBtn = card.querySelector('[data-act="consolePortableRemove"]');
-  const portableAvailable = !!valid && path.portable_available === true;
-  const portableInPath = portableAvailable && path.portable_in_path === true;
+  if (addPath) addPath.hidden = portableAvailable;
   const portableBlock = portableAvailable ? reason('portable_blocked_reason') : '';
   if (portableBtn) {
-    portableBtn.hidden = !portableAvailable || portableInPath;
+    portableBtn.hidden = !portableAvailable || ready;
     portableBtn.dataset.ready = String(portableAvailable && !portableInPath && !portableBlock);
     portableBtn.dataset.blockReason = portableBlock;
     portableBtn.title = portableBlock || '';
@@ -125,7 +109,6 @@ function systemConsolePathUpdate(card, path) {
   const badge = card.querySelector('.system-console-path-status');
   badge.textContent = !valid ? 'Не удалось проверить наличие CLI.'
     : ready ? 'Установлен. В новом окне терминала введите zmc.'
-    : valid && path.portable_in_path ? 'Команда zmc добавлена в PATH. В новом окне терминала введите zmc.'
     : path.installed ? 'Установлен. В PATH пока не добавлен.'
     : path.available ? 'CLI не установлен.'
     : 'Для этой сборки нет данных для проверки CLI.';
@@ -133,7 +116,7 @@ function systemConsolePathUpdate(card, path) {
   const pathNote = card.querySelector('#system-console-path-reason');
   installNote.textContent = installBlock && installBlock !== pathBlock ? 'Установка CLI недоступна. ' + installBlock : '';
   pathNote.textContent = pathBlock ? (pathBlock === installBlock ? pathBlock : 'Добавление в PATH недоступно. ' + pathBlock)
-    : valid && !path.installed ? 'Чтобы добавить команду в PATH, сначала установите CLI.' : '';
+    : valid && !ready && !portableAvailable && !path.installed ? 'Чтобы добавить команду в PATH, сначала установите CLI.' : '';
   installNote.hidden = !installNote.textContent;
   pathNote.hidden = !pathNote.textContent;
   pathNote.classList.toggle('is-blocked', !!pathBlock);
@@ -141,7 +124,7 @@ function systemConsolePathUpdate(card, path) {
 }
 
 async function systemConsoleSetup(button, install) {
-  if (SYSTEM_CLI_LOCKED || systemConsoleOperationPending || button.disabled) return;
+  if (systemConsoleOperationPending || button.disabled) return;
   const card = button.closest('.system-console-card');
   if (!card) return;
   const status = card.querySelector('.system-console-setup-status');
@@ -190,7 +173,7 @@ async function systemConsoleSetup(button, install) {
 }
 
 async function systemConsolePortableSetup(button) {
-  if (SYSTEM_CLI_LOCKED || systemConsoleOperationPending || button.disabled) return;
+  if (systemConsoleOperationPending || button.disabled) return;
   const card = button.closest('.system-console-card');
   if (!card) return;
   const status = card.querySelector('.system-console-setup-status');
@@ -221,7 +204,7 @@ async function systemConsolePortableSetup(button) {
 }
 
 async function systemConsolePortableRemoveSetup(button) {
-  if (SYSTEM_CLI_LOCKED || systemConsoleOperationPending || button.disabled) return;
+  if (systemConsoleOperationPending || button.disabled) return;
   const card = button.closest('.system-console-card');
   if (!card) return;
   const status = card.querySelector('.system-console-setup-status');
@@ -261,28 +244,27 @@ function systemConsolePathCommand(dir, envKey, rel) {
 function systemConsoleCard(access) {
   const available = typeof access?.enabled === 'boolean';
   const on = available && access.enabled;
-  const locked = SYSTEM_CLI_LOCKED ? ' disabled' : '';
   const command = `<div class="system-console-command">
       <span class="system-console-label">Открыть справку</span>
       <code class="mono" data-console-command>${SYSTEM_CONSOLE_COMMAND}</code>
-      <button type="button" class="btn sm" data-act="consoleCopy" aria-label="Скопировать команду zmc"${locked}>Копировать</button>
+      <button type="button" class="btn sm" data-act="consoleCopy" aria-label="Скопировать команду zmc">Копировать</button>
     </div>`;
   return card('Консоль', `
-    ${systemLockCorners()}${systemLockNote()}
-    ${available ? tog('system-console-access', 'Доступ из консоли', 'Разрешает локальные команды чтения. Они не меняют настройки и не запускают службы.', on, 'consoleAccess', null, SYSTEM_CLI_LOCKED) : '<p class="hint">Настройка доступа из консоли недоступна.</p>'}
+    ${available ? tog('system-console-access', 'Доступ из консоли', 'Разрешает локальные команды чтения. Они не меняют настройки и не запускают службы.', on, 'consoleAccess') : '<p class="hint">Настройка доступа из консоли недоступна.</p>'}
     <p class="hint"><code>zmc.exe</code> это отдельный консольный клиент. Он работает с запущенной службой или панелью.</p>
     <div class="system-console-path">
       <p class="hint system-console-scope" hidden>Только для текущего пользователя. Системный PATH не меняется.</p>
       <p class="hint system-console-path-status" role="status" aria-atomic="true">Проверяем наличие команды…</p>
       <div class="system-console-setup-actions">
         <button type="button" class="btn" data-act="consoleCLIInstall" aria-describedby="system-console-install-reason system-console-path-reason" disabled>Установить CLI</button>
+        <button type="button" class="btn" data-act="consolePathInstall" disabled hidden>Добавить в PATH</button>
         <button type="button" class="btn" data-act="consolePortablePath" disabled hidden>Добавить zmc в PATH</button>
         <button type="button" class="btn" data-act="consolePortableRemove" disabled hidden>Удалить zmc из PATH</button>
       </div>
       <div class="system-console-path-command" hidden>
         <span class="system-console-label">Добавить папку zmc в PATH (вставьте в PowerShell)</span>
         <code class="mono" data-path-command></code>
-        <button type="button" class="btn sm" data-act="consolePathCopy"${locked}>Копировать</button>
+        <button type="button" class="btn sm" data-act="consolePathCopy">Копировать</button>
         <p class="hint system-console-path-copy-status" role="status" aria-atomic="true"></p>
       </div>
       <p class="hint system-console-setup-reason is-blocked" id="system-console-install-reason" hidden></p>
@@ -294,7 +276,7 @@ function systemConsoleCard(access) {
       <p class="hint system-console-command-help">В новом окне cmd или PowerShell введите zmc.</p>
       ${command}
       <p class="system-console-copy-status" role="status" aria-atomic="true"></p>
-    </details>`, null, SYSTEM_CLI_LOCKED ? 'system-console-card system-panel-locked' : 'system-console-card');
+    </details>`, null, 'system-console-card');
 }
 
 function astraTrafficState(st) {
@@ -362,11 +344,11 @@ ZM.page('system', {
       <div class="zm-actions"><button class="btn ${ZM.uiMode === 'simple' ? 'on' : ''}" data-act="uiModeSelect" data-mode="simple">Простой</button><button class="btn ${ZM.uiMode !== 'simple' ? 'on' : ''}" data-act="uiModeSelect" data-mode="advanced">Расширенный</button></div>`)}
         ${astraTrafficCard(astraState)}
         ${systemConsoleCard(consoleAccess)}
-        ${card('ASTRA Native', `${systemLockCorners()}${systemLockNote()}<p class="hint">Версия ${esc(s.astra_revision || 'не определена')}</p>
-          ${tog('astra-use', 'Загрузка CLI через ASTRA', 'Для прямого подключения к серверу файлов GitHub. Выбор действует до перезагрузки панели. Настроенный HTTPS-прокси сохраняет приоритет.', systemUseASTRA, 'astraUse', null, SYSTEM_CLI_LOCKED)}
+        ${card('ASTRA Native', `<p class="hint">Версия ${esc(s.astra_revision || 'не определена')}</p>
+          ${tog('astra-use', 'Загрузка CLI через ASTRA', 'Для прямого подключения к серверу файлов GitHub. Выбор действует до перезагрузки панели. Настроенный HTTPS-прокси сохраняет приоритет.', systemUseASTRA, 'astraUse')}
           <p class="hint">Проверка создаёт защищённое соединение на этом компьютере без доступа к интернету.</p>
-          <div class="zm-actions"><button class="btn" data-act="astraCheck"${SYSTEM_CLI_LOCKED ? ' disabled' : ''}>Проверить ASTRA</button></div>
-          <p class="hint" id="astra-check-result" role="status" aria-atomic="true"></p>`, null, SYSTEM_CLI_LOCKED ? 'system-panel-locked' : '')}
+          <div class="zm-actions"><button class="btn" data-act="astraCheck">Проверить ASTRA</button></div>
+          <p class="hint" id="astra-check-result" role="status" aria-atomic="true"></p>`)}
 
         ${card('Компьютер', `<div class="kv">
         <span>Система</span><span>${esc(i.os)} ${esc(i.build)}</span><span>Имя</span><span>${esc(i.host)}</span>
@@ -405,7 +387,7 @@ ZM.page('system', {
         <div class="zm-actions">${btn('mirror', 'Применить')}</div>`)}
         ${card('Резервная копия настроек', `<div id="bkp">${await backupsHtml()}</div>
       <div class="zm-actions">${btn('bkcreate', 'Создать копию', 'pri')}${btn('bkup', 'Загрузить копию (.zmb)')}<input type="file" id="bkfile" accept=".zmb,.zip" hidden></div>
-      <p class="hint">Копия — файл .zmb: настройки, стратегии и конфиги туннелей AmneziaWG. Перед рискованными действиями (восстановление, обновление программы, удаление Zapret) панель делает автобэкап сама; автоматических копий хранится 5. Перед восстановлением видны различия с текущими настройками.</p>`)}
+      <p class="hint">В файле .zmb сохраняются настройки, стратегии и конфигурации AmneziaWG. Перед восстановлением можно сравнить изменения.</p>`)}
         ${await updCardHtml(s.host_mode)}
         ${card('Журналы', `<div class="grid-btns">${[['manager', 'Zapret Manager'], ['winws', 'winws'], ['winws2', 'winws2'], ['mihomo', 'Mihomo'], ['byedpi', 'ByeDPI'], ['tg-go', 'TG (Go)'], ['tg-rs', 'TG (Rust)']].map(([n, t]) => btn('log', t, '', { n })).join('')}</div>`)}
         ${card('Удаление', `<p>Удалит Zapret Manager и все компоненты, вернёт DNS адаптеров, hosts-блоки останутся, правила брандмауэра и системный прокси будут убраны.</p>
@@ -415,7 +397,6 @@ ZM.page('system', {
     </div>`;
   },
   mounted(el) {
-    for (const panel of el.querySelectorAll('.system-panel-locked')) systemLockPanel(panel);
     const card = el.querySelector('.system-console-card');
     if (!card) return;
     ZM.api('console_path_get').then(path => {
@@ -460,9 +441,8 @@ ZM.page('system', {
       if (b.value) area.value = [...new Set([...area.value.split('\n'),b.value].map(n=>n.trim().toLowerCase()).filter(Boolean))].join('\n');
       b.value = '';
     },
-    astraUse(b) { if (SYSTEM_CLI_LOCKED) return; systemUseASTRA = b.checked; },
+    astraUse(b) { systemUseASTRA = b.checked; },
     async astraCheck(b) {
-      if (SYSTEM_CLI_LOCKED) return;
       const status = document.getElementById('astra-check-result');
       status.textContent = 'Проверяем локальное соединение…';
       let failure = '';
@@ -475,7 +455,6 @@ ZM.page('system', {
         : 'Проверка не подтверждена. Подробности в журнале.');
     },
     async consoleAccess(b) {
-      if (SYSTEM_CLI_LOCKED) return;
       const card = b.closest('.system-console-card');
       const status = card.querySelector('.system-console-settings-status');
       const details = card.querySelector('.system-console-details');
@@ -504,7 +483,6 @@ ZM.page('system', {
     consolePortablePath(b) { return systemConsolePortableSetup(b); },
     consolePortableRemove(b) { return systemConsolePortableRemoveSetup(b); },
     async consolePathCopy(b) {
-      if (SYSTEM_CLI_LOCKED) return;
       const card = b.closest('.system-console-card');
       const code = card?.querySelector('[data-path-command]');
       const status = card?.querySelector('.system-console-path-copy-status');
@@ -517,7 +495,6 @@ ZM.page('system', {
       }
     },
     async consoleCopy(b) {
-      if (SYSTEM_CLI_LOCKED) return;
       const card = b.closest('.system-console-card');
       const details = card?.querySelector('.system-console-details');
       if (!details || details.hidden || !details.open) return;
@@ -550,7 +527,7 @@ ZM.page('system', {
       const name = await ZM.prompt('Новая резервная копия', 'Имя копии (можно оставить пустым)', '');
       if (name === null) return;
       if (await ZM.call('backup_create', { name }, { ok: 'Копия создана', reload: false }))
-        document.getElementById('bkp').innerHTML = await backupsHtml();
+        await refreshBackups();
     },
     bkup() {
       const i = document.getElementById('bkfile');
@@ -585,7 +562,7 @@ ZM.page('system', {
     async bkdel(b) {
       if (!await ZM.confirm('Удалить копию?', 'Файл копии будет удалён безвозвратно.', 'Удалить', true)) return;
       if (await ZM.call('backup_delete', { name: b.dataset.f }, { ok: 'Копия удалена', reload: false }))
-        document.getElementById('bkp').innerHTML = await backupsHtml();
+        await refreshBackups();
     },
     updsave() { ZM.call('upd_set', { check_h: +val('updchk'), night: val('updngt'), time: val('updtime') }, { ok: 'Расписание сохранено' }); },
     async selfchk(b) {
@@ -644,16 +621,31 @@ async function listsHtml() {
     <p class="hint">Списки обновляются кнопками на странице Zapret; блобы проверяются и докачиваются в карточке «Блобы» на странице Zapret2.</p>`;
 }
 
-async function backupsHtml() {
+async function refreshBackups() {
+  const box = document.getElementById('bkp');
+  if (!box) return;
+  const html = await backupsHtml(!!box.querySelector('.bkp-auto[open]'));
+  if (box.isConnected) box.innerHTML = html;
+}
+
+async function backupsHtml(expanded = false) {
   const r = await ZM.api('backup_list').catch(() => ({ items: [] }));
   const items = r.items || [];
   if (!items.length) return '<p class="hint">Копий пока нет — создайте первую кнопкой ниже.</p>';
-  return `<ul class="bkp-list">${items.map(b => `
+  const manual = items.filter(b => !b.auto);
+  const automatic = items.filter(b => b.auto);
+  const list = rows => `<ul class="bkp-list">${rows.map(b => `
     <li class="bkp-record">
       <div class="bkp-summary"><strong>${esc(b.name)}</strong>${b.auto ? ' ' + badge('warn', 'авто') : ''}<small class="muted">${b.files} файлов · Zapret Manager ${esc(b.app || '—')}</small></div>
       <div class="bkp-meta"><span>${when(b.created)}</span><span>${bytes(b.size)}</span></div>
       <div class="zm-actions bkp-actions">${btn('bkdown', 'Скачать', 'sm', { f: b.file })} ${btn('bkprev', 'Различия и восстановление', 'sm', { f: b.file })} ${uiIconButton('bkdel', 'close', 'Удалить резервную копию', 'sm dng', { f: b.file })}</div>
-    </li>` ).join('')} </ul>`;
+    </li>`).join('')}</ul>`;
+  const copies = manual.length ? list(manual) : '';
+  if (!automatic.length) return copies;
+  return copies + `<details class="zm-disclosure bkp-auto"${expanded ? ' open' : ''}>
+    <summary>Автоматические копии (${automatic.length})</summary>
+    ${list(automatic)}
+  </details>`;
 }
 
 // backupPreviewModal shows the diff of a copy against the current settings

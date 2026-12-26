@@ -97,7 +97,7 @@ try {
   await rpc('Network.enable');
   await rpc('Network.setBlockedURLs',{urls:['http://*','https://*']});
   await rpc('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});
-  await rpc('Page.addScriptToEvaluateOnNewDocument',{source:'window.__ZM_TEST_CLI_UNLOCKED=true;('+fixture.toString()+')()'});
+  await rpc('Page.addScriptToEvaluateOnNewDocument',{source:'('+fixture.toString()+')()'});
   await rpc('Emulation.setDeviceMetricsOverride',{width:viewport,height:1000,deviceScaleFactor:1,mobile:false});
   await rpc('Page.navigate',{url:pathToFileURL(join(root,'internal/web/ui/index.html')).href});
   let ready=false;
@@ -113,6 +113,11 @@ try {
   const report=[];
   async function prepare(){
     const p=document.querySelector('#page');
+    const auto=p.querySelector('#bkp .bkp-auto');
+    if(!auto||auto.open||!auto.querySelector('summary').textContent.includes('(5)')||p.querySelector('#bkp > .bkp-list'))throw Error('Automatic backups should start collapsed');
+    auto.querySelector('summary').click();
+    if(!auto.open||auto.querySelectorAll('[data-act=bkprev]').length!==5)throw Error('Missing backup previews');
+    auto.querySelector('summary').click();
     const card=p.querySelector('.system-console-card');
     if(!card)throw Error('Console card did not render');
     const details=card.querySelector('.system-console-details');
@@ -126,6 +131,14 @@ try {
     const requested=action=>window.__pathRequests.filter(x=>x===action).length;
     if(toggle.checked||toggle.disabled||!details.hidden||!install.disabled||!path.disabled||!pathStatus.textContent.includes('Проверяем'))throw Error('Setup did not load independently');
     await settle(480);
+    const visibleActions=()=>[...card.querySelectorAll('.system-console-setup-actions button')].filter(b=>b.getClientRects().length).map(b=>b.dataset.act).join(',');
+    if(visibleActions()!=='consoleCLIInstall,consolePathInstall')throw Error('Duplicate PATH buttons');
+    const portable={available:true,installed:false,in_path:false,portable_available:true};
+    systemConsolePathUpdate(card,portable);
+    if(visibleActions()!=='consoleCLIInstall,consolePortablePath')throw Error('Portable add button missing');
+    systemConsolePathUpdate(card,{...portable,portable_in_path:true});
+    if(visibleActions()!=='consoleCLIInstall,consolePortableRemove'||details.dataset.path!=='true')throw Error('Portable PATH not recognized');
+    systemConsolePathUpdate(card,window.__pathState);
     if(install.hidden||path.hidden||(!window.__pathState.path_blocked_reason&&!path.disabled)||install.textContent!=='Установить CLI'||path.textContent!=='Добавить в PATH')throw Error('Two buttons missing or PATH enabled before install');
     window.findAuditScroll=()=>{
       for(let e=p;e;e=e.parentElement){const s=getComputedStyle(e);if(/auto|scroll/.test(s.overflowY)&&e.scrollHeight>e.clientHeight+30)return e;}
