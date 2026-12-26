@@ -807,7 +807,9 @@ ZM.page('simple', {
       el.value=current;el.dispatchEvent(new Event('input',{bubbles:true}));
       if(simpleApplying||next===current||!Object.hasOwn(simpleDestinations,next))return;
       const nav=ZM.navigationEpoch;
-      const note=next==='direct'?' В этом режиме все исключения временно не применяются.':'';
+      const note=next==='direct'?' VPN и Zapret будут приостановлены. В этом режиме правила сохраняются и временно не применяются.':
+        next==='vpn'?' Остальной трафик пойдёт через VPN. Для Zapret останутся только адреса из списка «Через Zapret», если он включён.':
+        ' Остальной трафик пойдёт напрямую с Zapret. Отдельные правила VPN сохранятся.';
       const yes=await ZM.confirm('Изменить основной режим?',esc((simpleDestinations[current]||'Автоматически')+' → '+simpleDestinations[next]+'.'+note),'Применить режим');
       if(!yes||ZM.cur!=='simple'||ZM.navigationEpoch!==nav||simpleApplying||(simpleStatus?.traffic_mode||'')!==current)return;
       return this.act.vpnMode.call(this,{dataset:{mode:next}});

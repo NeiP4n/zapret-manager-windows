@@ -1108,6 +1108,7 @@ function routeFlowStates(st) {
     !st.enabled ? {kind:'off',label:'VPN выключен'} : !(st.nodes || []).some(n => !n.bad) ? {kind:'warn',label:'Нет доступных серверов'} :
     !st.running || !st.ready ? {kind:'warn',label:'VPN не готов'} : {kind:'ok',label:'VPN готов'};
   const zapret = st.direct_all || st.zapret_suppressed ? {kind:'off',label:'Zapret отключён режимом'} :
+    st.zapret_empty_scope && st.zapret_preference && !st.zapret_on ? {kind:'off',label:'Пауза · нет активных адресов для Zapret'} :
     st.zapret_on ? {kind:'ok',label:'Zapret запущен'} : {kind:'off',label:'Zapret не запущен'};
   return {vpn,zapret,direct:{kind:'off',label:'Без VPN и Zapret'}};
 }
@@ -1115,6 +1116,11 @@ function routeFlowRow(source, route, state, destination='Интернет') {
   return `<div class="zm-route-flow-row"><div class="zm-route-node"><small>Источник</small><b>${esc(source)}</b></div><span class="zm-route-connector" aria-hidden="true"></span><div class="zm-route-node zm-route-node-path"><small>Маршрут</small><b>${esc(route)}</b><span class="zm-route-state is-${state.kind}">${esc(state.label)}</span></div><span class="zm-route-connector ${state.kind==='bad'?'is-blocked':''}" aria-hidden="true"></span><div class="zm-route-node"><small>Назначение</small><b>${esc(destination)}</b></div></div>`;
 }
 function routeFlowOverview(st, buckets) {
+  if (st?.direct_all || st?.traffic_mode === 'direct') {
+    const reason = st.direct_all ? 'Включено «Всё напрямую»' : 'Режим напрямую';
+    return `<section class="zm-route-flow" aria-label="Схема маршрутов"><div class="zm-route-flow-title"><b>Схема подключения</b><small>${reason}. Правила сохранены и временно не применяются.</small></div>
+      ${routeFlowRow('Все подключения','Напрямую',{kind:'off',label:'Без VPN и Zapret'})}</section>`;
+  }
   if (st?.traffic_mode === 'astra' && !st.direct_all) {
     const ready = st.ready && st.running && !st.zapret_on;
     if (st.astra_quic_vpn) return `<section class="zm-route-flow" aria-label="Схема маршрутов"><div class="zm-route-flow-title"><b>ASTRA + VPN</b><small>Zapret приостановлен</small></div>

@@ -1455,8 +1455,19 @@ func withRouteLists(current Config, edit VPNConfig) Config {
 // incompatible lists must still be editable one entry at a time.
 func checkNewProcessRules(previous, next Config) error {
 	st := app.S()
-	if st.DirectAll || next.TrafficMode == TrafficModeDirect || !(st.ZapretEnabled || st.Zapret2Enabled) {
+	if st.DirectAll || next.TrafficMode == TrafficModeDirect || !(st.ZapretEnabled || st.Zapret2Enabled) || pausedZapretScope(next) {
 		return nil
+	}
+	if pausedZapretScope(previous) {
+		if err := zapretConflict(next); err != nil {
+			return fmt.Errorf("Правила не изменены. Добавление сайта возобновит работу Zapret. %w", err)
+		}
+	}
+	if next.TrafficMode == TrafficModeVPN {
+		domains, ips := zapretScopeContent(next)
+		if err := zapret.CheckProposedScope(len(domains) > 0, len(ips) > 0); err != nil {
+			return fmt.Errorf("Правила не изменены. %w", err)
+		}
 	}
 	b := next.activeBuckets()
 	if !hasProtectedProcess(b) || managedVPNProcessProtection(next) {
@@ -1471,7 +1482,7 @@ func checkNewProcessRules(previous, next Config) error {
 		for _, line := range splitLines(pair[1]) {
 			if rule, ok := bucketEntry(line, "DIRECT"); ok && strings.HasPrefix(rule, "PROCESS-NAME,") &&
 				!existing[strings.ToLower(bucketBase(line))] {
-				return fmt.Errorf("маршрут для %s не изменён. При включённом Zapret укажите домены или IP для прямого подключения. Для приложений через VPN нужен управляемый Mihomo с fake-ip без прямых правил по .exe", bucketBase(line))
+				return fmt.Errorf("Маршрут для %s не изменён. %w", bucketBase(line), zapretConflict(next))
 			}
 		}
 	}
@@ -1704,26 +1715,55 @@ func requiresVPNPolicy(c Config) bool {
 // CheckTrafficMode validates a mode switch without changing
 // anything, so the caller can refuse BEFORE touching Zapret's state.
 func CheckTrafficMode(mode string) error {
-	if Load().Standalone() {
-		return errors.New("сначала отключите самостоятельный режим ASTRA в разделе «Система»")
+	c, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	return checkTrafficMode(c, mode)
+}
+
+func checkTrafficMode(c Config, mode string) error {
+	if c.Standalone() {
+		return errors.New("Режим не изменён. Сейчас маршрутами управляет ASTRA. Вернуть обычные маршруты можно в разделе «Система → ASTRA для Windows»")
 	}
 	switch mode {
 	case TrafficModeVPN, TrafficModeDirect, TrafficModeZapret:
 	default:
 		return fmt.Errorf("неизвестный режим трафика")
 	}
-	if mode != TrafficModeVPN {
+	if mode == TrafficModeDirect {
 		return nil
 	}
-	c := Load()
-	if c.Mixomo.Enabled {
-		return fmt.Errorf("сейчас работает Mixomo со своей конфигурацией — режим «Только VPN» там не действует, выключите Mixomo на этой странице")
+	st := app.S()
+	if st.DirectAll {
+		return errors.New("Режим не изменён. На главной странице включено «Всё напрямую». Этот переключатель приостанавливает и VPN, и Zapret")
 	}
-	if !c.VPN.Enabled {
-		return fmt.Errorf("сначала включите VPN выше на этой странице")
+	if mode == TrafficModeVPN {
+		if c.Mixomo.Enabled {
+			return errors.New("Режим не изменён. Маршруты задаёт файл Mixomo. Включите встроенный VPN в разделе «VPN и маршруты», чтобы перейти к управляемым маршрутам")
+		}
+		if !c.VPN.Enabled {
+			return errors.New("Режим не изменён. Включите VPN в разделе «VPN и маршруты», чтобы использовать выбранный сервер")
+		}
+		if vpnGoodNodes(c) == 0 {
+			return errors.New("Режим не изменён. В активных подписках нет доступных серверов VPN. Проверьте подписки")
+		}
 	}
-	if vpnGoodNodes(c) == 0 {
-		return fmt.Errorf("нет ни одного рабочего сервера VPN — сначала обновите подписку")
+	changed := c.TrafficMode != mode
+	c.TrafficMode = mode
+	if err := zapret.CheckSavedCompatibility(); err != nil {
+		return fmt.Errorf("Режим не изменён. %w", err)
+	}
+	if mode == TrafficModeZapret || (st.ZapretEnabled || st.Zapret2Enabled) && !pausedZapretScope(c) {
+		if err := zapretConflict(c); err != nil {
+			return fmt.Errorf("Режим не изменён. %w", err)
+		}
+		if changed && mode == TrafficModeVPN {
+			domains, ips := zapretScopeContent(c)
+			if err := zapret.CheckProposedScope(len(domains) > 0, len(ips) > 0); err != nil {
+				return fmt.Errorf("Режим не изменён. %w", err)
+			}
+		}
 	}
 	return nil
 }
@@ -1738,25 +1778,65 @@ func describeTrafficModeApply(err error) error {
 // SetTrafficMode persists the mode and restarts the engine so the
 // new MATCH rule takes effect. The Zapret half of the switch is the
 // caller's job (web layer).
-func SetTrafficMode(mode string) error {
+func SetTrafficMode(mode string, parent ...context.Context) error {
+	ctx := routingContext(parent...)
 	routingApplyMu.Lock()
 	defer routingApplyMu.Unlock()
-	if err := CheckTrafficMode(mode); err != nil {
+	previous, err := loadChecked()
+	if err != nil {
 		return err
 	}
-	if err := zapret.QuiesceRoutingPolicy(errRoutingPending); err != nil {
+	if err := checkTrafficMode(previous, mode); err != nil {
 		return err
 	}
+	next := previous
+	next.TrafficMode = mode
+	if mode != TrafficModeDirect && previous.TrafficMode != mode {
+		if requiresVPNPolicy(next) && !Installed() {
+			return errors.New("Режим не изменён. Для правил VPN нужен Mihomo. Установите его в разделе «VPN и маршруты»")
+		}
+		st := app.S()
+		if (mode == TrafficModeZapret || !pausedZapretScope(next)) &&
+			(st.ZapretEnabled && !zapret.Installed() || st.Zapret2Enabled && !zapret.Installed2()) {
+			return errors.New("Режим не изменён. Выбранный движок Zapret не установлен. Проверьте его установку на странице Zapret")
+		}
+		if mode == TrafficModeZapret && !zapret.Installed() && !zapret.Installed2() {
+			return errors.New("Режим не изменён. Установите Zapret или Zapret2, чтобы использовать этот маршрут")
+		}
+		if err := bucketDNSPrecheck(ctx, previous, next); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep concurrent server selections. Validate before closing the gate,
+	// and stop the old strategy before changing the persisted scope.
 	mu.Lock()
-	c := Load()
-	c.TrafficMode = mode
-	err := save(c)
+	c, err := loadChecked()
+	if err == nil {
+		err = checkTrafficMode(c, mode)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = zapret.QuiesceRoutingPolicy(errRoutingPending)
+	}
+	if err == nil && c.TrafficMode != mode {
+		c.TrafficMode = mode
+		err = save(c)
+		if err != nil {
+			zapret.SetRoutingPolicyError(err)
+		}
+	}
 	mu.Unlock()
 	if err != nil {
-		zapret.SetRoutingPolicyError(err)
 		return err
 	}
-	return describeTrafficModeApply(restartLocked())
+	// A repeated click still rebuilds damaged lists and rechecks the
+	// strategy. Keep the existing TUN when its generated config matches.
+	return describeTrafficModeApply(restartWithSnapshot(RefreshForeign(), true, false, ctx))
 }
 
 // ---------------- status for the page ----------------
@@ -1803,6 +1883,7 @@ type VPNStatusInfo struct {
 	AstraQUICVPN     bool   `json:"astra_quic_vpn,omitempty"`
 	ZapretOn         bool   `json:"zapret_on"`
 	ZapretSuppressed bool   `json:"zapret_suppressed"`
+	ZapretEmptyScope bool   `json:"zapret_empty_scope"`
 	ZapretPreference bool   `json:"zapret_preference"`
 }
 
@@ -1825,6 +1906,7 @@ func VPNStatus() VPNStatusInfo {
 		TrafficMode:      c.TrafficMode,
 		AstraQUICVPN:     c.Standalone() && c.Astra.QUICVPN,
 		ZapretSuppressed: c.Standalone() || c.TrafficMode == TrafficModeDirect || s.DirectAll,
+		ZapretEmptyScope: !c.Standalone() && !s.DirectAll && pausedZapretScope(c),
 		ZapretPreference: s.ZapretEnabled || s.Zapret2Enabled,
 		ZapretOn: (s.ZapretEnabled && osx.ProcRunning(zapret.ProcName)) ||
 			(s.Zapret2Enabled && osx.ProcRunning(zapret.Proc2Name)),

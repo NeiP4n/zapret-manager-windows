@@ -19,12 +19,15 @@ import (
 // desired config is written or the existing packet gate is changed.
 var bucketDNSPrecheck = preflightBucketDNS
 
-func runningBucketEngines() bool {
+func runningBucketEngines(previous Config) bool {
 	st := app.S()
-	return !st.DirectAll && (st.ZapretEnabled || st.Zapret2Enabled) &&
-		(!st.ZapretEnabled || osx.ProcRunning(zapret.ProcName)) &&
-		(!st.Zapret2Enabled || osx.ProcRunning(zapret.Proc2Name)) &&
-		EngineRunning()
+	if st.DirectAll || !EngineRunning() {
+		return false
+	}
+	// A paused or disabled filter is healthy only if it is actually stopped.
+	paused := pausedZapretScope(previous)
+	return osx.ProcRunning(zapret.ProcName) == (st.ZapretEnabled && !paused) &&
+		osx.ProcRunning(zapret.Proc2Name) == (st.Zapret2Enabled && !paused)
 }
 
 func observeForeignForBucketPreflight() ForeignSnapshot {
@@ -51,7 +54,7 @@ func preflightBucketDNS(ctx context.Context, previous, proposed Config) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if previous.mode() != "generated" || proposed.mode() != "generated" || !recentBucketPublication(foreignAppliedAt, time.Now()) || !runningBucketEngines() || !zapret.RoutingPolicyHealthy() {
+	if previous.mode() != "generated" || proposed.mode() != "generated" || !recentBucketPublication(foreignAppliedAt, time.Now()) || !runningBucketEngines(previous) || !zapret.RoutingPolicyHealthy() {
 		return nil
 	}
 	prevNodes, nextNodes := sortedBucketEndpoints(previous), sortedBucketEndpoints(proposed)
@@ -97,7 +100,7 @@ func preflightBucketDNS(ctx context.Context, previous, proposed Config) error {
 		// Re-observe after the potentially slow DNS read. A new endpoint
 		// set, stopped engine, or changed policy takes the existing
 		// fail-closed reconciliation path instead of reusing proof.
-		if !recentBucketPublication(foreignAppliedAt, time.Now()) || !runningBucketEngines() || !zapret.RoutingPolicyMatches(expected) {
+		if !recentBucketPublication(foreignAppliedAt, time.Now()) || !runningBucketEngines(previous) || !zapret.RoutingPolicyMatches(expected) {
 			return false
 		}
 		onDisk, err := os.ReadFile(genConf())

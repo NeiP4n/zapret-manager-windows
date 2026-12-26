@@ -333,21 +333,36 @@ func managedVPNProcessProtection(c Config) bool {
 
 // Packet filters cannot distinguish a DIRECT PROCESS-NAME or a redir-host
 // TUN leg from the same real destination on the direct interface.
+func pausedZapretScope(c Config) bool {
+	if c.TrafficMode != TrafficModeVPN {
+		return false
+	}
+	domains, ips := zapretScopeContent(c)
+	return len(domains)+len(ips) == 0
+}
+
 func zapretPolicyConstraint(c Config) error {
-	bk := c.activeBuckets()
-	if hasProtectedProcess(bk) && !managedVPNProcessProtection(c) {
-		return fmt.Errorf("Zapret остановлен. Правила приложений (PROCESS-NAME) нельзя точно применить в winws. Проверьте %s в «VPN и маршруты». Для маршрута через VPN нужен управляемый Mihomo с fake-ip. Прямое исключение требует доменов или IP вместо правила приложения", protectedProcessDescription(bk))
+	if err := zapretConflict(c); err != nil {
+		return fmt.Errorf("Zapret остановлен. %w", err)
 	}
-	if c.mode() == "mixomo" {
-		return fmt.Errorf("Zapret остановлен: правила Mixomo не позволяют гарантировать исключение VPN-трафика")
-	}
-	if c.mode() != "off" && c.DNSMode == "redir-host" {
-		return fmt.Errorf("Zapret остановлен: в DNS-режиме redir-host нельзя безопасно отделить пакеты TUN от прямого трафика; используйте fake-ip")
-	}
-	if c.TrafficMode == TrafficModeVPN || c.TrafficMode == TrafficModeDirect {
-		if _, proc := bucketRules(bk.Zapret, "DIRECT"); proc {
+	if c.TrafficMode == TrafficModeVPN {
+		if _, proc := bucketRules(c.activeBuckets().Zapret, "DIRECT"); proc {
 			app.Logf("routing: PROCESS-NAME в списке «Через Zapret» не поддерживается winws; применяются только домены и IP/CIDR")
 		}
+	}
+	return nil
+}
+
+func zapretConflict(c Config) error {
+	bk := c.activeBuckets()
+	if c.mode() == "mixomo" {
+		return fmt.Errorf("В Mixomo маршруты задаёт собственный файл. Zapret не может определить, какой трафик нужно исключить из обработки")
+	}
+	if c.mode() != "off" && c.DNSMode == "redir-host" {
+		return fmt.Errorf("В режиме DNS redir-host Zapret не может отличить трафик VPN от прямого. Для совместной работы выберите fake-ip")
+	}
+	if hasProtectedProcess(bk) && !managedVPNProcessProtection(c) {
+		return fmt.Errorf("В «VPN и маршруты» есть правила приложений (PROCESS-NAME) %s. Zapret различает адреса, но не программы. В «Напрямую» замените правило .exe на домен или IP сайта", protectedProcessDescription(bk))
 	}
 	return nil
 }

@@ -618,6 +618,10 @@ func explainRouteConfig(c Config, snap ForeignSnapshot, target, program string) 
 		}
 	}
 
+	if app.S().DirectAll {
+		r.Route, r.Reason = "напрямую", "Включено «Всё напрямую». Общий режим и отдельные правила временно не применяются"
+		return r
+	}
 	if c.TrafficMode == TrafficModeDirect {
 		r.Route, r.Reason = "напрямую", "режим «Напрямую» — все списки маршрутизации и Zapret временно не применяются"
 		return r

@@ -1196,9 +1196,6 @@ func register() {
 	reg("vpn_traffic_mode", func(ctx context.Context, a Args) (any, error) {
 		return job(ctx, "routing", "Режим трафика", func(j *app.Job) error {
 			mode := a.S("mode")
-			if err := routing.CheckTrafficMode(mode); err != nil {
-				return err
-			}
 			// Order matters (1.3.18): the routing half goes first —
 			// it persists the mode, rewrites the scope/exclude files
 			// and the mihomo config, and restarts a flagged-on Zapret
@@ -1206,7 +1203,7 @@ func register() {
 			// Zapret half start or stop an engine: starting one before
 			// the files were rewritten ran winws on the previous
 			// mode's scope.
-			if err := routing.SetTrafficMode(mode); err != nil {
+			if err := routing.SetTrafficMode(mode, j.Ctx()); err != nil {
 				return err
 			}
 			return zapretForTrafficMode(mode)

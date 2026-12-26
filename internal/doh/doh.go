@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -664,12 +665,20 @@ func decodeAdapterSnapshot(out string) ([]Adapter, error) {
 	if list == nil {
 		return nil, fmt.Errorf("пустой ответ при чтении сетевых адаптеров")
 	}
-	for _, a := range list {
+	for i, a := range list {
 		if a.Idx <= 0 || strings.TrimSpace(a.Name) == "" {
 			return nil, fmt.Errorf("неполная запись сетевого адаптера")
 		}
+		list[i].Static4 = cleanRegistryDNS(a.Static4)
+		list[i].Static6 = cleanRegistryDNS(a.Static6)
 	}
 	return list, nil
+}
+
+// NameServer can contain embedded NULs and trailing registry padding.
+// Normalize both new snapshots and old backups before spawning PowerShell.
+func cleanRegistryDNS(value string) string {
+	return strings.TrimSpace(strings.ReplaceAll(value, "\x00", " "))
 }
 
 func setAdapterDNS(a Adapter, servers []string) error {
@@ -677,27 +686,39 @@ func setAdapterDNS(a Adapter, servers []string) error {
 	for i, s := range servers {
 		q[i] = osx.PSQuote(s)
 	}
-	_, err := osx.PS(nil, 30*time.Second, fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)", a.Idx, strings.Join(q, ",")))
+	_, err := osx.PS(nil, 30*time.Second, fmt.Sprintf("Set-DnsClientServerAddress -ErrorAction Stop -InterfaceIndex %d -ServerAddresses @(%s)", a.Idx, strings.Join(q, ",")))
 	return err
 }
 
 func restoreAdapter(a Adapter) error {
+	script, err := restoreDNSScript(a)
+	if err != nil {
+		return err
+	}
+	_, err = osx.PS(nil, 30*time.Second, script)
+	return err
+}
+
+func restoreDNSScript(a Adapter) (string, error) {
 	var static []string
-	for _, s := range strings.FieldsFunc(a.Static4+","+a.Static6, func(r rune) bool { return r == ',' || r == ' ' }) {
-		if s != "" && s != "127.0.0.1" && s != "::1" {
+	raw := cleanRegistryDNS(a.Static4 + "," + a.Static6)
+	for _, s := range strings.Fields(strings.ReplaceAll(raw, ",", " ")) {
+		if _, err := netip.ParseAddr(s); err != nil {
+			return "", fmt.Errorf("неверный адрес в сохранённых настройках DNS")
+		}
+		if s != "127.0.0.1" && s != "::1" {
 			static = append(static, s)
 		}
 	}
-	script := fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses", a.Idx)
+	script := fmt.Sprintf("Set-DnsClientServerAddress -ErrorAction Stop -InterfaceIndex %d -ResetServerAddresses", a.Idx)
 	if len(static) > 0 {
 		q := make([]string, len(static))
 		for i, s := range static {
 			q[i] = osx.PSQuote(s)
 		}
-		script = fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)", a.Idx, strings.Join(q, ","))
+		script = fmt.Sprintf("Set-DnsClientServerAddress -ErrorAction Stop -InterfaceIndex %d -ServerAddresses @(%s)", a.Idx, strings.Join(q, ","))
 	}
-	_, err := osx.PS(nil, 30*time.Second, script)
-	return err
+	return script, nil
 }
 
 // applySystem points every active adapter at the target servers, remembering originals.

@@ -155,6 +155,26 @@ func GetStatus2() Status2 {
 	return st
 }
 
+func strategyArgs2(wsMode string, wsOn bool) []string {
+	var bodyArgs []string
+	bodyLines := Lines(Opt2Get())
+	if wsOn {
+		bodyLines = append([]string{youtubeWSProfile(wsMode)}, bodyLines...)
+	}
+	for _, l := range bodyLines {
+		t := strings.TrimSpace(l)
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		t = strings.ReplaceAll(t, "<HOSTLIST_NOAUTO>", "--hostlist-exclude="+ExcludeList)
+		t = strings.ReplaceAll(t, "<HOSTLIST>", "--hostlist-exclude="+ExcludeList)
+		for _, f := range strings.Fields(t) {
+			bodyArgs = append(bodyArgs, absPathArg(strings.ReplaceAll(f, `"`, "")))
+		}
+	}
+	return bodyArgs
+}
+
 func build2Args() ([]string, error) {
 	if err := checkScope(); err != nil {
 		return nil, err
@@ -191,28 +211,12 @@ func build2Args() ([]string, error) {
 		}
 	}
 	args = append(args, blobArgs()...)
-	n := 0
 	ipsetArg, err := foreignIpsetArg()
 	if err != nil {
 		return nil, err
 	}
-	var bodyArgs []string
-	bodyLines := Lines(Opt2Get())
-	if wsOn {
-		bodyLines = append([]string{youtubeWSProfile(wsMode)}, bodyLines...)
-	}
-	for _, l := range bodyLines {
-		t := strings.TrimSpace(l)
-		if strings.HasPrefix(t, "#") {
-			continue
-		}
-		t = strings.ReplaceAll(t, "<HOSTLIST_NOAUTO>", "--hostlist-exclude="+ExcludeList)
-		t = strings.ReplaceAll(t, "<HOSTLIST>", "--hostlist-exclude="+ExcludeList)
-		for _, f := range strings.Fields(t) {
-			bodyArgs = append(bodyArgs, absPathArg(strings.ReplaceAll(f, `"`, "")))
-			n++
-		}
-	}
+	bodyArgs := strategyArgs2(wsMode, wsOn)
+	n := len(bodyArgs)
 	// Traffic-mode scope (1.3.17): same shrink as the winws1 contour.
 	if err := applyScope(&bodyArgs); err != nil {
 		return nil, err

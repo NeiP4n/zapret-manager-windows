@@ -253,7 +253,7 @@ func stopBoth() {
 	}
 }
 
-var errSavedConflict = errors.New("Zapret и Zapret2 одновременно включены в настройках — отключите один из движков или включите Expert mode")
+var errSavedConflict = errors.New("Включены и Zapret, и Zapret2. Оба могут обработать одни и те же пакеты. В обычном режиме выберите один движок для обработки трафика")
 
 func savedCompatibility(s app.Settings) error {
 	if s.ZapretEnabled && s.Zapret2Enabled && !s.Expert {
@@ -280,11 +280,11 @@ var errScopeInvalid = errors.New("политика маршрутизации Za
 
 // errScopeEmpty refuses an engine start in a scoped mode with an
 // empty «Через Zapret» bucket.
-var errScopeEmpty = errors.New("сейчас выбран режим трафика, где основной трафик идёт не через Zapret, поэтому Zapret может работать только по списку «Через Zapret» — а он пуст. Добавьте сайты в список «Через Zapret» на странице VPN или переключите режим трафика на «Только Zapret»")
+var errScopeEmpty = errors.New("Zapret на паузе. В режиме VPN для него нет активных адресов. Добавьте домен или IP в «Через Zapret» и проверьте, нет ли для него исключения в «Напрямую»")
 
 // errScopeNoSections refuses a scoped start when the chosen strategy
 // has no list-based section to shrink to the bucket.
-var errScopeNoSections = errors.New("в выбранной стратегии нет секций со списком сайтов — в этом режиме трафика Zapret может работать только по списку «Через Zapret», а эта стратегия так не умеет")
+var errScopeNoSections = errors.New("в выбранной стратегии нет секций для указанных адресов. В режиме VPN нужна стратегия, которая поддерживает список «Через Zapret». Выберите стратегию со списком сайтов")
 
 // Read the persisted mode independently of the generated files.
 // Losing both files in a configured scoped mode never authorizes a
@@ -360,6 +360,33 @@ func checkScope() error {
 	}
 	if scoped && !hl && !ip {
 		return errScopeEmpty
+	}
+	return nil
+}
+
+// CheckProposedScope uses the launch parsers without rewriting the active
+// files. A strategy may work unscoped but have no usable list selectors.
+func CheckProposedScope(hasHosts, hasIPs bool) error {
+	if !hasHosts && !hasIPs {
+		return nil
+	}
+	var host, ip string
+	if hasHosts {
+		host = ScopeHostlistPath()
+	}
+	if hasIPs {
+		ip = ScopeIpsetPath()
+	}
+	s := app.S()
+	if s.ZapretEnabled && len(scopeSections(strategyArgs(LoadBody()), host, ip)) == 0 {
+		return fmt.Errorf("Zapret: %w", errScopeNoSections)
+	}
+	if s.Zapret2Enabled {
+		mode := YoutubeWSMode()
+		fields := strategyArgs2(mode, mode != "off" && youtubeWSReady())
+		if len(scopeSections(fields, host, ip)) == 0 {
+			return fmt.Errorf("Zapret2: %w", errScopeNoSections)
+		}
 	}
 	return nil
 }

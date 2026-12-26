@@ -194,6 +194,24 @@ func validateArgs(args []string) error {
 // BuildArgs turns settings + strategy into the winws command line.
 func BuildArgs() ([]string, error) { return buildArgs(LoadBody()) }
 
+func strategyArgs(body []string) []string {
+	var bodyArgs []string
+	for _, l := range body {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		for _, f := range splitStrategyArgs(t) {
+			if placeholderRx.MatchString(f) {
+				bodyArgs = append(bodyArgs, "--hostlist="+ListPath(UserList), "--hostlist-exclude="+ListPath(ExcludeList))
+				continue
+			}
+			bodyArgs = append(bodyArgs, absPathArg(f))
+		}
+	}
+	return bodyArgs
+}
+
 func buildArgs(body []string) ([]string, error) {
 	if err := checkScope(); err != nil {
 		return nil, err
@@ -212,27 +230,12 @@ func buildArgs(body []string) ([]string, error) {
 	if s.DisableIPv6 {
 		args = append(args, "--wf-l3=ipv4")
 	}
-	n := 0
 	ipsetArg, err := foreignIpsetArg()
 	if err != nil {
 		return nil, err
 	}
-	var bodyArgs []string
-	for _, l := range body {
-		t := strings.TrimSpace(l)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		for _, f := range splitStrategyArgs(t) {
-			if placeholderRx.MatchString(f) {
-				bodyArgs = append(bodyArgs, "--hostlist="+ListPath(UserList), "--hostlist-exclude="+ListPath(ExcludeList))
-				n += 2
-				continue
-			}
-			bodyArgs = append(bodyArgs, absPathArg(f))
-			n++
-		}
-	}
+	bodyArgs := strategyArgs(body)
+	n := len(bodyArgs)
 	// Traffic-mode scope (1.3.17): in the «Только VPN» / «Напрямую»
 	// modes the strategy first shrinks to the «Через Zapret» bucket.
 	if err := applyScope(&bodyArgs); err != nil {

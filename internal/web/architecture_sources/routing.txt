@@ -939,8 +939,26 @@ func restartWithSnapshotLocked(snap ForeignSnapshot, startMihomo bool) (retErr e
 	return restartWithSnapshot(snap, startMihomo, true)
 }
 
-func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart bool, parent ...context.Context) (retErr error) {
+func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart bool, parent ...context.Context) error {
 	ctx := routingContext(parent...)
+	cold := startMihomo && !EngineRunning()
+	err := applySnapshotOnce(snap, startMihomo, forceEngineRestart, ctx)
+	if !cold || !errors.Is(err, errStartupDNS) || ctx.Err() != nil || !EngineRunning() {
+		return err
+	}
+	// Windows DNS may have been unavailable before the controller started.
+	// Retry only failed names once. Keep the gate closed if any are missing.
+	c := Load()
+	forgetFailedLookups(ownNodeEndpoints(c))
+	if _, retryErr := resolvedOwnEndpoints(c, ctx); retryErr != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	return applySnapshotOnce(RefreshForeign(), true, false, ctx)
+}
+
+var errStartupDNS = errors.New("при запуске Mihomo не удалось проверить все адреса VPN")
+
+func applySnapshotOnce(snap ForeignSnapshot, startMihomo, forceEngineRestart bool, ctx context.Context) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1049,7 +1067,9 @@ func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart b
 	if policyErr == nil && (quiesced || policyFilesChanged) {
 		policyErr = sealRoutingPolicy(expected)
 	}
-	if !direct && !c.Standalone() {
+	// An empty, sealed VPN scope already prohibits both winws processes.
+	// Check process exclusions again when the first target is added.
+	if !direct && !c.Standalone() && (c.TrafficMode != TrafficModeVPN || scopedStartRequired) {
 		if constraint := zapretPolicyConstraint(c); constraint != nil {
 			if app.S().ZapretEnabled || app.S().Zapret2Enabled {
 				policyErr = errors.Join(policyErr, constraint)
@@ -1057,6 +1077,8 @@ func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart b
 				constraintErr = constraint
 			}
 		}
+	}
+	if !direct && !c.Standalone() {
 		if err := zapret.CheckSavedCompatibility(); err != nil {
 			policyErr = errors.Join(policyErr, err)
 		}
@@ -1215,6 +1237,9 @@ func restartWithSnapshot(snap ForeignSnapshot, startMihomo, forceEngineRestart b
 	}
 	launchedConfig = digest
 	pinConfig, pinsNeeded = c, true
+	if dnsErr != nil && mode == "generated" {
+		return errStartupDNS
+	}
 	return ctx.Err()
 }
 

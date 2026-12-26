@@ -41,7 +41,8 @@ function vpnSummaryNotices(st) {
   let h = '';
   if (st.mixomo_on && !st.enabled && !st.direct_all && st.traffic_mode!=='direct') h += notice('warn', 'Сейчас работает Mixomo со своей конфигурацией. Включение VPN выключит Mixomo (его настройки и файл конфигурации останутся на месте).');
   if (st.direct_all) h += notice('warn', 'Включён режим «Всё напрямую»: VPN не запустится, пока режим не снят на странице Zapret.');
-  if (st.running && !st.direct_all && st.traffic_mode!=='direct' && st.foreign?.foreign_tun && st.mode === 'generated') h += notice('warn', 'На компьютере работает другой VPN со своим туннелем, и наш туннель включён одновременно. Два туннеля могут мешать друг другу — если сеть ведёт себя странно, выключите один из них.');
+  if (st.running && !st.direct_all && st.traffic_mode!=='direct' && st.foreign?.foreign_tun && st.mode === 'generated') h += '<p class="hint">Windows видит ещё один сетевой туннель. Если сайты открываются как обычно, менять настройки не нужно. При проблемах проверьте, какой маршрут выбран для конкретного сайта.</p>';
+  if (st.zapret_empty_scope && st.zapret_preference && !st.zapret_on) h += '<p class="hint">Zapret на паузе. В режиме VPN он запускается, когда в списке «Через Zapret» есть активные домены или IP без исключений.</p>';
   return h;
 }
 function vpnTopHTML(st) {
@@ -354,7 +355,7 @@ function vpnBucketsHTML(st) {
   if (ZM.uiMode === 'simple') return vpnSimpleBucketsHTML(st);
   let h = '';
   if (st.bucket_warnings && st.bucket_warnings.length) h += notice('warn', st.bucket_warnings.map(esc).join('<br>'));
-  h += `<p class="hint">По одному сайту или программе в строке. Если сайт попал в два списка, работает верхний. Выключатель справа отключает строку, не удаляя её: выключенная не работает, пока не включите обратно. Всё, что не попало ни в один список, идёт по <b>режиму трафика</b> выше. При сохранении движок перезапустится на несколько секунд.</p>
+  h += `<p class="hint">По одному сайту или программе в строке. Для Zapret укажите домен или IP. Если правила пересекаются, проверьте маршрут сайта перед сохранением. Выключенные строки сохраняются и не влияют на маршрут. Для остальных адресов действует <b>режим трафика</b> выше.</p>
     <div class="zm-simple-lanes">
       ${['zapret','vpn','direct'].map(b=>`<section class="zm-simple-lane" data-route-lane="${b}">${vpnBkEditor(b)}</section>`).join('')}
     </div>
@@ -692,7 +693,8 @@ ZM.page('vpn', {
         onFailure: async terminal => {
           const current = await ZM.api('vpn_status').catch(() => null);
           if (!current || current.traffic_mode !== mode) return false;
-          ZM.toast('Режим сохранён. ' + (terminal.error || 'Применение не подтверждено.'), 'err');
+          ZM.toast(terminal.error || 'Режим сохранён. Применение не подтверждено.', 'err');
+          if (ZM.cur === 'simple') ZM.refresh();
           return true;
         },
       } : { title: 'Режим трафика', mode: 'auto' };

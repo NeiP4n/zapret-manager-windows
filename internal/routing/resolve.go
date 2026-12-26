@@ -91,7 +91,15 @@ func realEndpointIPs(values []string) []string {
 func lookupRealEndpoint(ctx context.Context, host string, controllerRunning bool,
 	controller, system func(context.Context, string) ([]string, error)) ([]string, error) {
 	if controllerRunning {
-		if ips, err := controller(ctx, host); err == nil {
+		// A controller warming up must leave time for the OS resolver.
+		budget := resolveTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline))
+		}
+		first, cancel := context.WithTimeout(ctx, budget*2/3)
+		ips, err := controller(first, host)
+		cancel()
+		if err == nil {
 			if real := realEndpointIPs(ips); len(real) > 0 {
 				return real, nil
 			}
@@ -125,6 +133,23 @@ var (
 	resolveCache = map[string]resolveCacheEntry{}
 )
 
+func endpointHost(server string) string {
+	return strings.ToLower(strings.TrimSuffix(serverHost(server), "."))
+}
+
+// A freshly started controller provides a new DNS path. Keep successful
+// lookups, but let the boot retry recheck failures immediately.
+func forgetFailedLookups(nodes []string) {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	for _, node := range nodes {
+		host := endpointHost(node)
+		if len(resolveCache[host].ips) == 0 {
+			delete(resolveCache, host)
+		}
+	}
+}
+
 // resolvedOwnEndpoints returns the manager's own tunnel endpoints
 // as plain IPs: IP spellings pass through, hostnames are resolved.
 // The same list feeds the winws exclusion file (exclude.go) and
@@ -135,7 +160,7 @@ func resolvedOwnEndpoints(c Config, parent ...context.Context) ([]string, error)
 	hosts := map[string]bool{}
 	var errs []error
 	for _, server := range ownNodeEndpoints(c) {
-		host := strings.ToLower(strings.TrimSuffix(serverHost(server), "."))
+		host := endpointHost(server)
 		if !validServerAddress(server) {
 			errs = append(errs, fmt.Errorf("не удалось разрешить адрес VPN-узла %s: неверный адрес сервера", host))
 			continue
@@ -200,7 +225,7 @@ func ownResolutionStale(nodes []string, now time.Time) bool {
 	resolveMu.Lock()
 	defer resolveMu.Unlock()
 	for _, node := range nodes {
-		host := serverHost(node)
+		host := endpointHost(node)
 		if !validServerAddress(node) {
 			continue
 		}
@@ -223,7 +248,7 @@ func resolveEndpointIPs(server string) []string {
 }
 
 func resolveEndpointIPsContext(parent context.Context, server string) []string {
-	host := serverHost(server)
+	host := endpointHost(server)
 	if host == "" {
 		return nil
 	}
