@@ -30,7 +30,7 @@ function tKeyFor(mode, ipid, gv) {
 }
 
 function autoText(e) {
-  const t = { applied: 'применена ' + e.best, kept: 'оставлена текущая', close: 'лучше в пределах погрешности — оставлена текущая', ctrl: 'сайты открываются и без Zapret — не меняли', none: 'не удалось определить', nochange: '#nochange — ничего не меняли', error: 'ошибка' }[e.result] || e.result;
+  const t = { applied: 'применена ' + e.best, kept: 'оставлена текущая', close: 'лучше в пределах погрешности — оставлена текущая', ctrl: 'сайты открываются и без Zapret — не меняли', none: 'не удалось определить', nochange: '#nochange — ничего не меняли', stopped: 'остановлен пользователем', error: 'ошибка' }[e.result] || e.result;
   return esc(t) + (e.best ? ` <span class="muted">(лучшая ${esc(e.best)} ${e.best_ok}/${e.total}, текущая ${e.cur_ok}${e.cur ? ', была ' + esc(e.cur) : ''})</span>` : '');
 }
 
@@ -205,25 +205,36 @@ ZM.page('zapret', {
   },
 
   async tab_test() {
-    const st = await ZM.api('test_status');
+    let loadErr = '';
+    let st = { auto: {}, has: {}, gv_ids: [], yt_names: [] };
+    try { st = await ZM.api('test_status'); }
+    catch (e) { loadErr = e.message || String(e); }
     this.tmode = this.tmode || 'v_flowseal';
     if (this.tipid === undefined) this.tipid = st.ipid_want === 'on';
     if (this.tgv === undefined) this.tgv = st.gv_want > 0 ? String(st.gv_want) : '';
     this.tbase = this.tbase || 'none';
     const key = this.tkey = tKeyFor(this.tmode, this.tipid, this.tgv);
-    const res = await ZM.api('test_results', { mode: key });
+    let res = null;
+    if (!loadErr) {
+      try { res = await ZM.api('test_results', { mode: key }); }
+      catch (e) { loadErr = e.message || String(e); }
+    }
     const a = st.auto || {}, last = a.last;
     const modes = TEST_MODES.map(([id, t]) => `<button class="btn ${this.tmode === id ? 'on' : ''}" data-act="tmode" data-id="${id}">${t}${st.has[tKeyFor(id, this.tipid, this.tgv)] ? ' ✓' : ''}</button>`).join('');
     const desc = (TEST_MODES.find(m => m[0] === this.tmode) || [])[2];
     let table = '<p class="hint">Результатов этого режима пока нет.</p>';
+    const resErr = res && res.error && !/context canceled/i.test(res.error) ? res.error : '';
     if (res && res.items) {
       const best = res.items.filter(i => !i.control).reduce((b, i) => !b || i.ok > b.ok ? i : b, null);
-      table = `<p class="hint">Тест от ${when(res.at)}${res.stopped ? ' (остановлен)' : ''}, адресов: ${res.domains.length}${res.extra ? ', дополнения: ' + esc(res.extra) : ''}</p>
+      table = `<p class="hint">Тест от ${when(res.at)}${res.stopped ? ' — остановлен пользователем' : ''}${resErr ? ' · ошибка: ' + esc(resErr) : ''}, адресов: ${res.domains.length}${res.extra ? ', дополнения: ' + esc(res.extra) : ''}</p>
       <div class="scroll"><table class="zm"><tr><th>Стратегия</th><th>Открылось</th><th>Не открылись</th><th></th></tr>${res.items.map(i => `
         <tr class="${best && i === best && i.ok > 0 ? 'best' : ''}"><td>${esc(i.name)}</td><td class="nowrap"><b>${i.ok}</b> / ${i.total}</td>
         <td class="muted" style="font-size:12px">${esc((i.fails || []).slice(0, 12).join(', '))}${(i.fails || []).length > 12 ? '…' : ''}</td>
         <td>${!i.control && canApply(this.tmode, i.name) ? btn('tapply', 'Применить', 'sm', { name: i.name }) : ''}</td></tr>`).join('')}</table></div>`;
+    } else if (res && res.stopped) {
+      table = `<p class="hint">Тест от ${when(res.at)} — остановлен пользователем.</p>`;
     }
+    if (loadErr) table = `<p class="hint" style="color:var(--bad)">Не удалось обновить данные теста: ${esc(loadErr)}</p>` + table;
     return `${card('Тест стратегий', `
       <p class="hint">Каждая стратегия по очереди применяется, winws перезапускается и проверяются заблокированные сайты. Текущие настройки потом возвращаются.</p>
       <div class="grid-btns">${modes}</div>
@@ -358,7 +369,12 @@ ZM.page('zapret', {
       }
       ZM.call('test_start', { mode: this.tmode, domains: val('tdoms'), extra }, { title: 'Тест стратегий', mode: 'auto' });
     },
-    tstop() { ZM.call('test_stop', {}, { ok: 'Тест останавливается…' }); },
+    async tstop() {
+      const r = await ZM.api('test_stop').catch(e => { ZM.toast(e.message || String(e), 'err'); return null; });
+      if (!r) return;
+      ZM.toast(r.ok ? 'Тест останавливается…' : 'Тест уже остановлен', 'ok');
+      ZM.refresh();
+    },
     tadd() { ZM.call('add_user_domains', { domains: val('tdoms') }, { ok: 'Домены добавлены в свой список' }); },
     tclear() { ZM.call('test_clear', { mode: this.tkey || this.tmode }, { ok: 'Очищено' }); },
     tapply(b) {

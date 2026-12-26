@@ -678,7 +678,16 @@ const ZM = {
       return true;
     } catch (e) {
       if (!current()) return false;
-      el.innerHTML = `<div class="zm-card"><h3>Ошибка</h3><p>${esc(e.message)}</p></div>`;
+      const msg = e && e.message ? e.message : String(e || 'Неизвестная ошибка');
+      // One failed operation must not replace a working page with an error
+      // card. Report it as a toast and keep the rendered page and its tabs.
+      this.toast(msg, 'err');
+      const hadPage = el.dataset.page === id && el.children.length > 0 && !el.querySelector('.empty') && !el.querySelector('[data-render-error]');
+      if (hadPage) return false;
+      el.innerHTML = `<div class="zm-card" data-render-error><h3>Не удалось открыть страницу</h3><p>${esc(msg)}</p>
+        <div class="zm-actions"><button class="btn pri" data-render-retry>Повторить</button></div></div>`;
+      const retry = el.querySelector('[data-render-retry]');
+      if (retry) retry.addEventListener('click', () => { this.refresh(); });
       return true;
     }
   },
