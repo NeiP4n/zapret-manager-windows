@@ -655,7 +655,15 @@ ZM.page('vpn', {
     if (force||subsChanged||JSON.stringify(before?.nodes)!==JSON.stringify(st.nodes)||before?.active_label!==st.active_label||JSON.stringify(before?.auto_exclude)!==JSON.stringify(st.auto_exclude)) {
       const nodesBox=document.getElementById('vpnNodes');
       if(nodesBox?.contains(document.activeElement)) {
-        if(!document.getElementById('vpnNodeResults')?.contains(document.activeElement)) vpnRefreshNodeResults(this);
+        const active=document.activeElement, results=document.getElementById('vpnNodeResults');
+        if(!results?.contains(active)) vpnRefreshNodeResults(this);
+        else if(force && active.matches('button')) {
+          const act=active.dataset.act, cfg=active.dataset.cfg, cc=active.dataset.cc;
+          vpnRefreshNodeResults(this);
+          const replacement=Array.from(results.querySelectorAll('button')).find(b=>
+            b.dataset.act===act && b.dataset.cfg===cfg && b.dataset.cc===cc);
+          replacement?.focus({preventScroll:true});
+        }
       } else set('vpnNodes',vpnNodesHTML(st,this.selCountry));
     }
     const bw=document.getElementById('vpnBuckets');

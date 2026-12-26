@@ -139,6 +139,40 @@ try {
   await evaluate("document.querySelector('#vpnBuckets').scrollIntoView({block:'start',behavior:'instant'})");
   const cap=await rpc('Page.captureScreenshot',{format:'png',fromSurface:true});
   await writeFile(join(outDir,'vpn-preset-saved-dns-failed.png'),Buffer.from(cap.data,'base64'));
+
+  await evaluate(`(()=>{
+    const page=ZM.pages.vpn;
+    window.selectionWrites=0;
+    const nodes=[
+      {cfg:'first',name:'First',country:{code:'DE',name:'Germany'},active:true},
+      {cfg:'second',name:'Second',country:{code:'DE',name:'Germany'},active:false}
+    ];
+    let state={...page.st,nodes,active_label:'First'};
+    const original=ZM.api.bind(ZM);
+    ZM.api=async(cmd,args,opts)=>{
+      if(cmd==='vpn_select'){
+        selectionWrites++;
+        state={...state,active_label:'Second',nodes:nodes.map(n=>({...n,active:n.cfg==='second'}))};
+        return {};
+      }
+      if(cmd==='vpn_status')return state;
+      return original(cmd,args,opts);
+    };
+    page.paintStatus(state,true);
+    const button=document.querySelector('[data-act=vpnPick][data-cfg=second]');
+    button.focus();button.click();
+  })()`);
+  for(let i=0;i<60;i++){
+    if(await evaluate("document.querySelector('[data-act=vpnPick][data-cfg=second]')?.getAttribute('aria-pressed')==='true'"))break;
+    await new Promise(r=>setTimeout(r,35));
+  }
+  const selection=await evaluate("({pressed:document.querySelector('[data-act=vpnPick][data-cfg=second]')?.getAttribute('aria-pressed'),previous:document.querySelector('[data-act=vpnPick][data-cfg=first]')?.getAttribute('aria-pressed'),focus:document.activeElement?.dataset.cfg,writes:selectionWrites,rules:document.querySelector('#vpnBuckets')?.textContent})");
+  assert.equal(selection.pressed,'true','selected server must repaint while its button has focus');
+  assert.equal(selection.previous,'false','previous server must lose active state');
+  assert.equal(selection.focus,'second','keyboard focus stays on selected server');
+  assert.equal(selection.writes,1,'selection must not be replayed');
+  assert.match(selection.rules,/reddit\.com/,'route editor must survive selection');
+  console.log('PASS server selection refreshes focused button without reload or duplicate write');
   console.log('PASS preset click, confirmed store and failed runtime, no reload/replay');
 } finally {
   ws?.close(); chrome.kill();
