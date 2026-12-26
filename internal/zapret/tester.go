@@ -305,6 +305,28 @@ func CheckAll(ctx context.Context, ts []Target) (ok int, fails []string, whys ma
 	return r.OK, r.Fails, r.Whys
 }
 
+// testStoppedMsg is the user-facing text of a test stopped by the user.
+// Cancellation is a normal outcome, not a failure.
+const testStoppedMsg = "Тест остановлен пользователем"
+
+// restoreFailPrefix marks a failed strategy restoration in finishStrategyTest
+// so cancellation normalization never hides a real cleanup error.
+const restoreFailPrefix = "не удалось восстановить исходную стратегию"
+
+// cancelErrorText replaces raw Go context errors with a clear Russian text.
+func cancelErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return testStoppedMsg
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "истекло время ожидания"
+	}
+	return err.Error()
+}
+
 func measureTargets(ctx context.Context, ts []Target) RunResult {
 	start := time.Now()
 	r := RunResult{Total: len(ts), Whys: map[string]string{}}
@@ -345,7 +367,7 @@ launch:
 	sort.Strings(r.Fails)
 	r.DurationMS = time.Since(start).Milliseconds()
 	if err := ctx.Err(); err != nil {
-		r.Error = err.Error()
+		r.Error = cancelErrorText(err)
 	}
 	return r
 }
@@ -365,16 +387,16 @@ func probeCandidate(ctx context.Context, name string, targets []Target, prepare 
 	r := RunResult{Name: name, Total: len(targets)}
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
-		r.Error = err.Error()
+		r.Error = cancelErrorText(err)
 		return r
 	}
 	if err := prepare(); err != nil {
-		r.Error = err.Error()
+		r.Error = cancelErrorText(err)
 		r.DurationMS = time.Since(start).Milliseconds()
 		return r
 	}
 	if err := ctx.Err(); err != nil {
-		r.Error = err.Error()
+		r.Error = cancelErrorText(err)
 		return r
 	}
 	before := state()
@@ -880,7 +902,7 @@ func finishStrategyTest(j *app.Job, runErr *error, wasRunning bool) {
 	if err := restoreStrategyTest(restoreRuntime); err != nil {
 		strategyTestActive.Store(false)
 		stopErr := osx.ProcStopChecked(ProcName)
-		*runErr = errors.Join(*runErr, fmt.Errorf("не удалось восстановить исходную стратегию (копия сохранена): %w", err), stopErr)
+		*runErr = errors.Join(*runErr, fmt.Errorf(restoreFailPrefix+" (копия сохранена): %w", err), stopErr)
 		return
 	}
 	j.Say("==> Исходные настройки возвращены")
@@ -897,7 +919,7 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 	defer testMu.Unlock()
 	ctx := j.Ctx()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return &TestResults{Mode: mode, At: time.Now().Unix(), Stopped: true}, nil
 	}
 	if !Installed() {
 		return nil, ErrNotInstalled
@@ -918,10 +940,15 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 	}
 	res = &TestResults{Mode: key, At: time.Now().Unix(), Extra: extraLabel(x)}
 	defer func() {
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			res.Stopped = true
-			if runErr == nil {
-				runErr = ctx.Err()
+			// A user stop is a normal end. Keep real errors and failed
+			// strategy restoration visible instead of hiding them.
+			restoreFailed := runErr != nil && strings.Contains(runErr.Error(), restoreFailPrefix)
+			if runErr == nil || (errors.Is(runErr, context.Canceled) && !restoreFailed) {
+				runErr = nil
+				res.Error = ""
+				j.Say("==> %s", testStoppedMsg)
 			}
 		}
 		if runErr != nil {
@@ -930,7 +957,7 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 		if err := saveResults(res); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("не удалось сохранить результаты теста: %w", err))
 		}
-		if runErr == nil && mode != "current" {
+		if runErr == nil && !res.Stopped && mode != "current" {
 			if best := BestOf(res); best != nil {
 				j.Say("==> Лучшая: %s → %d/%d", best.Name, best.OK, best.Total)
 				if ipdnsVerdict(best.Whys, len(best.Fails)) {
@@ -980,6 +1007,9 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 		}{{"Заблокированные сайты", targets}, {"YouTube", YoutubeTargets()}} {
 			r := probeCandidate(ctx, group.name, group.targets, func() error { return nil }, testEngineState, true)
 			res.Items = append(res.Items, r)
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
 			j.Say("   %s: %d из %d; проверено %d; %d мс", r.Name, r.OK, r.Total, r.Checked, r.DurationMS)
 			if r.Error != "" {
 				return res, fmt.Errorf("проверка не завершена: %s", r.Error)
@@ -1035,6 +1065,10 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 	control := probeCandidate(ctx, "Контрольный тест (Zapret выключен)", targets, func() error { return nil }, testEngineState, false)
 	control.Ctrl = true
 	res.Items = append(res.Items, control)
+	if err := ctx.Err(); err != nil {
+		// Stopped by the user: a normal end, not a broken control test.
+		return res, err
+	}
 	j.Say("   результат: %d из %d; проверено %d; %d мс", control.OK, control.Total, control.Checked, control.DurationMS)
 	if control.Error != "" {
 		return res, fmt.Errorf("контрольный тест не завершён: %s", control.Error)
@@ -1056,6 +1090,10 @@ func RunTest(j *app.Job, mode string, domains []string, extra string) (res *Test
 		j.Say("==> [%d/%d] %s", i+1, len(blocks), b.Name)
 		r := probeCandidate(ctx, b.Name, targets, func() error { return applyTestCandidate(ctx, b) }, testEngineState, true)
 		res.Items = append(res.Items, r)
+		if err := ctx.Err(); err != nil {
+			_ = saveResults(res)
+			return res, err
+		}
 		if r.Error != "" {
 			j.Say("   !! %s", r.Error)
 		} else {
@@ -1111,11 +1149,20 @@ func RunTestAll(j *app.Job, mode string, domains []string, extra string) (*TestR
 		j.Say("==> Серия gVideo: прогон %d из %d (%s)", i+1, len(variants), extraArg(v))
 		r, err := RunTest(j, mode, domains, extraArg(v))
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return r, nil
+			}
 			return r, err
 		}
 		last = r
+		if j.Stopped() {
+			break
+		}
 	}
 	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return last, nil
+		}
 		return last, err
 	}
 	return last, nil
@@ -1334,6 +1381,9 @@ func recheckLeader(j *app.Job, b Block, targets []Target) (oks [2]int, runErr er
 	}
 	for i := range oks {
 		r := probeCandidate(ctx, b.Name, targets, func() error { return applyTestCandidate(ctx, b) }, testEngineState, true)
+		if err := ctx.Err(); err != nil {
+			return oks, err
+		}
 		if r.Error != "" || r.Checked != r.Total {
 			return oks, fmt.Errorf("перепроверка лидера не завершена: %s", r.Error)
 		}
@@ -1397,11 +1447,21 @@ func AutoBest(j *app.Job) error {
 	last.Cur = cur
 	res, err := RunTest(j, mode, nil, "-")
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			j.Say("==> %s", testStoppedMsg)
+			last.Result = "stopped"
+			return nil
+		}
 		last.Result = "error"
 		return err
 	}
+	if res == nil || res.Stopped || j.Stopped() {
+		j.Say("==> %s — текущая стратегия оставлена", testStoppedMsg)
+		last.Result = "stopped"
+		return nil
+	}
 	best := BestOf(res)
-	if best == nil || res.Stopped {
+	if best == nil {
 		j.Say("==> Лучшую стратегию определить не удалось — оставляем текущую")
 		last.Result = "none"
 		return nil
@@ -1425,6 +1485,11 @@ func AutoBest(j *app.Job) error {
 	}
 	score, err := verifiedLeaderScore(j.Ctx(), *best, func() ([2]int, error) { return recheckLeader(j, blk, res.targets) })
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(j.Ctx().Err(), context.Canceled) {
+			j.Say("==> %s — стратегия не изменена", testStoppedMsg)
+			last.Result = "stopped"
+			return nil
+		}
 		last.Result = "error"
 		return fmt.Errorf("перепроверка лидера не удалась — стратегия не изменена: %w", err)
 	}
@@ -1433,6 +1498,11 @@ func AutoBest(j *app.Job) error {
 	j.Say("==> Проверяем текущую стратегию%s на тех же сайтах", map[bool]string{true: " (" + cur + ")"}[cur != ""])
 	ts := res.targets
 	current := probeCandidate(j.Ctx(), cur, ts, func() error { return nil }, testEngineState, true)
+	if errors.Is(j.Ctx().Err(), context.Canceled) {
+		j.Say("==> %s — стратегия не изменена", testStoppedMsg)
+		last.Result = "stopped"
+		return nil
+	}
 	if current.Error != "" || current.Checked != current.Total {
 		last.Result = "error"
 		return fmt.Errorf("не удалось полностью проверить текущую стратегию: %s", current.Error)
@@ -1458,6 +1528,11 @@ func AutoBest(j *app.Job) error {
 		return nil
 	}
 	if err := j.Ctx().Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			j.Say("==> %s — стратегия не изменена", testStoppedMsg)
+			last.Result = "stopped"
+			return nil
+		}
 		last.Result = "error"
 		return err
 	}

@@ -267,7 +267,7 @@ const ZM = {
     }
     return new Promise(res => {
       const d = this.modal(`<h3><span class="spin" id="jspin"></span> <span id="jtitle">${esc(title)}</span></h3><pre class="log" id="jlog"></pre>
-        <div class="zm-actions"><button class="btn pri" data-x="defallow" style="display:none">Разрешить в Защитнике и повторить</button><button class="btn dng" data-x="cancel">Прервать</button><button class="btn pri" data-x="close" disabled>Закрыть</button></div>`);
+        <div class="zm-actions"><button class="btn pri" data-x="defallow" style="display:none">Разрешить в Защитнике и повторить</button><button class="btn dng" data-x="cancel">Прервать</button><button class="btn pri" data-x="close">Закрыть</button></div>`);
       const log = d.querySelector('#jlog');
       const spinEl = d.querySelector('#jspin');
       const titleEl = d.querySelector('#jtitle');
@@ -293,13 +293,24 @@ const ZM = {
         spinEl.style.display = '';
         defBtn.style.display = 'none';
         cancelBtn.disabled = false;
-        closeBtn.disabled = true;
+        closeBtn.disabled = false;
         tick();
       };
       d.addEventListener('click', async e => {
         const x = e.target.dataset.x;
-        if (x === 'cancel' && !done) { await this.api('jobs_cancel', { job: cur }).catch(() => {}); }
-        if (x === 'close' && done) { this.modalCancel=null; this.closeModal(); finish(terminal); }
+        if (x === 'cancel' && !done) {
+          if (cancelBtn.disabled) return;
+          cancelBtn.disabled = true;
+          try { await this.api('jobs_cancel', { job: cur }); }
+          catch (err) {
+            log.insertAdjacentHTML('beforeend', `<span class="e">${esc(err.message || String(err))}</span>\n`);
+            log.scrollTop = log.scrollHeight;
+          }
+          finally { if (!done) cancelBtn.disabled = false; }
+        }
+        // Закрыть works also while the job runs or hangs: the dialog must
+        // never lock the panel. The background job keeps running.
+        if (x === 'close') { this.modalCancel=null; this.closeModal(); finish(done ? terminal : null); }
         if (x === 'defallow' && done && action) {
           const z2 = action === 'defender:zapret2';
           defBtn.disabled = true;
@@ -469,7 +480,16 @@ const ZM = {
       return true;
     } catch (e) {
       if (!current()) return false;
-      el.innerHTML = `<div class="zm-card"><h3>Ошибка</h3><p>${esc(e.message)}</p></div>`;
+      const msg = e && e.message ? e.message : String(e || 'Неизвестная ошибка');
+      // One failed operation must not replace a working page with an error
+      // card. Report it as a toast and keep the rendered page and its tabs.
+      this.toast(msg, 'err');
+      const hadPage = el.dataset.page === id && el.children.length > 0 && !el.querySelector('.empty') && !el.querySelector('[data-render-error]');
+      if (hadPage) return false;
+      el.innerHTML = `<div class="zm-card" data-render-error><h3>Не удалось открыть страницу</h3><p>${esc(msg)}</p>
+        <div class="zm-actions"><button class="btn pri" data-render-retry>Повторить</button></div></div>`;
+      const retry = el.querySelector('[data-render-retry]');
+      if (retry) retry.addEventListener('click', () => { this.refresh(); });
       return true;
     }
   },
